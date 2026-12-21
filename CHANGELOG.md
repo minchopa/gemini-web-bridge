@@ -1,0 +1,66 @@
+# CHANGELOG
+
+이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
+
+## Unreleased - Windows 지원
+
+- 공홈(web) 답변 앞에 붙던 "Gemini의 응답"(한국어 UI 화면낭독용 숨김 머리글 `h6.screen-reader-model-response-label`)을 뺍니다. 페이지 안에서 지우고, 표시 언어가 달라 놓친 경우를 위해 Python에서도 한 번 더 지웁니다.
+
+- Windows 11에서 돌도록 했습니다. Linux 동작은 그대로입니다.
+- 잠금을 Windows에서는 `msvcrt.locking`으로 합니다(`fcntl`은 Linux에서만 import).
+- Chromium을 Windows에서는 `chromium-*/chrome-win*/chrome.exe`로, Playwright 캐시는 `%LOCALAPPDATA%\ms-playwright`에서 찾습니다.
+- Windows 기본 설치 폴더(프로필·감사 로그)를 `%LOCALAPPDATA%\gemini-web-bridge`로 했습니다. 동기화 폴더에 쿠키가 올라가지 않게 하기 위해서입니다. `GEMINI_BRIDGE_HOME`이 있으면 그것을 씁니다.
+- `login-open`의 DISPLAY 검사를 Windows에서는 건너뜁니다. 브라우저는 새 프로세스 그룹(`CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`)으로 띄웁니다.
+- Windows에서는 `--no-sandbox`를 빼고, 헤드리스 User-Agent를 Windows 값으로 보냅니다.
+- 0600 chmod는 POSIX에서만 하고, `doctor`의 감사 로그 권한은 Windows에서 `windows-acl`로 보고합니다.
+- Windows에서는 표준 입출력을 UTF-8로 맞춥니다(기본 cp949로는 일부 답변 문자를 못 씁니다).
+- Windows 실행은 `pip install -e .`가 만드는 `gemini-web-bridge.exe`로 합니다(`pyproject.toml`의 `cli` 진입점). cmd.exe가 인자를 다시 해석해 명령 주입·`%VAR%` 치환이 되던 `gemini-web-bridge.cmd`는 뺐습니다.
+- `LOCALAPPDATA`가 없으면 저장소 폴더가 아니라 `~\AppData\Local\gemini-web-bridge`를 씁니다.
+- 브릿지가 띄운 Chromium은 띄운 직후부터 책임집니다. 포트를 못 받거나 대기 중 취소돼도 CDP로 닫기를 시도하고, 시간 안에 안 끝나면 프로세스 트리째 종료(Windows `taskkill /T /F`, POSIX 프로세스 그룹 SIGTERM→SIGKILL)하고 종료를 기다립니다.
+- Windows에서 저장소 폴더에 둔 번들 Chromium도 찾습니다.
+- `doctor`는 Windows에서 감사 로그가 `%LOCALAPPDATA%` 밖이면 `ok: false`(`windows-acl-unchecked`)로 보고합니다.
+- 프롬프트·시스템 지시 파일과 표준입력의 BOM을 지우고, UTF-8이 아니면 `invalid_prompt`로 알립니다.
+- Windows 헤드리스 User-Agent를 설치된 Chromium 버전으로 만듭니다.
+- `msvcrt`가 없는 환경에서도 Windows 모드 테스트가 돌도록 잠금을 있는 모듈 기준으로 고릅니다. Windows 단위 테스트를 추가했습니다.
+- 중복 판정 키와 감사 기록에 요청 모델(`model`)을 넣었습니다. 다른 모델 요청은 캐시를 공유하지 않고, `model` 없는 이전 기록은 창 안에서 `audit_legacy`로 멈춥니다.
+- 창 안에 캐시 파일이 있는데 감사 로그가 없거나 손상됐거나 기록이 빠졌으면 다시 보내지 않고 `dedupe_cache_unverified`(`audit_missing`, `audit_corrupt`, `audit_unmatched`)로 멈춥니다.
+- 빈 답·오류성 답처럼 캐시하지 않은 성공도 창 안에서는 `skipped`로 멈춥니다(`--force`로 재전송). `source both` 성공은 두 답이 모두 정상이면 캐시합니다.
+- `--no-sandbox` 권고와 적용을 Linux에서만, 이미 꺼져 있지 않을 때만 하고, 샌드박스 실패 판별을 Chromium의 실제 치명 메시지로 좁혔습니다. stderr는 앞뒤를 모두 읽습니다.
+
+## 1.1.0 - 2026-12-21
+
+저장소 공개 준비(이식성 정리).
+
+- Chromium 찾는 순서를 추가했습니다: `GEMINI_BRIDGE_CHROME` 환경변수, 설치 폴더의 `chromium-*`, Playwright 캐시(`PLAYWRIGHT_BROWSERS_PATH` 또는 `~/.cache/ms-playwright`).
+- 설치 폴더(프로필·감사 로그 위치)를 `GEMINI_BRIDGE_HOME`으로 바꿀 수 있게 했습니다. 지정하지 않으면 스크립트가 있는 폴더를 씁니다.
+- Chromium을 못 찾을 때 오류 문구에 해결 방법을 넣었습니다.
+- `requirements.txt`, `.gitignore`, README, 새 PC 세팅 가이드(`docs/SETUP_NEW_MACHINE.md`)를 추가했습니다.
+- Chromium 찾기 단위 테스트를 추가했습니다.
+
+## 1.0.0 - 2026-12-19
+
+공홈 임시채팅 기본화.
+
+- Gemini 웹 호출을 기본으로 임시채팅으로 엽니다. 최근 채팅 목록에 기록이 쌓이지 않습니다.
+- `review`, `image`에 `--no-temp-chat`(일반 저장 채팅 사용)을 추가했습니다.
+- Deep Research는 임시채팅 도구 메뉴에 없어서 일반 새 채팅으로 자동 폴백합니다. 이미지 생성은 보내기 전에 도구 메뉴를 확인하고, 없으면 일반 새 채팅으로 바꿉니다.
+- 결과에 `temporary_chat`, `temporary_chat_fallback_reason`, `conversation_fetchable`을 추가했습니다. 임시채팅의 `conversation_url`은 `null`입니다.
+- Deep Research가 "연구 시작"을 누르지 않고 조사 계획만 반환하던 문제를 고쳤습니다. 계획 작성 중 보이는 중지 버튼을 시작으로 잘못 판단하던 것이 원인이었습니다.
+
+## 0.9.0 - 2026-12-18
+
+운영본 기능 정리(이 시점까지의 누적 기능).
+
+- AI Studio 웹 새 채팅 경로와 `No API key selected` 가드(`paid_api_key_selected`로 유료 키 전송 차단)
+- `--source auto|both|web|aistudio` 백엔드 선택과 AI Studio → 공홈 자동 폴백
+- 멀티 계정 프로필(`--profile`, `--fallback-profiles`)과 `profiles` 명령
+- Secret Shield(전송 직전 비밀값 자동 마스킹, `--no-secret-shield`로 해제)
+- 감사 로그(`audit.jsonl`, 원문 미저장)와 중복 전송 방지 캐시(`--dedupe-window`, `--force`)
+- 공홈 Deep Research 모드(`--mode deep-research`)
+- 이미지 생성과 저장(`image`, `review --save-images`)
+- 저장된 대화 다시 받기(`fetch`)와 전송 없는 자가 진단(`doctor`)
+
+## 0.1.0 - 2026-12 중순(정확한 날짜 기록 없음)
+
+- 영속 Chromium 프로필을 헤드리스 CDP로 조종해 Gemini 웹 새 채팅에서 리뷰를 받는 첫 버전
+- `login-open`, `login-close`, `status`, `review` 명령

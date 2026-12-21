@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-web-bridge"
+version = "1.1.0"
+description = "Drive the Gemini and AI Studio web apps from a CLI with a logged-in Chromium profile"
+requires-python = ">=3.12"
+dependencies = ["websockets>=17.4"]
+
+[project.scripts]
+# On Windows this becomes .venv\Scripts\gemini-web-bridge.exe, which passes arguments straight to
+# Python. Prefer it over gemini-web-bridge.cmd, where cmd.exe re-parses & | % and quotes.
+gemini-web-bridge = "gemini_web_bridge:cli"
+
+[tool.setuptools]
+py-modules = ["gemini_web_bridge"]

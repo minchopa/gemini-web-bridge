@@ -1,0 +1,3439 @@
+"""Tests for gemini_web_bridge (no browser). Run:
+    .venv/bin/python -m unittest discover -s tests -v   (run from the repository root)
+"""
+import asyncio
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import gemini_web_bridge as g  # noqa: E402
+
+
+def fresh_state(**over):
+    state = {
+        "url": "https://gemini.google.com/app",
+        "host": "gemini.google.com",
+        "input_ready": True,
+        "login_required": False,
+        "logged_in": True,
+        "turns": 0,
+        "user_turns": 0,
+        "user_texts": [],
+        "response_count": 0,
+        "last_response": "",
+        "stop_visible": False,
+        "model": "Gemini 2.5 Flash",
+    }
+    state.update(over)
+    return state
+
+
+class FakeProc:
+    def __init__(self, pid=4321, returncode=None):
+        self.pid = pid
+        self.waited = False
+        self.terminated = False
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waited = True
+        return 0
+
+    def terminate(self):
+        self.terminated = True
+
+
+class FakeCdp:
+    def __init__(self, states=(), replies=None, calls=None):
+        self.states = list(states)
+        self.replies = dict(replies or {})
+        self.calls = calls if calls is not None else []
+        self.js_exprs = []
+        self._state_index = 0
+
+    async def call(self, method, **params):
+        self.calls.append((method, params))
+        return {}
+
+    async def js(self, expr):
+        self.js_exprs.append(expr)
+        if expr == g.STATE_JS:
+            if not self.states:
+                return {}
+            if self._state_index < len(self.states) - 1:
+                state = self.states[self._state_index]
+                self._state_index += 1
+                return state
+            return self.states[-1]
+        if expr in self.replies:
+            value = self.replies[expr]
+            return value() if callable(value) else value
+        raise AssertionError("unexpected page script call")
+
+
+def make_profile():
+    tmp = Path(tempfile.mkdtemp())
+    profile = tmp / "profiles" / "gemini" / "browser-profile"
+    profile.mkdir(parents=True)
+    return tmp, profile
+
+
+async def _no_sleep(*_args, **_kwargs):
+    return None
+
+
+_OrigTestCase = unittest.TestCase
+
+
+class BridgeTestCase(_OrigTestCase):
+    def setUp(self):
+        super().setUp()
+        self._orig_bridge = g.BRIDGE
+        self._test_bridge = Path(tempfile.mkdtemp(prefix="gemini-bridge-test-"))
+        g.BRIDGE = self._test_bridge
+        self._orig_startup_check = g.LOGIN_OPEN_STARTUP_CHECK_SECONDS
+        g.LOGIN_OPEN_STARTUP_CHECK_SECONDS = 0.0
+
+    def tearDown(self):
+        g.LOGIN_OPEN_STARTUP_CHECK_SECONDS = self._orig_startup_check
+        g.BRIDGE = self._orig_bridge
+        shutil.rmtree(self._test_bridge, ignore_errors=True)
+        super().tearDown()
+
+
+class TestPromptAndArgs(BridgeTestCase):
+    def test_review_defaults_and_options(self):
+        args = g.build_parser().parse_args(["review", "hello"])
+        self.assertEqual(args.action, "review")
+        self.assertEqual(args.prompt, "hello")
+        self.assertEqual(args.prompt_file, None)
+        self.assertEqual(args.model, "네온 하이")
+        self.assertEqual(args.wait, 180.0)
+        args = g.build_parser().parse_args(
+            ["review", "--prompt-file", "/tmp/p.txt", "--model", "Pro", "--wait", "12"])
+        self.assertEqual(args.prompt_file, "/tmp/p.txt")
+        self.assertEqual(args.model, "Pro")
+        self.assertEqual(args.wait, 12.0)
+
+    def test_resolve_prompt_sources(self):
+        tmp = Path(tempfile.mkdtemp())
+        f = tmp / "prompt.md"
+        f.write_text("파일 프롬프트\n", encoding="utf-8")
+        self.assertEqual(g.resolve_prompt(None, str(f)), "파일 프롬프트\n")
+        self.assertEqual(g.resolve_prompt("-", None, stdin=io.StringIO("stdin 프롬프트")), "stdin 프롬프트")
+        self.assertEqual(g.resolve_prompt(None, "-", stdin=io.StringIO("stdin2")), "stdin2")
+        self.assertEqual(g.resolve_prompt("직접 입력", None), "직접 입력")
+
+    def test_resolve_prompt_errors(self):
+        with self.assertRaises(g.PromptError):
+            g.resolve_prompt("a", "b")
+        with self.assertRaises(g.PromptError):
+            g.resolve_prompt(None, None)
+        with self.assertRaises(g.PromptError):
+            g.resolve_prompt("   ", None)
+        with self.assertRaises(g.PromptError):
+            g.resolve_prompt(None, "/no/such/file")
+
+
+    def test_no_sandbox_cli_flag_is_opt_in(self):
+        parser = g.build_parser()
+        self.assertFalse(parser.parse_args(["review", "hello"]).no_sandbox)
+        for argv in (
+            ["login-open", "--no-sandbox"],
+            ["fetch", "https://gemini.google.com/app/x", "--no-sandbox"],
+            ["doctor", "--no-sandbox"],
+            ["status", "--no-sandbox"],
+            ["review", "hello", "--no-sandbox"],
+            ["image", "draw", "--out-dir", "out", "--no-sandbox"],
+        ):
+            self.assertTrue(parser.parse_args(argv).no_sandbox, argv)
+
+
+class TestModelMatching(BridgeTestCase):
+    def test_korean_and_english_aliases(self):
+        options = ["Gemini 2.5 Flash", "Neon High", "Neon Low"]
+        self.assertEqual(g.choose_model_option("네온 하이", options), 1)
+        self.assertEqual(g.choose_model_option("Neon High", ["네온 하이", "네온 로우"]), 0)
+
+    def test_requires_all_requested_concepts(self):
+        self.assertIsNone(g.choose_model_option("네온 하이", ["Neon", "High"]))
+        self.assertIsNone(g.choose_model_option("Pro Thinking", ["2.5 Pro", "2.5 Thinking"]))
+        self.assertEqual(g.choose_model_option("Pro Thinking", ["2.5 Pro", "2.5 Pro Thinking"]), 1)
+
+    def test_pro_thinking_flash(self):
+        self.assertEqual(g.choose_model_option("Pro", ["2.5 Flash", "2.5 Pro"]), 1)
+        self.assertEqual(g.choose_model_option("Thinking", ["Deep Think", "2.5 Flash"]), 0)
+        self.assertIsNone(g.choose_model_option("Pro", ["2.5 Flash"]))
+        self.assertEqual(g.choose_model_option("Flash", ["2.5 Pro", "2.5 Flash"]), 1)
+
+    def test_dict_options_and_label_cleanup(self):
+        options = [{"index": 0, "text": "Gemini 2.5 Flash"}, {"index": 1, "text": "Neon High"}]
+        self.assertEqual(g.choose_model_option("네온 하이", options), 1)
+        self.assertIsNone(g.clean_model_label("모델 선택"))
+        self.assertIsNone(g.clean_model_label("  "))
+        self.assertEqual(g.clean_model_label(" Neon   High "), "Neon High")
+
+
+class TestChatUrls(BridgeTestCase):
+    def test_new_chat_url_detection(self):
+        self.assertTrue(g.is_new_chat_url("https://gemini.google.com/app"))
+        self.assertTrue(g.is_new_chat_url("https://gemini.google.com/app/"))
+        self.assertTrue(g.is_new_chat_url("https://gemini.google.com/app?hl=ko"))
+        self.assertTrue(g.is_new_chat_url("https://gemini.google.com/u/0/app"))
+        self.assertFalse(g.is_new_chat_url("https://gemini.google.com/app/abc123"))
+        self.assertFalse(g.is_new_chat_url("https://gemini.google.com/u/0/app/abc123"))
+        self.assertFalse(g.is_new_chat_url("https://accounts.google.com/ServiceLogin"))
+        self.assertFalse(g.is_new_chat_url(""))
+
+    def test_ensure_fresh_chat_does_not_click(self):
+        cdp = FakeCdp(states=[fresh_state()])
+        state, err = asyncio.run(g.ensure_empty_new_chat(cdp, fresh_state()))
+        self.assertIsNone(err)
+        self.assertEqual(state["url"], "https://gemini.google.com/app")
+        self.assertEqual(cdp.js_exprs, [])
+
+    def test_ensure_old_conversation_clicks_new_chat(self):
+        old = fresh_state(url="https://gemini.google.com/app/old", turns=2, user_turns=1,
+                          response_count=1, last_response="old")
+        new = fresh_state()
+        cdp = FakeCdp(states=[new], replies={g.NEW_CHAT_JS: {"clicked": True}})
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            state, err = asyncio.run(g.ensure_empty_new_chat(cdp, old))
+        self.assertIsNone(err)
+        self.assertEqual(state["url"], "https://gemini.google.com/app")
+        self.assertIn(g.NEW_CHAT_JS, cdp.js_exprs)
+
+    def test_ensure_new_chat_unavailable(self):
+        old = fresh_state(url="https://gemini.google.com/app/old", turns=1, user_turns=1)
+        cdp = FakeCdp(states=[old], replies={g.NEW_CHAT_JS: {"clicked": False}})
+        state, err = asyncio.run(g.ensure_empty_new_chat(cdp, old))
+        self.assertEqual(err, "new_chat_failed")
+        self.assertEqual(state["url"], "https://gemini.google.com/app/old")
+
+
+class TestSelectModel(BridgeTestCase):
+    def test_current_model_already_matches(self):
+        cdp = FakeCdp(replies={})
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback = asyncio.run(g.select_model(cdp, "네온 하이", fresh_state(model="Neon High")))
+        self.assertEqual(selected, "Neon High")
+        self.assertFalse(fallback)
+        self.assertEqual(cdp.js_exprs, [])
+
+    def test_selects_menu_option(self):
+        options = [{"index": 0, "text": "Gemini 2.5 Flash"}, {"index": 1, "text": "Neon High"}]
+        cdp = FakeCdp(replies={
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: options,
+            g.model_click_js(1): True,
+        })
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback = asyncio.run(
+                g.select_model(cdp, "네온 하이", fresh_state(model="Gemini 2.5 Flash")))
+        self.assertEqual(selected, "Neon High")
+        self.assertFalse(fallback)
+        self.assertIn(g.model_click_js(1), cdp.js_exprs)
+
+    def test_missing_option_falls_back_and_closes_menu(self):
+        cdp = FakeCdp(replies={
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Gemini 2.5 Flash"}],
+        })
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback = asyncio.run(
+                g.select_model(cdp, "네온 하이", fresh_state(model="Gemini 2.5 Flash")))
+        self.assertEqual(selected, "Gemini 2.5 Flash")
+        self.assertTrue(fallback)
+        escapes = [c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent" and c[1].get("key") == "Escape"]
+        self.assertTrue(escapes)
+
+    def test_missing_dropdown_falls_back(self):
+        cdp = FakeCdp(replies={g.MODEL_OPEN_JS: False})
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback = asyncio.run(
+                g.select_model(cdp, "Pro", fresh_state(model="Gemini 2.5 Flash")))
+        self.assertEqual(selected, "Gemini 2.5 Flash")
+        self.assertTrue(fallback)
+
+
+class TestLoginAndLaunch(BridgeTestCase):
+    def test_build_commands(self):
+        profile = Path("/tmp/p")
+        visible = g.build_visible_cmd(profile, g.GEMINI_APP_URL, Path("/fake/chrome"))
+        headless = g.build_headless_cmd(profile, g.GEMINI_APP_URL, Path("/fake/chrome"))
+        self.assertIn("--disable-blink-features=AutomationControlled", visible)
+        self.assertNotIn("--headless=new", visible)
+        self.assertIn(f"--user-data-dir={profile}", visible)
+        self.assertIn(g.GEMINI_APP_URL, visible)
+        self.assertIn("--headless=new", headless)
+        self.assertIn("--disable-blink-features=AutomationControlled", headless)
+        self.assertIn(g.GEMINI_APP_URL, headless)
+
+    def test_login_open_preserves_display_and_launches_visible(self):
+        tmp, profile = make_profile()
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return FakeProc(pid=777)
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("/fake/chrome")), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0", "HOME": "/tmp"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["pid"], 777)
+        self.assertEqual(result["display"], ":0")
+        self.assertEqual(len(calls), 1)
+        cmd, kwargs = calls[0]
+        self.assertIn("--disable-blink-features=AutomationControlled", cmd)
+        self.assertNotIn("--headless=new", cmd)
+        self.assertIn(g.GEMINI_APP_URL, cmd)
+        self.assertEqual(kwargs["env"]["DISPLAY"], ":0")
+        self.assertTrue((profile.parent / "web-bridge.lock").exists())
+
+    def test_login_open_needs_display(self):
+        tmp, profile = make_profile()
+        with mock.patch.object(g, "IS_WINDOWS", False), \
+                mock.patch.object(g.subprocess, "Popen") as popen:
+            result = g.login_open(profile_dir=profile, env={})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "no_display")
+        popen.assert_not_called()
+
+    def test_login_open_already_running(self):
+        tmp, profile = make_profile()
+        with mock.patch.object(g, "_live_port", return_value=9999), \
+                mock.patch.object(g.subprocess, "Popen") as popen:
+            result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0"})
+        self.assertEqual(result["error"], "browser_already_running")
+        popen.assert_not_called()
+
+    def test_login_open_busy_lock(self):
+        tmp, profile = make_profile()
+        lock_path = profile.parent / "web-bridge.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "w")
+        g._lock_nonblocking(handle)
+        try:
+            with mock.patch.object(g.subprocess, "Popen") as popen:
+                result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0"})
+            self.assertEqual(result["error"], "busy")
+            popen.assert_not_called()
+        finally:
+            handle.close()
+
+    def test_login_close_no_browser(self):
+        tmp, profile = make_profile()
+        with mock.patch.object(g, "_live_port", return_value=None):
+            result = g.login_close(profile_dir=profile)
+        self.assertTrue(result["ok"])
+        self.assertIn("no browser", result["detail"])
+
+
+class TestCliJson(BridgeTestCase):
+    def invoke(self, argv):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            g.main(argv)
+        text = buf.getvalue()
+        return json.loads(text), text
+
+    def test_login_commands_json(self):
+        with mock.patch.object(g, "login_open", return_value={"ok": True, "pid": 11}):
+            data, _ = self.invoke(["login-open"])
+        self.assertEqual(data, {"ok": True, "pid": 11})
+        with mock.patch.object(g, "login_close", return_value={"ok": True, "closed": True}):
+            data, _ = self.invoke(["login-close"])
+        self.assertEqual(data, {"ok": True, "closed": True})
+
+    def test_status_json(self):
+        async def fake_status():
+            return {"ok": True, "logged_in": True, "ready": True, "input_ready": True,
+                    "model": "Neon High", "url": g.GEMINI_APP_URL, "login_required": False}
+
+        with mock.patch.object(g, "run_status", fake_status):
+            data, _ = self.invoke(["status"])
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["logged_in"])
+        self.assertEqual(data["model"], "Neon High")
+
+    def test_review_json_positional_file_and_stdin(self):
+        seen = []
+
+        async def fake_review(prompt, model, wait):
+            seen.append((prompt, model, wait))
+            return {"ok": True, "reply": "ok", "conversation_url": g.GEMINI_APP_URL + "/abc",
+                    "selected_model": model, "model_fallback": False}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            data, _ = self.invoke(["review", "코드봐줘", "--model", "Pro", "--wait", "5"])
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["conversation_url"], g.GEMINI_APP_URL + "/abc")
+            self.assertEqual(seen[-1], ("코드봐줘", "Pro", 5.0))
+
+            tmp = Path(tempfile.mkdtemp())
+            f = tmp / "p.txt"
+            f.write_text("파일 내용", encoding="utf-8")
+            self.invoke(["review", "--prompt-file", str(f)])
+            self.assertEqual(seen[-1][0], "파일 내용")
+
+            with mock.patch.object(sys, "stdin", io.StringIO("표준입력 내용")):
+                self.invoke(["review", "-"])
+            self.assertEqual(seen[-1][0], "표준입력 내용")
+
+    def test_review_invalid_prompt_json(self):
+        with mock.patch.object(g, "run_review") as run:
+            data, _ = self.invoke(["review", "a", "--prompt-file", "/tmp/x"])
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "invalid_prompt")
+        run.assert_not_called()
+
+
+class TestReviewFlow(BridgeTestCase):
+    def run_flow(self, states, requested="네온 하이", wait=5.0, replies=None, **review_kw):
+        tmp, profile = make_profile()
+        proc = FakeProc()
+        cdp = FakeCdp(states=states, replies=replies or {})
+        new_calls, close_calls, target_close = [], [], []
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            new_calls.append((port, url))
+            return "ws://fake", "target-1"
+
+        async def fake_close_browser(port):
+            close_calls.append(port)
+
+        async def fake_close_target(port, tid):
+            target_close.append((port, tid))
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        with mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g, "POLL_S", 0.01), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(
+                g.run_review("review this", model=requested, wait=wait, profile_dir=profile,
+                             **review_kw))
+        return result, cdp, proc, profile, new_calls, close_calls, target_close
+
+    def success_states(self):
+        initial = fresh_state()
+        conv = "https://gemini.google.com/app/conv-123"
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["review this"],
+                           response_count=0, last_response="", stop_visible=True)
+        stream = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
+                             response_count=1, last_response="부분", stop_visible=True)
+        final = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
+                            response_count=1, last_response="최종 답변", stop_visible=False)
+        return [initial, sent, stream, final]
+
+    def test_review_opens_new_chat_and_returns_reply(self):
+        options = [{"index": 0, "text": "Neon High"}, {"index": 1, "text": "Gemini 2.5 Flash"}]
+        replies = {
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: options,
+            g.model_click_js(0): True,
+            g.FOCUS_INPUT_JS: True,
+        }
+        result, cdp, proc, profile, new_calls, close_calls, target_close = self.run_flow(
+            self.success_states(), replies=replies)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reply"], "최종 답변")
+        self.assertEqual(result["conversation_url"], "https://gemini.google.com/app/conv-123")
+        self.assertEqual(result["selected_model"], "Neon High")
+        self.assertFalse(result["model_fallback"])
+        self.assertEqual(result["requested_model"], "네온 하이")
+        self.assertTrue(result["complete"])
+        self.assertEqual(new_calls, [(9333, g.GEMINI_APP_URL)])
+        self.assertEqual(close_calls, [9333])
+        self.assertEqual(target_close, [])
+        self.assertTrue(proc.waited)
+        inserted = [c for c in cdp.calls if c[0] == "Input.insertText"]
+        self.assertEqual(inserted[0][1]["text"], "review this")
+        enters = [c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent" and c[1].get("key") == "Enter"]
+        self.assertTrue(enters)
+        handle = open(profile.parent / "web-bridge.lock", "w")
+        try:
+            g._lock_nonblocking(handle)
+        finally:
+            handle.close()
+
+    def test_review_model_fallback_is_reported(self):
+        replies = {
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Gemini 2.5 Flash"}],
+            g.FOCUS_INPUT_JS: True,
+        }
+        result, *_ = self.run_flow(self.success_states(), replies=replies)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["selected_model"], "Gemini 2.5 Flash")
+        self.assertTrue(result["model_fallback"])
+
+    def test_review_logged_out(self):
+        state = fresh_state(url="https://accounts.google.com/ServiceLogin", input_ready=False,
+                            login_required=True, logged_in=False)
+        result, cdp, proc, profile, new_calls, close_calls, _ = self.run_flow([state])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "logged_out")
+        self.assertEqual(new_calls, [(9333, g.GEMINI_APP_URL)])
+        self.assertEqual(close_calls, [9333])
+        self.assertTrue(proc.waited)
+
+    def test_review_timeout_is_ok_false(self):
+        initial = fresh_state(model="Neon High")
+        conv = "https://gemini.google.com/app/conv-timeout"
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["review this"],
+                           response_count=0, last_response="", stop_visible=True)
+        stream = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
+                             response_count=1, last_response="계속 생성 중", stop_visible=True)
+        result, *_ = self.run_flow([initial, sent, stream], wait=0.05,
+                                   replies={g.FOCUS_INPUT_JS: True})
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "timeout")
+        self.assertTrue(result["sent"])
+        self.assertEqual(result["conversation_url"], conv)
+
+    def test_status_without_profile(self):
+        tmp = Path(tempfile.mkdtemp())
+        result = asyncio.run(g.run_status(profile_dir=tmp / "missing"))
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["logged_in"])
+        self.assertFalse(result["input_ready"])
+        self.assertIsNone(result["model"])
+
+
+def ai_fresh_state(**over):
+    state = {
+        "url": g.AI_STUDIO_URL,
+        "host": "aistudio.google.com",
+        "input_ready": True,
+        "login_required": False,
+        "logged_in": True,
+        "turns": 0,
+        "user_turns": 0,
+        "user_texts": [],
+        "response_count": 0,
+        "last_response": "",
+        "stop_visible": False,
+        "model": "Gemini 4 Hydrogen gemini-4-hydrogen",
+        "thinking_level": "High",
+        "api_key_found": True,
+        "api_key_aria_label": "No API key selected",
+        "api_key_text": "key_off",
+    }
+    state.update(over)
+    return state
+
+
+class FakeAiCdp(FakeCdp):
+    def __init__(self, states=(), replies=None, calls=None):
+        super().__init__(states=(), replies=replies, calls=calls)
+        self.ai_states = list(states)
+        self._ai_state_index = 0
+
+    async def js(self, expr):
+        if expr == g.AI_STUDIO_STATE_JS:
+            self.js_exprs.append(expr)
+            if not self.ai_states:
+                return {}
+            if self._ai_state_index < len(self.ai_states) - 1:
+                state = self.ai_states[self._ai_state_index]
+                self._ai_state_index += 1
+                return state
+            return self.ai_states[-1]
+        return await super().js(expr)
+
+
+class TestAiStudioGuardMapAndCli(BridgeTestCase):
+    def test_api_key_safety_guard_logic(self):
+        self.assertTrue(g.is_no_api_key_selected(
+            {"found": True, "aria_label": "No API key selected", "text": "key_off"}))
+        self.assertTrue(g.is_no_api_key_selected(
+            {"found": True, "aria_label": "No API key selected", "text": "key"}))
+        self.assertTrue(g.is_no_api_key_selected(
+            {"found": True, "aria_label": "", "text": "key_off"}))
+        self.assertFalse(g.is_no_api_key_selected(
+            {"found": True, "aria_label": "Paid API key selected", "text": "key"}))
+        self.assertFalse(g.is_no_api_key_selected({"found": False, "aria_label": "", "text": ""}))
+        self.assertFalse(g.is_no_api_key_selected(None))
+        self.assertEqual(g.api_key_status_label(
+            {"aria_label": "No API key selected"}), "no_api_key_selected")
+        self.assertEqual(g.api_key_status_label({"aria_label": "Paid"}), "paid_api_key_selected")
+
+    def test_aistudio_verified_dom_selectors_present(self):
+        self.assertIn('textarea[aria-label="Enter a prompt"]', g.AI_STUDIO_STATE_JS)
+        self.assertIn("ms-chat-turn", g.AI_STUDIO_STATE_JS)
+        self.assertIn("ms-thought-chunk", g.AI_STUDIO_STATE_JS)
+        self.assertIn("button.model-selector-card", g.AI_MODEL_OPEN_JS)
+        self.assertIn("ms-model-carousel-row button.content-button", g.AI_MODEL_OPTIONS_JS)
+        self.assertIn('mat-select[aria-label="Thinking Level"]', g.AI_THINKING_STATE_JS)
+        self.assertIn("mat-option", g.AI_THINKING_OPTIONS_JS)
+        self.assertIn("button.ctrl-enter-submits", g.AI_STUDIO_SEND_JS)
+        self.assertIn("button.paid-api-key-button", g.API_KEY_STATUS_JS)
+
+    def test_model_matching_skips_paid_options(self):
+        options = [
+            {"index": 0, "text": "Gemini 4 Hydrogen gemini-4-hydrogen", "paid": False},
+            {"index": 1, "text": "Gemini 4 Neon gemini-4-neon", "paid": False},
+            {"index": 2, "text": "Gemini 4 Carbon gemini-4-carbon Paid", "paid": True},
+        ]
+        self.assertEqual(g.choose_ai_studio_model("네온 하이", options), 1)
+        self.assertEqual(g.choose_ai_studio_model("Gemini 4 Neon High", options), 1)
+        self.assertIsNone(g.choose_ai_studio_model("네온 하이", [
+            {"index": 0, "text": "Gemini 4 Neon gemini-4-neon Paid", "paid": True},
+            {"index": 1, "text": "Gemini 4 Carbon gemini-4-carbon", "paid": False},
+        ]))
+
+    def test_thinking_level_mapping_and_option_choice(self):
+        self.assertEqual(g.ai_studio_thinking_level("네온 하이"), "High")
+        self.assertEqual(g.ai_studio_thinking_level("네온 로우"), "Low")
+        self.assertEqual(g.ai_studio_thinking_level("neon medium"), "Medium")
+        self.assertEqual(g.ai_studio_thinking_level("네온"), "High")
+        options = [{"index": 0, "text": "Low"}, {"index": 1, "text": "Medium"},
+                   {"index": 2, "text": "High"}]
+        self.assertEqual(g.choose_ai_thinking_option("High", options), 2)
+        self.assertIsNone(g.choose_ai_thinking_option("High", [{"text": "Low"}]))
+
+    def test_cli_defaults_and_source_options(self):
+        review = g.build_parser().parse_args(["review", "hello"])
+        self.assertEqual(review.source, "aistudio")
+        self.assertEqual(review.model, "네온 하이")
+        self.assertIsNone(review.system_instruction)
+        self.assertIsNone(review.system_file)
+        both = g.build_parser().parse_args(
+            ["review", "hello", "--source", "both", "--system-instruction", "be strict"])
+        self.assertEqual(both.source, "both")
+        self.assertEqual(both.system_instruction, "be strict")
+        status = g.build_parser().parse_args(["status"])
+        self.assertEqual(status.source, "web")
+        status_ai = g.build_parser().parse_args(["status", "--source", "aistudio"])
+        self.assertEqual(status_ai.source, "aistudio")
+
+    def test_resolve_system_instruction(self):
+        tmp = Path(tempfile.mkdtemp())
+        f = tmp / "sys.txt"
+        f.write_text("파일 시스템 지침", encoding="utf-8")
+        self.assertEqual(g.resolve_system_instruction("직접 지침", None), "직접 지침")
+        self.assertEqual(g.resolve_system_instruction(None, str(f)), "파일 시스템 지침")
+        self.assertIsNone(g.resolve_system_instruction(None, None))
+        with self.assertRaises(g.PromptError):
+            g.resolve_system_instruction("a", str(f))
+        with self.assertRaises(g.PromptError):
+            g.resolve_system_instruction(None, "/no/such/file")
+
+    def test_cli_passes_source_and_system_instruction(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append((prompt, kwargs))
+            return {"ok": True, "source": kwargs.get("source")}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            data, _ = TestCliJson().invoke(
+                ["review", "hi", "--source", "both", "--system-instruction", "be strict",
+                 "--model", "Neon High", "--wait", "3"])
+        self.assertTrue(data["ok"])
+        self.assertEqual(seen[-1][0], "hi")
+        self.assertEqual(seen[-1][1]["source"], "both")
+        self.assertEqual(seen[-1][1]["system_instruction"], "be strict")
+        self.assertEqual(seen[-1][1]["model"], "Neon High")
+        self.assertEqual(seen[-1][1]["wait"], 3.0)
+
+    def test_cli_status_passes_source(self):
+        seen = []
+
+        async def fake_status(**kwargs):
+            seen.append(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_status", fake_status):
+            TestCliJson().invoke(["status", "--source", "aistudio"])
+        self.assertEqual(seen[-1], {"source": "aistudio"})
+
+    def test_status_result_aistudio_fields(self):
+        result = g._status_result(ai_fresh_state(), source="aistudio")
+        self.assertEqual(result["source"], "aistudio")
+        self.assertEqual(result["api_key_status"], "no_api_key_selected")
+        self.assertEqual(result["thinking_level"], "High")
+        self.assertTrue(result["logged_in"])
+        paid = g._status_result(
+            ai_fresh_state(api_key_aria_label="Paid API key selected", api_key_text="key"),
+            source="aistudio")
+        self.assertEqual(paid["api_key_status"], "paid_api_key_selected")
+
+
+class TestAiStudioSelection(BridgeTestCase):
+    def test_selects_neon_and_high_thinking(self):
+        replies = {
+            g.AI_MODEL_OPEN_JS: True,
+            g.AI_MODEL_OPTIONS_JS: [
+                {"index": 0, "text": "Gemini 4 Hydrogen gemini-4-hydrogen", "paid": False},
+                {"index": 1, "text": "Gemini 4 Neon gemini-4-neon", "paid": False},
+                {"index": 2, "text": "Gemini 4 Carbon gemini-4-carbon Paid", "paid": True},
+            ],
+            g.ai_model_click_js(1): True,
+            g.AI_THINKING_STATE_JS: {"found": True, "value": "Low"},
+            g.AI_THINKING_OPEN_JS: True,
+            g.AI_THINKING_OPTIONS_JS: [{"index": 0, "text": "Low"}, {"index": 1, "text": "High"}],
+            g.ai_thinking_click_js(1): True,
+        }
+        cdp = FakeCdp(replies=replies)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback, thinking = asyncio.run(
+                g.select_ai_studio_model(cdp, "네온 하이", ai_fresh_state()))
+        self.assertIn("Gemini 4 Neon", selected)
+        self.assertFalse(fallback)
+        self.assertEqual(thinking, "High")
+        self.assertIn(g.ai_model_click_js(1), cdp.js_exprs)
+        self.assertIn(g.ai_thinking_click_js(1), cdp.js_exprs)
+
+    def test_already_selected_neon_and_high_does_not_open_menus(self):
+        replies = {g.AI_THINKING_STATE_JS: {"found": True, "value": "High"}}
+        cdp = FakeCdp(replies=replies)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback, thinking = asyncio.run(
+                g.select_ai_studio_model(
+                    cdp, "네온 하이",
+                    ai_fresh_state(model="Gemini 4 Neon gemini-4-neon", thinking_level="High")))
+        self.assertIn("Gemini 4 Neon", selected)
+        self.assertFalse(fallback)
+        self.assertEqual(thinking, "High")
+        self.assertNotIn(g.AI_MODEL_OPEN_JS, cdp.js_exprs)
+        self.assertNotIn(g.AI_THINKING_OPEN_JS, cdp.js_exprs)
+
+    def test_paid_neon_is_never_picked_and_reports_fallback(self):
+        replies = {
+            g.AI_MODEL_OPEN_JS: True,
+            g.AI_MODEL_OPTIONS_JS: [
+                {"index": 0, "text": "Gemini 4 Neon gemini-4-neon Paid", "paid": True},
+            ],
+        }
+        cdp = FakeCdp(replies=replies)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback, thinking = asyncio.run(
+                g.select_ai_studio_model(
+                    cdp, "네온 하이",
+                    ai_fresh_state(model="Gemini 4 Hydrogen gemini-4-hydrogen",
+                                   thinking_level="High")))
+        self.assertEqual(selected, "Gemini 4 Hydrogen gemini-4-hydrogen")
+        self.assertTrue(fallback)
+        self.assertEqual(thinking, "High")
+        self.assertNotIn(g.ai_model_click_js(0), cdp.js_exprs)
+        escapes = [c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent" and c[1].get("key") == "Escape"]
+        self.assertTrue(escapes)
+
+
+class TestAiStudioReviewFlow(BridgeTestCase):
+    def run_flow(self, states, replies=None, requested="네온 하이", wait=5.0,
+                 system_instruction=None):
+        tmp, profile = make_profile()
+        proc = FakeProc()
+        cdp = FakeAiCdp(states=states, replies=replies or {})
+        new_calls, close_calls, target_close = [], [], []
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            new_calls.append((port, url))
+            return "ws://fake", "target-1"
+
+        async def fake_close_browser(port):
+            close_calls.append(port)
+
+        async def fake_close_target(port, tid):
+            target_close.append((port, tid))
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        with mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g, "POLL_S", 0.01), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(
+                g.run_review("review this", model=requested, wait=wait, profile_dir=profile,
+                             source="aistudio", system_instruction=system_instruction))
+        return result, cdp, proc, profile, new_calls, close_calls, target_close
+
+    def success_replies(self):
+        return {
+            g.API_KEY_STATUS_JS: {"found": True, "aria_label": "No API key selected",
+                                  "text": "key_off"},
+            g.AI_MODEL_OPEN_JS: True,
+            g.AI_MODEL_OPTIONS_JS: [
+                {"index": 0, "text": "Gemini 4 Hydrogen gemini-4-hydrogen", "paid": False},
+                {"index": 1, "text": "Gemini 4 Neon gemini-4-neon", "paid": False},
+                {"index": 2, "text": "Gemini 4 Carbon gemini-4-carbon Paid", "paid": True},
+            ],
+            g.ai_model_click_js(1): True,
+            g.AI_THINKING_STATE_JS: {"found": True, "value": "Low"},
+            g.AI_THINKING_OPEN_JS: True,
+            g.AI_THINKING_OPTIONS_JS: [{"index": 0, "text": "Low"}, {"index": 1, "text": "High"}],
+            g.ai_thinking_click_js(1): True,
+            g.AI_STUDIO_FOCUS_JS: True,
+            g.AI_STUDIO_SEND_JS: True,
+        }
+
+    def success_states(self):
+        conv = "https://aistudio.google.com/prompts/conv-123"
+        initial = ai_fresh_state()
+        sent = ai_fresh_state(url=conv, turns=1, user_turns=1, user_texts=["review this"],
+                              response_count=0, last_response="", stop_visible=True)
+        stream = ai_fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
+                                response_count=1, last_response="부분", stop_visible=True)
+        final = ai_fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
+                               response_count=1, last_response="최종 답변 AI Studio", stop_visible=False)
+        return [initial, sent, stream, final]
+
+    def test_aistudio_review_opens_new_chat_and_returns_fields(self):
+        result, cdp, proc, profile, new_calls, close_calls, target_close = self.run_flow(
+            self.success_states(), replies=self.success_replies())
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["source"], "aistudio")
+        self.assertEqual(result["api_key_status"], "no_api_key_selected")
+        self.assertIn("Gemini 4 Neon", result["selected_model"])
+        self.assertEqual(result["thinking_level"], "High")
+        self.assertFalse(result["model_fallback"])
+        self.assertEqual(result["reply"], "최종 답변 AI Studio")
+        self.assertEqual(result["conversation_url"], "https://aistudio.google.com/prompts/conv-123")
+        self.assertEqual(new_calls, [(9333, g.AI_STUDIO_URL)])
+        self.assertEqual(close_calls, [9333])
+        self.assertEqual(target_close, [])
+        self.assertTrue(proc.waited)
+        inserted = [c for c in cdp.calls if c[0] == "Input.insertText"]
+        self.assertEqual(inserted[0][1]["text"], "review this")
+        self.assertIn(g.AI_STUDIO_SEND_JS, cdp.js_exprs)
+
+    def test_aistudio_applies_system_instruction_when_supported(self):
+        replies = self.success_replies()
+        replies[g.ai_system_set_js("You are strict")] = True
+        result, *_ = self.run_flow(
+            self.success_states(), replies=replies,
+            system_instruction="You are strict")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["system_instruction_applied"])
+
+    def test_paid_api_key_selected_blocks_before_sending(self):
+        replies = {
+            g.API_KEY_STATUS_JS: {"found": True, "aria_label": "Paid API key selected",
+                                  "text": "key"},
+        }
+        result, cdp, proc, profile, new_calls, close_calls, _ = self.run_flow(
+            [ai_fresh_state()], replies=replies)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "paid_api_key_selected")
+        self.assertEqual(result["source"], "aistudio")
+        self.assertEqual(result["api_key_status"], "paid_api_key_selected")
+        self.assertEqual(new_calls, [(9333, g.AI_STUDIO_URL)])
+        self.assertEqual(close_calls, [9333])
+        self.assertNotIn(g.AI_MODEL_OPEN_JS, cdp.js_exprs)
+        self.assertNotIn(g.AI_STUDIO_SEND_JS, cdp.js_exprs)
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.insertText"])
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent"])
+
+    def test_unknown_api_key_state_blocks_before_sending(self):
+        replies = {g.API_KEY_STATUS_JS: {"found": False, "aria_label": "", "text": ""}}
+        result, cdp, *_ = self.run_flow([ai_fresh_state()], replies=replies)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "paid_api_key_selected")
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.insertText"])
+        self.assertNotIn(g.AI_STUDIO_SEND_JS, cdp.js_exprs)
+
+    def test_api_key_becoming_unsafe_after_typing_still_blocks_send(self):
+        count = {"n": 0}
+
+        def key_status():
+            count["n"] += 1
+            if count["n"] == 1:
+                return {"found": True, "aria_label": "No API key selected", "text": "key_off"}
+            return {"found": True, "aria_label": "Paid API key selected", "text": "key"}
+
+        replies = {
+            g.API_KEY_STATUS_JS: key_status,
+            g.AI_THINKING_STATE_JS: {"found": True, "value": "High"},
+            g.AI_STUDIO_FOCUS_JS: True,
+            g.AI_STUDIO_SEND_JS: True,
+        }
+        result, cdp, *_ = self.run_flow(
+            [ai_fresh_state(model="Gemini 4 Neon gemini-4-neon")], replies=replies)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "paid_api_key_selected")
+        self.assertTrue([c for c in cdp.calls if c[0] == "Input.insertText"])
+        self.assertNotIn(g.AI_STUDIO_SEND_JS, cdp.js_exprs)
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent"])
+
+    def test_review_both_runs_aistudio_then_web_sequentially(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append((kwargs.get("source"), kwargs.get("system_instruction")))
+            return {"ok": True, "source": kwargs.get("source"), "reply": "ok"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="both", system_instruction="sys rule"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "both")
+        self.assertEqual(result["aistudio"]["source"], "aistudio")
+        self.assertEqual(result["web"]["source"], "web")
+        self.assertEqual(calls, [("aistudio", "sys rule"), ("web", None)])
+
+    def test_review_both_reports_failure_if_either_fails(self):
+        async def fake_single(prompt, **kwargs):
+            if kwargs.get("source") == "web":
+                return {"ok": False, "error": "timeout", "source": "web"}
+            return {"ok": True, "source": "aistudio"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review("review this", source="both"))
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["aistudio"]["ok"])
+        self.assertFalse(result["web"]["ok"])
+
+    def test_status_both_runs_aistudio_then_web(self):
+        calls = []
+
+        async def fake_single(profile_dir, source="web"):
+            calls.append((profile_dir, source))
+            return {"ok": True, "source": source}
+
+        with mock.patch.object(g, "_run_status_single", fake_single):
+            result = asyncio.run(g.run_status(profile_dir="/tmp/profile", source="both"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "both")
+        self.assertEqual(result["aistudio"]["source"], "aistudio")
+        self.assertEqual(result["web"]["source"], "web")
+        self.assertEqual(calls, [("/tmp/profile", "aistudio"), ("/tmp/profile", "web")])
+
+    def test_invalid_source_is_rejected(self):
+        result = asyncio.run(g.run_review("x", source="nope"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "invalid_source")
+        status = asyncio.run(g.run_status(source="nope"))
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["error"], "invalid_source")
+
+
+class TestAutoFallbackAndProfiles(BridgeTestCase):
+    def test_auto_uses_aistudio_when_it_succeeds(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append((kwargs.get("source"), kwargs.get("system_instruction")))
+            return {"ok": True, "source": "aistudio", "reply": "ok", "selected_model": "Neon"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="auto", system_instruction="sys rule"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "auto")
+        self.assertEqual(result["used_source"], "aistudio")
+        self.assertFalse(result["fallback_triggered"])
+        self.assertNotIn("fallback_reason", result)
+        self.assertEqual(calls, [("aistudio", "sys rule")])
+
+    def test_auto_falls_back_to_web_and_records_fields(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append((kwargs.get("source"), kwargs.get("system_instruction")))
+            if kwargs.get("source") == "aistudio":
+                return {"ok": False, "source": "aistudio", "error": "paid_api_key_selected"}
+            return {"ok": True, "source": "web", "reply": "web ok", "selected_model": "Neon High"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="auto", system_instruction="sys rule"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "auto")
+        self.assertEqual(result["used_source"], "web")
+        self.assertTrue(result["fallback_triggered"])
+        self.assertEqual(result["fallback_reason"], "paid_api_key_selected")
+        self.assertEqual(result["reply"], "web ok")
+        self.assertEqual(calls, [("aistudio", "sys rule"), ("web", None)])
+
+    def test_fallback_web_flag_routes_aistudio_through_auto(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append(kwargs.get("source"))
+            if kwargs.get("source") == "aistudio":
+                return {"ok": False, "error": "timeout"}
+            return {"ok": True, "source": "web", "reply": "ok"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="aistudio", fallback_web=True))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "auto")
+        self.assertEqual(result["used_source"], "web")
+        self.assertTrue(result["fallback_triggered"])
+        self.assertEqual(result["fallback_reason"], "timeout")
+        self.assertEqual(calls, ["aistudio", "web"])
+
+    def test_auto_both_fail_returns_web_failure_with_fallback_reason(self):
+        async def fake_single(prompt, **kwargs):
+            if kwargs.get("source") == "aistudio":
+                return {"ok": False, "error": "paid_api_key_selected"}
+            return {"ok": False, "error": "timeout", "source": "web"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review("review this", source="auto"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["source"], "auto")
+        self.assertEqual(result["used_source"], "web")
+        self.assertTrue(result["fallback_triggered"])
+        self.assertEqual(result["fallback_reason"], "paid_api_key_selected")
+        self.assertEqual(result["error"], "timeout")
+
+    def test_status_auto_falls_back_to_web(self):
+        calls = []
+
+        async def fake_single(profile_dir, source="web"):
+            calls.append(source)
+            if source == "aistudio":
+                return {"ok": True, "source": "aistudio", "logged_in": False, "ready": False}
+            return {"ok": True, "source": "web", "logged_in": True, "ready": True}
+
+        with mock.patch.object(g, "_run_status_single", fake_single):
+            result = asyncio.run(g.run_status(source="auto"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["source"], "auto")
+        self.assertEqual(result["used_source"], "web")
+        self.assertTrue(result["fallback_triggered"])
+        self.assertEqual(result["fallback_reason"], "not_logged_in")
+        self.assertEqual(calls, ["aistudio", "web"])
+
+    def test_profile_dir_mapping_and_validation(self):
+        self.assertEqual(g.profile_dir_for("default"), g._default_profile_dir())
+        self.assertEqual(g.profile_dir_for(None), g._default_profile_dir())
+        self.assertEqual(g.profile_dir_for("sub1"),
+                         g.BRIDGE / "profiles" / "gemini-sub1" / "browser-profile")
+        self.assertEqual(g._lock_path(g.profile_dir_for("sub1")),
+                         g.BRIDGE / "profiles" / "gemini-sub1" / "web-bridge.lock")
+        with self.assertRaises(g.ProfileError):
+            g.profile_dir_for("../evil")
+        with self.assertRaises(g.ProfileError):
+            g.profile_dir_for("a/b")
+
+    def test_list_profiles_scans_gemini_dirs(self):
+        root = Path(tempfile.mkdtemp()) / "profiles"
+        (root / "gemini" / "browser-profile").mkdir(parents=True)
+        (root / "gemini-sub1" / "browser-profile").mkdir(parents=True)
+        (root / "gemini-sub2").mkdir(parents=True)
+        (root / "muse" / "bot-desktop").mkdir(parents=True)
+        result = g.list_profiles(root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["names"], ["default", "sub1", "sub2"])
+        self.assertEqual(result["default"], "default")
+        self.assertTrue(result["profiles"][0]["is_default"])
+        self.assertTrue(result["profiles"][0]["exists"])
+        self.assertIn("gemini-sub1", result["profiles"][1]["profile_dir"])
+
+    def test_cli_profile_and_fallback_profiles_options(self):
+        parser = g.build_parser()
+        for cmd in ("login-open", "login-close"):
+            self.assertEqual(parser.parse_args([cmd, "--profile", "sub1"]).profile, "sub1")
+        status = parser.parse_args(["status", "--profile", "sub1", "--fallback-profiles", "sub2,sub3"])
+        self.assertEqual(status.profile, "sub1")
+        self.assertEqual(status.fallback_profiles, "sub2,sub3")
+        review = parser.parse_args(
+            ["review", "hi", "--profile", "sub1", "--fallback-profiles", "sub2,sub3"])
+        self.assertEqual(review.profile, "sub1")
+        self.assertEqual(review.fallback_profiles, "sub2,sub3")
+        self.assertEqual(parser.parse_args(["profiles"]).action, "profiles")
+
+    def test_cli_passes_profile_options_and_profiles_command(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            TestCliJson().invoke(
+                ["review", "hi", "--profile", "sub1", "--fallback-profiles", "sub2,sub3",
+                 "--fallback-web", "--source", "aistudio"])
+        self.assertEqual(seen[-1]["profile"], "sub1")
+        self.assertEqual(seen[-1]["fallback_profiles"], "sub2,sub3")
+        self.assertTrue(seen[-1]["fallback_web"])
+        self.assertEqual(seen[-1]["source"], "aistudio")
+
+        with mock.patch.object(g, "login_open", return_value={"ok": True}) as lo:
+            TestCliJson().invoke(["login-open", "--profile", "sub1"])
+        lo.assert_called_once_with(profile_dir=g.profile_dir_for("sub1"))
+        with mock.patch.object(g, "list_profiles", return_value={"ok": True, "names": ["default"]}):
+            data, _ = TestCliJson().invoke(["profiles"])
+        self.assertEqual(data["names"], ["default"])
+
+    def test_profile_fallback_in_review(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append(kwargs.get("profile_dir"))
+            if len(calls) == 1:
+                return {"ok": False, "error": "quota_exceeded"}
+            return {"ok": True, "source": "web", "reply": "ok"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="web", profile="sub1",
+                fallback_profiles="sub2,sub3"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["profile"], "sub2")
+        self.assertEqual(result["used_profile"], "sub2")
+        self.assertTrue(result["profile_fallback_triggered"])
+        self.assertEqual(result["profile_fallback_reason"], "quota_exceeded")
+        self.assertEqual(calls, [g.profile_dir_for("sub1"), g.profile_dir_for("sub2")])
+
+    def test_profile_fallback_dedupes_and_reports_last_failure(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append((kwargs.get("source"), kwargs.get("profile_dir")))
+            return {"ok": False, "error": f"fail{len(calls)}"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review(
+                "review this", source="web", profile="default",
+                fallback_profiles="sub1,default,sub2"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["profile"], "sub2")
+        self.assertTrue(result["profile_fallback_triggered"])
+        self.assertEqual(result["error"], "fail3")
+        self.assertEqual(calls, [
+            ("web", g.profile_dir_for("default")),
+            ("web", g.profile_dir_for("sub1")),
+            ("web", g.profile_dir_for("sub2")),
+        ])
+
+    def test_profile_fallback_in_status(self):
+        calls = []
+
+        async def fake_single(profile_dir, source="web"):
+            calls.append(profile_dir)
+            if len(calls) == 1:
+                return {"ok": False, "error": "busy"}
+            return {"ok": True, "source": "web", "logged_in": True, "ready": True}
+
+        with mock.patch.object(g, "_run_status_single", fake_single):
+            result = asyncio.run(g.run_status(
+                source="web", profile="sub1", fallback_profiles="sub2"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["used_profile"], "sub2")
+        self.assertTrue(result["profile_fallback_triggered"])
+        self.assertEqual(result["profile_fallback_reason"], "busy")
+        self.assertEqual(calls, [g.profile_dir_for("sub1"), g.profile_dir_for("sub2")])
+
+    def test_invalid_profile_is_rejected(self):
+        result = asyncio.run(g.run_review("x", source="web", profile="../evil"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "invalid_profile")
+        status = asyncio.run(g.run_status(source="web", profile="../evil"))
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["error"], "invalid_profile")
+
+
+class TestDeepResearch(BridgeTestCase):
+    def test_cli_mode_and_wait_defaults(self):
+        parser = g.build_parser()
+        standard = parser.parse_args(["review", "hello"])
+        self.assertEqual(standard.mode, "standard")
+        self.assertEqual(standard.wait, 180.0)
+        deep = parser.parse_args(["review", "hello", "--mode", "deep-research"])
+        self.assertEqual(deep.mode, "deep-research")
+        self.assertEqual(deep.wait, 600.0)
+        explicit_after = parser.parse_args(
+            ["review", "hello", "--mode", "deep-research", "--wait", "42"])
+        self.assertEqual(explicit_after.wait, 42.0)
+        explicit_before = parser.parse_args(
+            ["review", "hello", "--wait", "42", "--mode", "deep-research"])
+        self.assertEqual(explicit_before.wait, 42.0)
+
+    def test_deep_research_routes_any_source_to_web(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            calls.append((kwargs.get("source"), kwargs.get("mode")))
+            return {"ok": True, "source": "web", "mode": "deep-research", "reply": "report"}
+
+        for src in ("aistudio", "auto", "both"):
+            calls.clear()
+            with mock.patch.object(g, "_run_single_review", fake_single):
+                result = asyncio.run(g.run_review(
+                    "research this", source=src, mode="deep-research", force=True))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["mode"], "deep-research")
+            self.assertEqual(calls, [("web", "deep-research")])
+
+    def test_select_web_deep_research_clicks_verified_menu_path(self):
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+        }
+        cdp = FakeCdp(replies=replies)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            ok = asyncio.run(g.select_web_deep_research(cdp))
+        self.assertTrue(ok)
+        self.assertEqual(cdp.js_exprs, [
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS,
+            g.DEEP_RESEARCH_SELECT_JS,
+        ])
+        self.assertIn("업로드 및 도구", g.DEEP_RESEARCH_TOOLS_OPEN_JS)
+        self.assertIn("도구 더보기", g.DEEP_RESEARCH_MORE_TOOLS_JS)
+        self.assertIn("menuitemcheckbox", g.DEEP_RESEARCH_SELECT_JS)
+        self.assertIn("리서치", g.DEEP_RESEARCH_START_JS)
+        self.assertIn(r"start\s*research", g.DEEP_RESEARCH_START_JS)
+
+    def test_select_web_deep_research_closes_menu_on_failure(self):
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: False,
+        }
+        cdp = FakeCdp(replies=replies)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            ok = asyncio.run(g.select_web_deep_research(cdp))
+        self.assertFalse(ok)
+        escapes = [c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent" and c[1].get("key") == "Escape"]
+        self.assertTrue(escapes)
+
+    def run_deep_flow(self, states, replies, wait=5.0):
+        tmp, profile = make_profile()
+        proc = FakeProc()
+        cdp = FakeCdp(states=states, replies=replies)
+        new_calls, close_calls = [], []
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            new_calls.append((port, url))
+            return "ws://fake", "target-1"
+
+        async def fake_close_browser(port):
+            close_calls.append(port)
+
+        async def fake_close_target(port, tid):
+            pass
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        with mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g, "POLL_S", 0.01), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(g.run_review(
+                "research this", model="네온 하이", wait=wait, profile_dir=profile,
+                source="web", mode="deep-research"))
+        return result, cdp, new_calls, close_calls
+
+    def test_deep_research_clicks_start_and_collects_final_report(self):
+        conv = "https://gemini.google.com/app/conv-deep"
+        initial = fresh_state(model="Neon High")
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["research this"],
+                           response_count=0, stop_visible=True, model="Neon High")
+        plan = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                           response_count=1, last_response="Research Plan: ...",
+                           stop_visible=False, model="Neon High")
+        stream = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                             response_count=1, last_response="보고서 작성 중",
+                             stop_visible=True, model="Neon High")
+        final = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                            response_count=1, last_response="최종 Deep Research 보고서",
+                            stop_visible=False, model="Neon High")
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+            g.FOCUS_INPUT_JS: True,
+            g.CLICK_SEND_JS: True,
+            g.DEEP_RESEARCH_START_JS: "Start research",
+        }
+        result, cdp, new_calls, close_calls = self.run_deep_flow(
+            [initial, sent, plan, stream, final], replies)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["source"], "web")
+        self.assertEqual(result["mode"], "deep-research")
+        self.assertEqual(result["reply"], "최종 Deep Research 보고서")
+        self.assertTrue(result["complete"])
+        self.assertIn(g.DEEP_RESEARCH_TOOLS_OPEN_JS, cdp.js_exprs)
+        self.assertIn(g.DEEP_RESEARCH_MORE_TOOLS_JS, cdp.js_exprs)
+        self.assertIn(g.DEEP_RESEARCH_SELECT_JS, cdp.js_exprs)
+        self.assertIn(g.DEEP_RESEARCH_START_JS, cdp.js_exprs)
+        self.assertEqual(new_calls, [(9333, g.GEMINI_APP_URL)])
+        self.assertEqual(close_calls, [9333])
+
+    def test_deep_research_unavailable_is_reported(self):
+        replies = {g.DEEP_RESEARCH_TOOLS_OPEN_JS: False}
+        result, cdp, new_calls, close_calls = self.run_deep_flow(
+            [fresh_state(model="Neon High")], replies)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "deep_research_unavailable")
+        self.assertEqual(result["source"], "web")
+        self.assertEqual(result["mode"], "deep-research")
+        self.assertNotIn(g.FOCUS_INPUT_JS, cdp.js_exprs)
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.insertText"])
+
+    def test_deep_research_plan_timeout_is_reported(self):
+        conv = "https://gemini.google.com/app/conv-deep-timeout"
+        initial = fresh_state(model="Neon High")
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["research this"],
+                           response_count=0, stop_visible=True, model="Neon High")
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+            g.FOCUS_INPUT_JS: True,
+            g.CLICK_SEND_JS: True,
+            g.DEEP_RESEARCH_START_JS: False,
+        }
+        result, *_ = self.run_deep_flow([initial, sent], replies, wait=0.05)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "deep_research_plan_timeout")
+        self.assertEqual(result["mode"], "deep-research")
+
+
+AUDIT_FIELDS = {
+    "timestamp", "prompt_sha256", "prompt_len", "system_instruction_sha256", "source", "used_source", "mode",
+    "model", "profile", "used_profile", "selected_model", "ok", "error", "fallback_triggered",
+    "secrets_masked", "conversation_url", "deduped", "request_id", "reply_cache",
+}
+
+
+class TestSecretShield(BridgeTestCase):
+    def test_masks_supported_key_types(self):
+        cases = [
+            ("sk-abcdef1234567890", "OPENAI_KEY"),
+            ("sk-ant-api03-abcdef123456", "ANTHROPIC_KEY"),
+            ("ghp_abcdefgh12345678", "GITHUB_TOKEN"),
+            ("gho_abcdefgh12345678", "GITHUB_TOKEN"),
+            ("ghu_abcdefgh12345678", "GITHUB_TOKEN"),
+            ("ghs_abcdefgh12345678", "GITHUB_TOKEN"),
+            ("github_pat_abcdefghij1234567890", "GITHUB_TOKEN"),
+            ("AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345", "GOOGLE_API_KEY"),
+            ("AKIAIOSFODNN7EXAMPLE", "AWS_ACCESS_KEY"),
+            ("xoxb-1234567890-abcdef", "SLACK_TOKEN"),
+            ("xoxp-1234567890-abcdef", "SLACK_TOKEN"),
+            ("sk_live_abcdef123456", "STRIPE_KEY"),
+            ("rk_live_abcdef123456", "STRIPE_KEY"),
+            ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signature123", "JWT"),
+        ]
+        for secret, kind in cases:
+            masked, count, types = g.mask_secrets(f"before {secret} after")
+            self.assertEqual(count, 1, kind)
+            self.assertNotIn(secret, masked)
+            self.assertIn(f"[REDACTED:{kind}]", masked)
+            self.assertEqual(types, [kind])
+
+    def test_masks_pem_bearer_url_and_env(self):
+        pem = ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n"
+               "-----END RSA PRIVATE KEY-----")
+        masked, count, types = g.mask_secrets(f"key:\n{pem}\nend")
+        self.assertEqual((count, types), (1, ["PEM_PRIVATE_KEY"]))
+        self.assertNotIn("MIIEowIBAAKCAQEA", masked)
+        self.assertIn("[REDACTED:PEM_PRIVATE_KEY]", masked)
+
+        masked, count, types = g.mask_secrets("Authorization: Bearer abcdef1234567890")
+        self.assertEqual((count, types), (1, ["BEARER_TOKEN"]))
+        self.assertNotIn("abcdef1234567890", masked)
+        self.assertEqual(masked, "Authorization: Bearer [REDACTED:BEARER_TOKEN]")
+
+        masked, count, types = g.mask_secrets("see https://user:pass@example.com/path")
+        self.assertEqual((count, types), (1, ["URL_CREDENTIALS"]))
+        self.assertNotIn("user", masked)
+        self.assertNotIn("pass", masked)
+        self.assertIn("https://[REDACTED:URL_CREDENTIALS]@example.com/path", masked)
+
+        env_cases = [
+            "API_KEY=supersecret123",
+            'SECRET="abcdefgh"',
+            "PASSWORD=supersecret",
+            "TOKEN=12345678",
+            "ACCESS_KEY=abcdefgh",
+            "MY_PRIVATE_KEY=abcdefgh",
+        ]
+        for line in env_cases:
+            masked, count, types = g.mask_secrets(line)
+            self.assertEqual((count, types), (1, ["ENV_SECRET"]), line)
+            self.assertIn("[REDACTED:ENV_SECRET]", masked)
+            self.assertNotIn("abcdefgh", masked.replace(line.split("=")[0], ""))
+
+        unmatched = [
+            "PASSWORD=short",
+            "TOKEN=[REDACTED:OPENAI_KEY]",
+            'SECRET="[REDACTED:OPENAI_KEY]"',
+            "just some text",
+            "",
+        ]
+        for text in unmatched:
+            masked, count, types = g.mask_secrets(text)
+            self.assertEqual((count, types), (0, []), text)
+            self.assertEqual(masked, text)
+
+    def test_counts_and_dedupes_types_and_is_idempotent(self):
+        text = ("ghp_abcdefgh12345678 ghp_zyxwvu98765432 "
+                "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345")
+        masked, count, types = g.mask_secrets(text)
+        self.assertEqual(count, 3)
+        self.assertEqual(types, ["GITHUB_TOKEN", "GOOGLE_API_KEY"])
+        self.assertEqual(masked.count("[REDACTED:GITHUB_TOKEN]"), 2)
+        again, count2, types2 = g.mask_secrets(masked)
+        self.assertEqual(count2, 0)
+        self.assertEqual(types2, [])
+        self.assertEqual(again, masked)
+
+
+class TestSecretShieldAndDedupeCli(BridgeTestCase):
+    def test_cli_defaults_and_options(self):
+        parser = g.build_parser()
+        standard = parser.parse_args(["review", "hello"])
+        self.assertTrue(standard.secret_shield)
+        self.assertFalse(standard.force)
+        self.assertEqual(standard.dedupe_window, 60.0)
+        deep = parser.parse_args(["review", "hello", "--mode", "deep-research"])
+        self.assertEqual(deep.dedupe_window, 3600.0)
+        explicit_before = parser.parse_args(
+            ["review", "hello", "--dedupe-window", "10", "--mode", "deep-research"])
+        self.assertEqual(explicit_before.dedupe_window, 10.0)
+        explicit_after = parser.parse_args(
+            ["review", "hello", "--mode", "deep-research", "--dedupe-window", "10"])
+        self.assertEqual(explicit_after.dedupe_window, 10.0)
+        flags = parser.parse_args(
+            ["review", "hello", "--no-secret-shield", "--force", "--dedupe-window", "5"])
+        self.assertFalse(flags.secret_shield)
+        self.assertTrue(flags.force)
+        self.assertEqual(flags.dedupe_window, 5.0)
+
+    def test_cli_passes_secret_shield_and_dedupe_options(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            TestCliJson().invoke(
+                ["review", "hi", "--no-secret-shield", "--force", "--dedupe-window", "7"])
+        self.assertFalse(seen[-1]["secret_shield"])
+        self.assertTrue(seen[-1]["force"])
+        self.assertEqual(seen[-1]["dedupe_window"], 7.0)
+
+
+class TestSecretShieldAuditAndDedupe(BridgeTestCase):
+    def _run(self, profile, prompt, calls, response=None, **kwargs):
+        async def fake_single(p, **kw):
+            calls.append((p, kw))
+            if response is not None:
+                return dict(response)
+            return {
+                "ok": True,
+                "source": kw.get("source"),
+                "reply": "cached reply",
+                "selected_model": "Neon High",
+                "conversation_url": "https://gemini.google.com/app/conv-test",
+            }
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            return asyncio.run(g.run_review(prompt, profile_dir=profile, **kwargs))
+
+    def _audit(self, profile):
+        path = profile.parent / "audit.jsonl"
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                 if line.strip()]
+        return path, lines
+
+    def test_review_masks_prompt_and_system_instruction_and_logs_audit(self):
+        tmp, profile = make_profile()
+        calls = []
+        prompt = ("please review sk-abcdef1234567890 and "
+                  "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345")
+        system = "Authorization: Bearer abcdef1234567890"
+        result = self._run(profile, prompt, calls, source="web",
+                           system_instruction=system)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["secret_shield_enabled"])
+        self.assertEqual(result["secrets_masked"], 3)
+        self.assertEqual(result["masked_types"],
+                         ["OPENAI_KEY", "GOOGLE_API_KEY", "BEARER_TOKEN"])
+        self.assertFalse(result["deduped"])
+
+        sent_prompt, sent_kwargs = calls[0]
+        masked_prompt = ("please review [REDACTED:OPENAI_KEY] and "
+                         "[REDACTED:GOOGLE_API_KEY]")
+        masked_system = "Authorization: Bearer [REDACTED:BEARER_TOKEN]"
+        self.assertEqual(sent_prompt, masked_prompt)
+        self.assertEqual(sent_kwargs["system_instruction"], masked_system)
+        for secret in ("sk-abcdef1234567890", "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+                       "abcdef1234567890"):
+            self.assertNotIn(secret, sent_prompt + sent_kwargs["system_instruction"])
+
+        audit_path, lines = self._audit(profile)
+        self.assertEqual(audit_path, profile.parent / "audit.jsonl")
+        if not g.IS_WINDOWS:
+            self.assertEqual(os.stat(audit_path).st_mode & 0o777, 0o600)
+        audit_text = audit_path.read_text(encoding="utf-8")
+        for secret in ("sk-abcdef1234567890", "AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+                       "abcdef1234567890", prompt):
+            self.assertNotIn(secret, audit_text)
+        self.assertEqual(len(lines), 1)
+        record = lines[0]
+        self.assertEqual(set(record), AUDIT_FIELDS)
+        self.assertEqual(record["prompt_sha256"],
+                         hashlib.sha256(masked_prompt.encode("utf-8")).hexdigest())
+        self.assertEqual(record["system_instruction_sha256"],
+                         hashlib.sha256(masked_system.encode("utf-8")).hexdigest())
+        self.assertEqual(record["prompt_len"], len(masked_prompt))
+        self.assertEqual(record["source"], "web")
+        self.assertEqual(record["used_source"], "web")
+        self.assertEqual(record["mode"], "standard")
+        self.assertEqual(record["profile"], "default")
+        self.assertEqual(record["used_profile"], "default")
+        self.assertEqual(record["selected_model"], "Neon High")
+        self.assertTrue(record["ok"])
+        self.assertIsNone(record["error"])
+        self.assertFalse(record["fallback_triggered"])
+        self.assertEqual(record["secrets_masked"], 3)
+        self.assertEqual(record["conversation_url"],
+                         "https://gemini.google.com/app/conv-test")
+        self.assertFalse(record["deduped"])
+
+        cache_file = g._reply_cache_file(
+            profile, hashlib.sha256(masked_prompt.encode("utf-8")).hexdigest(),
+            "standard", "web",
+            g._system_instruction_sha256(masked_system), model=g.DEFAULT_MODEL)
+        self.assertTrue(cache_file.is_file())
+        if not g.IS_WINDOWS:
+            self.assertEqual(os.stat(cache_file).st_mode & 0o777, 0o600)
+        cache_text = cache_file.read_text(encoding="utf-8")
+        self.assertNotIn("sk-abcdef1234567890", cache_text)
+        self.assertNotIn("AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ12345", cache_text)
+
+    def test_no_secret_shield_sends_raw_prompt(self):
+        tmp, profile = make_profile()
+        calls = []
+        prompt = "review sk-abcdef1234567890"
+        result = self._run(profile, prompt, calls, source="web", secret_shield=False)
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["secret_shield_enabled"])
+        self.assertEqual(result["secrets_masked"], 0)
+        self.assertEqual(result["masked_types"], [])
+        self.assertEqual(calls[0][0], prompt)
+        audit_path, lines = self._audit(profile)
+        self.assertEqual(lines[0]["prompt_sha256"],
+                         hashlib.sha256(prompt.encode("utf-8")).hexdigest())
+        self.assertEqual(lines[0]["secrets_masked"], 0)
+        self.assertNotIn(prompt, audit_path.read_text(encoding="utf-8"))
+
+    def test_dedupe_reuses_recent_success_cache_without_sending(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "dedupe this prompt", calls, source="web")
+        self.assertTrue(first["ok"])
+        self.assertFalse(first["deduped"])
+        second = self._run(profile, "dedupe this prompt", calls, source="web")
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["deduped"])
+        self.assertEqual(second["reply"], "cached reply")
+        self.assertEqual(second["source"], "web")
+        self.assertTrue(second["secret_shield_enabled"])
+        self.assertEqual(len(calls), 1)
+        _, lines = self._audit(profile)
+        self.assertEqual(len(lines), 2)
+        self.assertFalse(lines[0]["deduped"])
+        self.assertTrue(lines[1]["deduped"])
+        self.assertEqual(second["original_timestamp"], lines[0]["timestamp"])
+        self.assertEqual(lines[1]["prompt_sha256"], lines[0]["prompt_sha256"])
+        self.assertEqual(lines[1]["used_profile"], "default")
+
+    def test_dedupe_hashes_masked_prompt(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "use sk-abcdef1234567890 now", calls, source="web")
+        self.assertTrue(first["ok"])
+        second = self._run(profile, "use sk-zyxwvu9876543210 now", calls, source="web")
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["deduped"])
+        self.assertEqual(second["secrets_masked"], 1)
+        self.assertEqual(second["masked_types"], ["OPENAI_KEY"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "use [REDACTED:OPENAI_KEY] now")
+
+    def test_force_bypasses_dedupe(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "force this prompt", calls, source="web")
+        forced = self._run(profile, "force this prompt", calls, source="web", force=True)
+        self.assertFalse(forced["deduped"])
+        self.assertEqual(len(calls), 2)
+        again = self._run(profile, "force this prompt", calls, source="web")
+        self.assertTrue(again["deduped"])
+        self.assertEqual(len(calls), 2)
+        _, lines = self._audit(profile)
+        self.assertEqual([line["deduped"] for line in lines], [False, False, True])
+
+    def test_missing_cache_errors_without_resending(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "cache missing prompt", calls, source="web")
+        self.assertTrue(first["ok"])
+        prompt_hash = hashlib.sha256(b"cache missing prompt").hexdigest()
+        cache_file = g._reply_cache_file(profile, prompt_hash, "standard", "web",
+                                         model=g.DEFAULT_MODEL)
+        cache_file.unlink()
+        with contextlib.redirect_stderr(io.StringIO()):
+            second = self._run(profile, "cache missing prompt", calls, source="web")
+        self.assertFalse(second["ok"])
+        self.assertEqual(second["error"], "dedupe_cache_unverified")
+        self.assertEqual(second["reason"], "missing")
+        self.assertFalse(second["deduped"])
+        self.assertNotIn("reply", second)
+        self.assertIn("--force", second["detail"])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(cache_file.exists())
+        forced = self._run(profile, "cache missing prompt", calls, source="web", force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(cache_file.is_file())
+
+    def test_failed_review_is_not_cached_or_deduped(self):
+        tmp, profile = make_profile()
+        calls = []
+        failure = {"ok": False, "error": "timeout", "source": "web"}
+        first = self._run(profile, "fail this prompt", calls, response=failure, source="web")
+        second = self._run(profile, "fail this prompt", calls, response=failure, source="web")
+        self.assertFalse(first["ok"])
+        self.assertFalse(second["ok"])
+        self.assertFalse(second["deduped"])
+        self.assertEqual(len(calls), 2)
+        prompt_hash = hashlib.sha256(b"fail this prompt").hexdigest()
+        self.assertFalse(g._reply_cache_file(profile, prompt_hash, "standard", "web",
+                                             model=g.DEFAULT_MODEL).exists())
+        _, lines = self._audit(profile)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual([line["ok"] for line in lines], [False, False])
+        self.assertEqual([line["error"] for line in lines], ["timeout", "timeout"])
+        self.assertEqual([line["deduped"] for line in lines], [False, False])
+
+    def _age_cache(self, profile, prompt, seconds, mode="standard", source="web"):
+        cache = g._reply_cache_file(profile, hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+                                    mode, source, model=g.DEFAULT_MODEL)
+        old = time.time() - seconds
+        os.utime(cache, (old, old))
+
+    def test_window_defaults_by_mode_and_expiry(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "window prompt", calls, source="web")
+        self.assertEqual(len(calls), 1)
+        audit_path, lines = self._audit(profile)
+        old_ts = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat(
+            timespec="seconds")
+        lines[0]["timestamp"] = old_ts
+        audit_path.write_text(json.dumps(lines[0]) + "\n", encoding="utf-8")
+        self._age_cache(profile, "window prompt", 600)
+        standard = self._run(profile, "window prompt", calls, source="web")
+        self.assertFalse(standard["deduped"])
+        self.assertEqual(len(calls), 2)
+
+        tmp2, profile2 = make_profile()
+        deep_calls = []
+        self._run(profile2, "deep window prompt", deep_calls, source="web",
+                  mode="deep-research")
+        self.assertEqual(len(deep_calls), 1)
+        audit_path2, lines2 = self._audit(profile2)
+        lines2[0]["timestamp"] = old_ts
+        audit_path2.write_text(json.dumps(lines2[0]) + "\n", encoding="utf-8")
+        self._age_cache(profile2, "deep window prompt", 600, mode="deep-research")
+        deep_again = self._run(profile2, "deep window prompt", deep_calls, source="web",
+                               mode="deep-research")
+        self.assertTrue(deep_again["deduped"])
+        self.assertEqual(len(deep_calls), 1)
+
+    def test_dedupe_window_override_and_zero_disables(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "override prompt", calls, source="web", dedupe_window=0)
+        again = self._run(profile, "override prompt", calls, source="web", dedupe_window=0)
+        self.assertFalse(again["deduped"])
+        self.assertEqual(len(calls), 2)
+
+    def test_dedupe_key_includes_system_instruction_hash(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "same question", calls, source="aistudio",
+                          system_instruction="system A")
+        self.assertTrue(first["ok"])
+        self.assertFalse(first["deduped"])
+        other = self._run(profile, "same question", calls, source="aistudio",
+                          system_instruction="system B")
+        self.assertFalse(other["deduped"])
+        self.assertEqual(len(calls), 2)
+        again = self._run(profile, "same question", calls, source="aistudio",
+                          system_instruction="system A")
+        self.assertTrue(again["deduped"])
+        self.assertEqual(len(calls), 2)
+        _, lines = self._audit(profile)
+        self.assertEqual(lines[0]["system_instruction_sha256"],
+                         hashlib.sha256(b"system A").hexdigest())
+        self.assertEqual(lines[1]["system_instruction_sha256"],
+                         hashlib.sha256(b"system B").hexdigest())
+        self.assertNotEqual(
+            g._dedupe_cache_key("p", "standard", "aistudio", "system A", model="m"),
+            g._dedupe_cache_key("p", "standard", "aistudio", "system B", model="m"))
+
+    def test_audit_write_failure_warns_and_does_not_resend(self):
+        tmp, profile = make_profile()
+        calls = []
+        (profile.parent / "audit.jsonl").mkdir()  # os.open on a directory fails
+        err = io.StringIO()
+        prompt = "audit failure sk-abcdef1234567890"
+        with contextlib.redirect_stderr(err):
+            result = self._run(profile, prompt, calls, source="web")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["deduped"])
+        self.assertIn("audit_log_failed", result.get("record_warnings", []))
+        self.assertEqual(len(calls), 1)
+        text = err.getvalue()
+        self.assertIn("audit log write failed", text)
+        self.assertIn("will not be resent", text)
+        self.assertNotIn("sk-abcdef1234567890", text)
+        self.assertNotIn("audit failure", text)
+
+    def test_cache_write_failure_warns_and_does_not_resend(self):
+        tmp, profile = make_profile()
+        calls = []
+        (profile.parent / "reply_cache").write_text("not a directory", encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = self._run(profile, "cache failure prompt", calls, source="web")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["deduped"])
+        self.assertIn("reply_cache_failed", result.get("record_warnings", []))
+        self.assertEqual(len(calls), 1)
+        text = err.getvalue()
+        self.assertIn("reply cache write failed", text)
+        self.assertIn("will not be resent", text)
+        self.assertNotIn("cache failure prompt", text)
+        _, lines = self._audit(profile)  # audit still succeeded
+        self.assertEqual(len(lines), 1)
+
+    def test_different_prompt_or_source_is_not_deduped(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "prompt one", calls, source="web")
+        self._run(profile, "prompt two", calls, source="web")
+        self._run(profile, "prompt one", calls, source="aistudio")
+        self.assertEqual(len(calls), 3)
+        hit = self._run(profile, "prompt one", calls, source="web")
+        self.assertTrue(hit["deduped"])
+        self.assertEqual(len(calls), 3)
+
+
+
+class TestProductionHardening(BridgeTestCase):
+    def _flow(self, states, replies, *, source="web", mode="standard", wait=5.0,
+              profile=None, cdp_factory=None):
+        if profile is None:
+            _tmp, profile = make_profile()
+        proc = FakeProc()
+        cdp = cdp_factory(states, replies) if cdp_factory else FakeCdp(states=states, replies=replies)
+        new_calls, close_calls, target_close = [], [], []
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            new_calls.append((port, url))
+            return "ws://fake", "target-1"
+
+        async def fake_close_browser(port):
+            close_calls.append(port)
+
+        async def fake_close_target(port, tid):
+            target_close.append((port, tid))
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        with mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g, "POLL_S", 0.01), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            if source == "fetch-web":
+                url = "https://gemini.google.com/app/conv-fetch"
+                result = asyncio.run(g.run_fetch(url, profile_dir=profile, wait=wait))
+            else:
+                result = asyncio.run(g.run_review(
+                    "research this", model="네온 하이", wait=wait, profile_dir=profile,
+                    source=source, mode=mode))
+        return result, cdp, new_calls, close_calls
+
+    def test_deep_research_korean_start_and_auto_start_panel_report(self):
+        self.assertIn("연구\\s*시작", g.DEEP_RESEARCH_START_JS)
+        self.assertIn("조사\\s*시작", g.DEEP_RESEARCH_START_JS)
+        self.assertIn("리서치\\s*시작", g.DEEP_RESEARCH_START_JS)
+        self.assertIn("start\\s*research", g.DEEP_RESEARCH_START_JS)
+        self.assertIn("deep-research-immersive-panel", g.DEEP_RESEARCH_STARTED_JS)
+        self.assertIn("대답 생성 중지", g.DEEP_RESEARCH_STARTED_JS)
+        for cue in ("착수할게요", "조사", "researching"):
+            self.assertIn(cue, g.DEEP_RESEARCH_STARTED_JS)
+        self.assertIn("deep-research-immersive-panel", g.STATE_JS)
+
+        conv = "https://gemini.google.com/app/conv-deep-auto"
+        initial = fresh_state(model="Neon High")
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["research this"],
+                           response_count=0, stop_visible=True, model="Neon High")
+        plan = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                           response_count=1, last_response="계획 본문",
+                           stop_visible=False, model="Neon High")
+        final = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                            response_count=1, last_response="기존 model-response 본문",
+                            deep_research_report="최종 Deep Research 패널 보고서",
+                            stop_visible=False, model="Neon High")
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+            g.FOCUS_INPUT_JS: True,
+            g.CLICK_SEND_JS: True,
+            g.DEEP_RESEARCH_STARTED_JS: True,
+            g.DEEP_RESEARCH_START_JS: False,
+        }
+        result, cdp, _new_calls, _close_calls = self._flow(
+            [initial, sent, plan, final], replies, source="web", mode="deep-research")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reply"], "최종 Deep Research 패널 보고서")
+        self.assertIn(g.DEEP_RESEARCH_STARTED_JS, cdp.js_exprs)
+
+    def test_fetch_collects_in_progress_and_complete_reply(self):
+        parser = g.build_parser()
+        url = "https://gemini.google.com/app/conv-fetch"
+        args = parser.parse_args(["fetch", url, "--profile", "sub1", "--wait", "12"])
+        self.assertEqual(args.action, "fetch")
+        self.assertEqual(args.url, url)
+        self.assertEqual(args.profile, "sub1")
+        self.assertEqual(args.wait, 12.0)
+
+        tmp, profile = make_profile()
+        in_progress = fresh_state(
+            url=url, turns=2, user_turns=1, user_texts=["research this"],
+            response_count=1, last_response="작성 중", stop_visible=True)
+        result, cdp, new_calls, close_calls = self._flow(
+            [in_progress], {}, source="fetch-web", wait=0.0, profile=profile)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "in_progress")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["reply"], "작성 중")
+        self.assertEqual(result["conversation_url"], url)
+        self.assertEqual(new_calls, [(9333, url)])
+        self.assertEqual(close_calls, [9333])
+
+        complete = fresh_state(
+            url=url, turns=2, user_turns=1, user_texts=["research this"],
+            response_count=1, last_response="최종 보고서 본문",
+            deep_research_report="패널 최종 보고서", stop_visible=False)
+        result2, *_ = self._flow(
+            [complete], {}, source="fetch-web", wait=5.0, profile=profile)
+        self.assertTrue(result2["ok"], result2)
+        self.assertEqual(result2["status"], "complete")
+        self.assertTrue(result2["complete"])
+        self.assertEqual(result2["reply"], "패널 최종 보고서")
+        self.assertEqual(result2["profile"], "default")
+
+        bad = asyncio.run(g.run_fetch("https://example.com/app/x", profile_dir=profile))
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "invalid_url")
+
+    def test_sent_timeout_skips_fallback_and_error_reply_not_cached(self):
+        calls = []
+
+        async def fake_timeout(prompt, **kwargs):
+            calls.append(kwargs.get("source"))
+            return {"ok": False, "error": "timeout", "sent": True,
+                    "source": kwargs.get("source"),
+                    "conversation_url": "https://gemini.google.com/app/conv-timeout"}
+
+        with mock.patch.object(g, "_run_single_review", fake_timeout):
+            result = asyncio.run(g.run_review(
+                "review this", source="auto", profile="default",
+                fallback_profiles="sub1,sub2"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(calls, ["aistudio"])
+        self.assertEqual(result["error"], "timeout")
+        self.assertEqual(result["conversation_url"],
+                         "https://gemini.google.com/app/conv-timeout")
+        self.assertEqual(result["fallback_skipped_reason"], "sent_timeout_no_duplicate")
+        self.assertFalse(result["fallback_triggered"])
+        self.assertFalse(result.get("profile_fallback_triggered"))
+
+        calls.clear()
+
+        async def fake_plan_timeout(prompt, **kwargs):
+            calls.append(kwargs.get("profile_dir"))
+            return {"ok": False, "error": "deep_research_plan_timeout", "sent": True,
+                    "source": "web",
+                    "conversation_url": "https://gemini.google.com/app/conv-plan"}
+
+        with mock.patch.object(g, "_run_single_review", fake_plan_timeout):
+            result2 = asyncio.run(g.run_review(
+                "research this", source="web", mode="deep-research",
+                profile="default", fallback_profiles="sub1"))
+        self.assertFalse(result2["ok"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result2["error"], "deep_research_plan_timeout")
+        self.assertEqual(result2["conversation_url"],
+                         "https://gemini.google.com/app/conv-plan")
+        self.assertEqual(result2["fallback_skipped_reason"], "sent_timeout_no_duplicate")
+
+        tmp, profile = make_profile()
+        for idx, bad_reply in enumerate(("", "   ", "Error: quota exceeded")):
+            async def fake_bad(prompt, **kwargs):
+                return {"ok": True, "source": "web", "reply": bad_reply}
+
+            prompt = f"cache guard prompt {idx}"
+            with mock.patch.object(g, "_run_single_review", fake_bad):
+                res = asyncio.run(g.run_review(prompt, source="web", profile_dir=profile))
+            self.assertTrue(res["ok"])
+            prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+            cache_file = g._reply_cache_file(profile, prompt_hash, "standard", "web",
+                                             model=g.DEFAULT_MODEL)
+            marker = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(marker, {"ok": False, "reply_cache": "skipped",
+                                      "request_id": res["request_id"]}, bad_reply)
+
+    def test_doctor_reports_web_aistudio_selectors_and_audit_mode(self):
+        parser = g.build_parser()
+        args = parser.parse_args(["doctor", "--profile", "sub1"])
+        self.assertEqual(args.action, "doctor")
+        self.assertEqual(args.profile, "sub1")
+
+        tmp, profile = make_profile()
+        audit_path = profile.parent / "audit.jsonl"
+        audit_path.write_text("", encoding="utf-8")
+        os.chmod(audit_path, 0o600)
+
+        web_cdp = FakeCdp(states=[fresh_state(model="Neon High")], replies={
+            g.DOCTOR_WEB_SELECTORS_JS: {"input": True, "model_button": True, "send_button": True},
+        })
+        ai_cdp = FakeAiCdp(states=[ai_fresh_state()], replies={
+            g.DOCTOR_AI_SELECTORS_JS: {
+                "input": True, "model_button": True, "send_button": True,
+                "api_key": {"found": True, "aria_label": "No API key selected", "text": "key_off"},
+            },
+        })
+        proc = FakeProc()
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            return ("ws://web" if "gemini.google.com" in url else "ws://ai"), "target-" + url[-4:]
+
+        async def fake_close_browser(port):
+            pass
+
+        async def fake_close_target(port, tid):
+            pass
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield web_cdp if ws_url == "ws://web" else ai_cdp
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(g.run_doctor(profile_dir=profile))
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["web"]["logged_in"])
+        self.assertEqual(result["web"]["model"], "Neon High")
+        self.assertEqual(result["web"]["selectors"],
+                         {"input": True, "model_button": True, "send_button": True})
+        self.assertTrue(result["aistudio"]["logged_in"])
+        self.assertTrue(result["aistudio"]["no_api_key_selected"])
+        self.assertEqual(result["aistudio"]["api_key_status"], "no_api_key_selected")
+        self.assertEqual(result["aistudio"]["selectors"],
+                         {"input": True, "model_button": True, "send_button": True})
+        self.assertTrue(result["audit"]["exists"])
+        if g.IS_WINDOWS:
+            self.assertEqual(result["audit"]["permissions"], "windows-acl")
+        else:
+            self.assertEqual(result["audit"]["permissions"], "0600")
+            self.assertTrue(result["audit"]["private"])
+        self.assertTrue(result["audit"]["ok"])
+        self.assertFalse([c for c in web_cdp.calls if c[0] == "Input.insertText"])
+        self.assertFalse([c for c in ai_cdp.calls if c[0] == "Input.insertText"])
+        self.assertEqual(web_cdp.js_exprs.count(g.STATE_JS), 1)
+        self.assertEqual(ai_cdp.js_exprs.count(g.AI_STUDIO_STATE_JS), 1)
+
+
+
+class TestImageSaving(BridgeTestCase):
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+    def test_image_parser_and_format_detection(self):
+        parser = g.build_parser()
+        rev = parser.parse_args(["review", "draw", "--save-images", "out"])
+        self.assertEqual(rev.save_images, "out")
+        img = parser.parse_args(
+            ["image", "draw", "--out-dir", "out", "--profile", "sub1", "--wait", "12"])
+        self.assertEqual(img.action, "image")
+        self.assertEqual(img.out_dir, "out")
+        self.assertEqual(img.profile, "sub1")
+        self.assertEqual(img.wait, 12.0)
+        self.assertEqual(g._detect_image_format(self.PNG_BYTES), ("png", "image/png"))
+        self.assertEqual(g._detect_image_format(b"\xff\xd8\xff\xe0" + b"x" * 10),
+                         ("jpg", "image/jpeg"))
+        self.assertEqual(g._detect_image_format(b"RIFF\x00\x00\x00\x00WEBP" + b"x" * 10),
+                         ("webp", "image/webp"))
+        self.assertIsNone(g._detect_image_format(b"<svg></svg>"))
+
+    def test_cli_image_passes_web_save_options(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append((prompt, kwargs))
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            data, _ = TestCliJson().invoke(
+                ["image", "그려줘", "--out-dir", "out", "--profile", "sub1", "--wait", "9"])
+        self.assertTrue(data["ok"])
+        prompt, kwargs = seen[-1]
+        self.assertEqual(prompt, "그려줘")
+        self.assertEqual(kwargs["source"], "web")
+        self.assertEqual(kwargs["save_images"], "out")
+        self.assertTrue(kwargs["require_images"])
+        self.assertEqual(kwargs["profile"], "sub1")
+        self.assertEqual(kwargs["wait"], 9.0)
+
+    def test_review_save_images_writes_png_and_coerces_source_to_web(self):
+        tmp, profile = make_profile()
+        out_dir = tmp / "out"
+        conv = "https://gemini.google.com/app/conv-img"
+        initial = fresh_state(model="Neon High")
+        sent = fresh_state(url=conv, turns=1, user_turns=1, user_texts=["draw"],
+                           response_count=0, last_response="", stop_visible=True)
+        stream = fresh_state(
+            url=conv, turns=2, user_turns=1, user_texts=["draw"], response_count=1,
+            last_response="", stop_visible=True,
+            images=[{"index": 0, "source_kind": "blob", "loaded": False,
+                     "width": 0, "height": 0, "mime": ""}])
+        final = fresh_state(
+            url=conv, turns=2, user_turns=1, user_texts=["draw"], response_count=1,
+            last_response="done", stop_visible=False,
+            images=[{"index": 0, "source_kind": "blob", "loaded": True,
+                     "width": 1024, "height": 1024, "mime": ""}])
+        b64 = base64.b64encode(self.PNG_BYTES).decode("ascii")
+        replies = {
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+            g.model_click_js(0): True,
+            g.FOCUS_INPUT_JS: True,
+            g._image_fetch_js(0): {"ok": True, "mime": "image/png",
+                                   "size": len(self.PNG_BYTES), "b64": b64},
+        }
+        proc = FakeProc()
+        cdp = FakeCdp(states=[initial, sent, stream, final], replies=replies)
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            return "ws://fake", "target-1"
+
+        async def fake_close_browser(port):
+            pass
+
+        async def fake_close_target(port, tid):
+            pass
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        with mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g, "POLL_S", 0.01), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", fake_close_browser), \
+                mock.patch.object(g, "_close_target", fake_close_target), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(g.run_review(
+                "draw", model="네온 하이", wait=5.0, profile_dir=profile,
+                source="aistudio", save_images=out_dir, require_images=True))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["source"], "web")
+        self.assertEqual(result["images_found"], 1)
+        self.assertEqual(result["images_saved"], 1)
+        saved = result["saved_images"][0]
+        path = Path(saved["path"])
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_bytes(), self.PNG_BYTES)
+        self.assertEqual(saved["size_bytes"], len(self.PNG_BYTES))
+        self.assertEqual(saved["mime"], "image/png")
+        self.assertEqual(saved["width"], 1024)
+        self.assertTrue(proc.waited)
+
+
+class TestTemporaryChat(BridgeTestCase):
+    def _toggle_cdp(self, active=False, found=True, toggles=True):
+        box = {"active": active}
+
+        def state():
+            return {"found": found, "active": box["active"], "disabled": False}
+
+        def toggle():
+            if toggles:
+                box["active"] = not box["active"]
+            return True
+        return FakeCdp(replies={g.TEMP_CHAT_STATE_JS: state, g.TEMP_CHAT_TOGGLE_JS: toggle}), box
+
+    def test_set_temporary_chat_turns_on_and_off(self):
+        cdp, box = self._toggle_cdp(active=False)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, True)), (True, None))
+            self.assertTrue(box["active"])
+            self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, True)), (True, None))
+            self.assertEqual(cdp.js_exprs.count(g.TEMP_CHAT_TOGGLE_JS), 1)
+            self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, False)), (False, None))
+
+    def test_set_temporary_chat_missing_button(self):
+        cdp, _ = self._toggle_cdp(found=False)
+        self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, True)),
+                         (False, "temporary_chat_button_missing"))
+
+    def test_set_temporary_chat_toggle_no_effect(self):
+        cdp, _ = self._toggle_cdp(toggles=False)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep), \
+                mock.patch.object(g, "time") as fake_time:
+            ticks = iter(range(0, 1000))
+            fake_time.time.side_effect = lambda: next(ticks)
+            self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, True, timeout=3)),
+                             (False, "temporary_chat_toggle_failed"))
+
+    def test_review_reports_temporary_chat(self):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            cdp_box = {"active": False}
+            replies = {
+                g.MODEL_OPEN_JS: True,
+                g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+                g.model_click_js(0): True,
+                g.FOCUS_INPUT_JS: True,
+                g.TEMP_CHAT_STATE_JS: lambda: {"found": True, "active": cdp_box["active"]},
+                g.TEMP_CHAT_TOGGLE_JS: lambda: cdp_box.__setitem__("active", True) or True,
+            }
+            result, cdp, *_ = flow.run_flow(flow.success_states(), replies=replies)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["temporary_chat"])
+            self.assertNotIn("temporary_chat_fallback_reason", result)
+        finally:
+            flow.tearDown()
+
+    def test_review_without_toggle_falls_back_to_normal_chat(self):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            replies = {
+                g.MODEL_OPEN_JS: True,
+                g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+                g.model_click_js(0): True,
+                g.FOCUS_INPUT_JS: True,
+                g.TEMP_CHAT_STATE_JS: {"found": False},
+            }
+            result, *_ = flow.run_flow(flow.success_states(), replies=replies)
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(result["temporary_chat"])
+            self.assertEqual(result["temporary_chat_fallback_reason"],
+                             "temporary_chat_button_missing")
+        finally:
+            flow.tearDown()
+
+    def _branch_replies(self, box, toggles_off=True, image_tool=True, dr_in_temp=False):
+        def toggle():
+            if box["active"] and not toggles_off:
+                return True
+            box["active"] = not box["active"]
+            return True
+
+        def dr_select():
+            if box["active"] and not dr_in_temp:
+                return False
+            return "Deep Research"
+        return {
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+            g.model_click_js(0): True,
+            g.FOCUS_INPUT_JS: False,  # stop right after tool/temp-chat decisions
+            g.TEMP_CHAT_STATE_JS: lambda: {"found": True, "active": box["active"]},
+            g.TEMP_CHAT_TOGGLE_JS: toggle,
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: dr_select,
+            g.IMAGE_TOOL_PRESENT_JS: image_tool,
+        }
+
+    def _run_branch(self, replies, **kw):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            with mock.patch.object(g, "TEMP_CHAT_TOGGLE_TIMEOUT", 0.05):
+                result, cdp, *_ = flow.run_flow([fresh_state()], replies=replies, **kw)
+            return result, cdp
+        finally:
+            flow.tearDown()
+
+    def test_deep_research_falls_back_to_normal_chat(self):
+        box = {"active": False}
+        result, cdp = self._run_branch(self._branch_replies(box), mode="deep-research")
+        self.assertEqual(result["error"], "input_missing", result)
+        self.assertFalse(result["temporary_chat"])
+        self.assertEqual(result["temporary_chat_fallback_reason"],
+                         "deep_research_unavailable_in_temporary_chat")
+        self.assertFalse(box["active"])
+        self.assertEqual(cdp.js_exprs.count(g.TEMP_CHAT_TOGGLE_JS), 2)
+
+    def test_deep_research_exit_failed_reports_unavailable(self):
+        box = {"active": False}
+        result, _ = self._run_branch(self._branch_replies(box, toggles_off=False),
+                                     mode="deep-research")
+        self.assertEqual(result["error"], "deep_research_unavailable", result)
+        self.assertTrue(result["temporary_chat"])
+        self.assertEqual(result["temporary_chat_fallback_reason"], "temporary_chat_toggle_failed")
+
+    def test_image_tool_missing_falls_back_to_normal_chat(self):
+        box = {"active": False}
+        out = Path(tempfile.mkdtemp())
+        result, _ = self._run_branch(self._branch_replies(box, image_tool=False),
+                                     save_images=str(out))
+        self.assertEqual(result["error"], "input_missing", result)
+        self.assertFalse(result["temporary_chat"])
+        self.assertEqual(result["temporary_chat_fallback_reason"],
+                         "image_tool_unavailable_in_temporary_chat")
+
+    def test_image_tool_present_stays_temporary(self):
+        box = {"active": False}
+        out = Path(tempfile.mkdtemp())
+        result, _ = self._run_branch(self._branch_replies(box, image_tool=True),
+                                     save_images=str(out))
+        self.assertTrue(result["temporary_chat"], result)
+        self.assertNotIn("temporary_chat_fallback_reason", result)
+
+    def test_image_tool_missing_exit_failed(self):
+        box = {"active": False}
+        out = Path(tempfile.mkdtemp())
+        result, _ = self._run_branch(
+            self._branch_replies(box, image_tool=False, toggles_off=False), save_images=str(out))
+        self.assertEqual(result["error"], "temporary_chat_exit_failed", result)
+        self.assertTrue(result["temporary_chat"])
+
+    def test_temp_chat_success_has_no_fetchable_url(self):
+        box = {"active": False}
+        replies = self._branch_replies(box)
+        replies[g.FOCUS_INPUT_JS] = True
+        sent = fresh_state(turns=1, user_turns=1, user_texts=["review this"], stop_visible=True)
+        final = fresh_state(turns=2, user_turns=1, user_texts=["review this"],
+                            response_count=1, last_response="답", stop_visible=False)
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            result, *_ = flow.run_flow([fresh_state(), sent, final], replies=replies)
+        finally:
+            flow.tearDown()
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["temporary_chat"])
+        self.assertIsNone(result["conversation_url"])
+        self.assertFalse(result["conversation_fetchable"])
+
+    def test_cli_no_temp_chat_flag(self):
+        self.assertTrue(g.build_parser().parse_args(["review", "x"]).temp_chat)
+        self.assertFalse(g.build_parser().parse_args(["review", "x", "--no-temp-chat"]).temp_chat)
+        self.assertFalse(g.build_parser().parse_args(
+            ["image", "x", "--out-dir", "/tmp/o", "--no-temp-chat"]).temp_chat)
+        seen = {}
+
+        async def fake_review(prompt, **kw):
+            seen.update(kw)
+            return {"ok": True}
+        with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
+            g.main(["review", "x", "--source", "web", "--no-temp-chat"])
+        self.assertIs(seen.get("temp_chat"), False)
+        seen.clear()
+        with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
+            g.main(["review", "x", "--source", "web"])
+        self.assertNotIn("temp_chat", seen)
+
+
+class TestDeepResearchStartAfterAuto(BridgeTestCase):
+    def test_plan_is_not_returned_when_start_button_appears_later(self):
+        plan = fresh_state(response_count=1, last_response="계획입니다", stop_visible=False)
+        report = fresh_state(response_count=1, last_response="최종 보고서", stop_visible=False)
+        seq = {"n": 0, "clicked": False}
+        states = [plan, plan, plan]
+
+        def state():
+            seq["n"] += 1
+            if seq["clicked"] and seq["n"] > 6:
+                return report
+            return plan
+
+        def start():
+            if seq["n"] >= 3 and not seq["clicked"]:
+                seq["clicked"] = True
+                return "연구 시작"
+            return False
+        cdp = FakeCdp(replies={g.DEEP_RESEARCH_STARTED_JS: True, g.DEEP_RESEARCH_START_JS: start,
+                               "STATE": state})
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            text, err, _ = asyncio.run(g._wait_deep_research_reply(
+                cdp, 0, 5.0, poll_s=0, state_js="STATE"))
+        self.assertIsNone(err)
+        self.assertTrue(seq["clicked"])
+        self.assertIn("최종 보고서", text)
+
+
+class TestChromeLookup(BridgeTestCase):
+    def test_env_chrome_first_then_bundled_then_playwright_cache(self):
+        root = Path(tempfile.mkdtemp())
+        explicit = root / "custom" / "chrome"
+        bundled = self._test_bridge / "chromium-1" / "chrome-linux64" / "chrome"
+        cached = root / "pw" / "chromium-2" / "chrome-linux64" / "chrome"
+        for f in (explicit, bundled, cached):
+            f.parent.mkdir(parents=True)
+            f.write_text("")
+        env = {"GEMINI_BRIDGE_CHROME": str(explicit), "PLAYWRIGHT_BROWSERS_PATH": str(root / "pw")}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(g._find_chrome_candidates(windows=False), [explicit, bundled, cached])
+        with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_CHROME": str(root / "missing"),
+                                          "PLAYWRIGHT_BROWSERS_PATH": str(root / "none")}):
+            self.assertEqual(g._find_chrome_candidates(windows=False), [bundled])
+        shutil.rmtree(root, ignore_errors=True)
+
+
+class TestWindowsSupport(BridgeTestCase):
+    def test_windows_chrome_lookup_finds_chrome_win64_in_localappdata_cache(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        bundled = self._test_bridge / "chromium-1" / "chrome-win" / "chrome.exe"
+        cached = root / "ms-playwright" / "chromium-1260" / "chrome-win64" / "chrome.exe"
+        linux_only = root / "ms-playwright" / "chromium-1300" / "chrome-linux64" / "chrome"
+        for f in (bundled, cached, linux_only):
+            f.parent.mkdir(parents=True)
+            f.write_text("")
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(root)}, clear=True):
+            self.assertEqual(g._find_chrome_candidates(windows=True), [bundled, cached])
+
+    def test_playwright_cache_dir_per_platform(self):
+        self.assertEqual(g._playwright_cache_dir({"LOCALAPPDATA": "C:/L"}, windows=True),
+                         Path("C:/L") / "ms-playwright")
+        self.assertEqual(g._playwright_cache_dir({}, windows=False),
+                         g.HOME / ".cache" / "ms-playwright")
+        self.assertEqual(g._playwright_cache_dir({"PLAYWRIGHT_BROWSERS_PATH": "/pw"}, windows=True),
+                         Path("/pw"))
+
+    def test_default_bridge_home_windows_uses_localappdata_unless_overridden(self):
+        install = Path(g.__file__).resolve().parent
+        self.assertEqual(g._default_bridge_home({"LOCALAPPDATA": "C:/L"}, windows=True),
+                         Path("C:/L") / "gemini-web-bridge")
+        self.assertEqual(g._default_bridge_home({"LOCALAPPDATA": "C:/L"}, windows=False), install)
+        self.assertEqual(g._default_bridge_home({"GEMINI_BRIDGE_HOME": "/x", "LOCALAPPDATA": "y"},
+                                                windows=True), Path("/x"))
+
+    def test_detached_popen_kwargs_per_platform(self):
+        self.assertEqual(g._detached_popen_kwargs(windows=False), {"start_new_session": True})
+        win = g._detached_popen_kwargs(windows=True)
+        self.assertNotIn("start_new_session", win)
+        self.assertTrue(win["creationflags"] & 0x200)  # CREATE_NEW_PROCESS_GROUP
+
+    def test_sandbox_enabled_by_default_and_opt_in_only(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(g, "IS_LINUX", True):
+            self.assertEqual(g._sandbox_flags(linux=True), [])
+            self.assertEqual(g._sandbox_flags(linux=False), [])
+            chrome = Path("/fake/chrome")
+            headless = g.build_headless_cmd(Path("/tmp/p"), g.GEMINI_APP_URL, chrome)
+            visible = g.build_visible_cmd(Path("/tmp/p"), g.GEMINI_APP_URL, chrome)
+            self.assertNotIn("--no-sandbox", headless)
+            self.assertNotIn("--no-sandbox", visible)
+            self.assertIn("--no-sandbox",
+                          g.build_headless_cmd(Path("/tmp/p"), g.GEMINI_APP_URL, chrome, no_sandbox=True))
+            self.assertIn("--no-sandbox",
+                          g.build_visible_cmd(Path("/tmp/p"), g.GEMINI_APP_URL, chrome, no_sandbox=True))
+        with mock.patch.dict(os.environ, {g.NO_SANDBOX_ENV: "1"}, clear=True):
+            self.assertEqual(g._sandbox_flags(linux=True), ["--no-sandbox"])
+            self.assertEqual(g._sandbox_flags(linux=False), [])
+        # Windows and macOS keep their own sandbox even when the opt-out is set.
+        with mock.patch.dict(os.environ, {g.NO_SANDBOX_ENV: "1"}, clear=True), \
+                mock.patch.object(g, "IS_LINUX", False):
+            self.assertEqual(g._sandbox_flags(no_sandbox=True), [])
+
+    def test_sandbox_failure_guidance_only_for_sandbox_errors(self):
+        patcher = mock.patch.object(g, "IS_LINUX", True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(g.NO_SANDBOX_ENV, None)
+        sandbox_error = RuntimeError("No usable sandbox! Update your kernel.")
+        detail = g._sandbox_failure_detail(exc=sandbox_error)
+        self.assertIsNotNone(detail)
+        self.assertIn("sandbox", detail)
+        self.assertIn("--no-sandbox", detail)
+        self.assertIn("GEMINI_BRIDGE_NO_SANDBOX", detail)
+        self.assertIsNone(g._sandbox_failure_detail(exc=RuntimeError("chrome binary missing")))
+        proc = FakeProc()
+        proc._gemini_stderr = io.BytesIO(
+            b"The SUID sandbox helper binary was found, but is not configured correctly.")
+        try:
+            self.assertIsNotNone(g._sandbox_failure_detail(proc=proc))
+            self.assertIsNone(g._sandbox_failure_detail(proc=proc, no_sandbox=True))
+        finally:
+            g._close_launch_log(proc)
+        failed = g._browser_start_failed(exc=sandbox_error)
+        self.assertEqual(failed["error"], "browser_start_failed")
+        self.assertIn("GEMINI_BRIDGE_NO_SANDBOX", failed["detail"])
+        generic = g._browser_start_failed(exc=RuntimeError("boom"))
+        self.assertNotIn("GEMINI_BRIDGE_NO_SANDBOX", generic["detail"])
+
+    def test_launch_headless_keeps_sandbox_and_captures_stderr(self):
+        tmp, profile = make_profile()
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return FakeProc()
+
+        with mock.patch.object(g, "IS_WINDOWS", False), \
+                mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("/fake/chrome")), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            proc = g._launch_headless(profile)
+        try:
+            self.assertNotIn("--no-sandbox", captured["cmd"])
+            self.assertIsNotNone(getattr(proc, "_gemini_stderr", None))
+            self.assertIsNot(captured["kwargs"]["stderr"], g.subprocess.DEVNULL)
+        finally:
+            g._close_launch_log(proc)
+
+    def test_login_open_on_windows_needs_no_display(self):
+        tmp, profile = make_profile()
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return FakeProc(pid=4242)
+
+        with mock.patch.object(g, "IS_WINDOWS", True), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("C:/fake/chrome.exe")), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            result = g.login_open(profile_dir=profile, env={})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pid"], 4242)
+        self.assertEqual(len(calls), 1)
+
+    def test_lock_is_exclusive_across_handles(self):
+        tmp, profile = make_profile()
+        first = g._try_lock(profile)
+        self.assertIsNotNone(first)
+        try:
+            self.assertIsNone(g._try_lock(profile))
+        finally:
+            first.close()
+        again = g._try_lock(profile)
+        self.assertIsNotNone(again)
+        again.close()
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only behaviour")
+    def test_audit_report_on_windows_does_not_fail_on_mode_bits(self):
+        tmp, profile = make_profile()
+        (profile.parent / "audit.jsonl").write_text("", encoding="utf-8")
+        report = g._audit_permission_report(profile)
+        self.assertTrue(report["exists"])
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["permissions"], "windows-acl")
+
+    @unittest.skipUnless(os.name == "nt", "Windows-only behaviour")
+    def test_private_json_write_and_replace_on_windows(self):
+        target = self._test_bridge / "sub" / "cache.json"
+        g._write_private_json(target, {"reply": "한글 ✓"})
+        g._write_private_json(target, {"reply": "overwrite"})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"reply": "overwrite"})
+
+
+class TestReviewFixes(BridgeTestCase):
+    """Regression tests for the red-team / Neon review of the Windows port."""
+
+    # 1. Windows-mode login_open must not need msvcrt (runs on Linux CI too).
+    def test_login_open_windows_mode_locks_with_fcntl_when_msvcrt_missing(self):
+        tmp, profile = make_profile()
+        flocks = []
+        fake_fcntl = mock.Mock(LOCK_EX=2, LOCK_NB=4, flock=lambda h, flags: flocks.append(flags))
+        with mock.patch.object(g, "IS_WINDOWS", True), \
+                mock.patch.object(g, "msvcrt", None), \
+                mock.patch.object(g, "fcntl", fake_fcntl), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("C:/fake/chrome.exe")), \
+                mock.patch.object(g.subprocess, "Popen", return_value=FakeProc(pid=5)):
+            result = g.login_open(profile_dir=profile, env={})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(flocks, [6])
+
+    # 2. Console-script entry point instead of a cmd.exe wrapper.
+    def test_pyproject_declares_cli_entry_point_and_no_cmd_wrapper(self):
+        root = Path(g.__file__).resolve().parent
+        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn('gemini-web-bridge = "gemini_web_bridge:cli"', text)
+        self.assertFalse((root / "gemini-web-bridge.cmd").exists())
+
+    def test_cli_forces_utf8_only_on_windows(self):
+        for windows, expected in ((True, 1), (False, 0)):
+            with mock.patch.object(g, "IS_WINDOWS", windows), \
+                    mock.patch.object(g, "_force_utf8_stdio") as force, \
+                    mock.patch.object(g, "main") as main:
+                g.cli()
+            self.assertEqual(force.call_count, expected)
+            main.assert_called_once_with()
+
+    @unittest.skipUnless(os.name == "nt", "Windows console-script launcher")
+    def test_windows_launcher_passes_shell_metacharacters_verbatim(self):
+        exe = Path(sys.executable).parent / "gemini-web-bridge.exe"
+        if not exe.is_file():
+            self.skipTest("run `pip install -e .` to create the launcher")
+        import subprocess
+        hostile = 'a" & echo INJECTED & "100%PATHEXT%^|<x>'
+        r = subprocess.run([str(exe), "status", "--source", hostile], capture_output=True,
+                           text=True, encoding="utf-8")
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("INJECTED\n", r.stdout)
+        self.assertIn(f"invalid choice: {hostile!r}", r.stderr)
+
+    # 3. No LOCALAPPDATA -> user's AppData\Local, never the (possibly synced) install folder.
+    def test_default_home_without_localappdata_uses_home_appdata_local(self):
+        home = g._default_bridge_home({}, windows=True)
+        self.assertEqual(home, g.HOME / "AppData" / "Local" / "gemini-web-bridge")
+        self.assertNotEqual(home, Path(g.__file__).resolve().parent)
+        self.assertEqual(g._playwright_cache_dir({}, windows=True),
+                         g.HOME / "AppData" / "Local" / "ms-playwright")
+
+    # 4. Browser lifetime is owned from Popen on.
+    def _status_with(self, wait_for_port, proc, shutdown_calls):
+        tmp, profile = make_profile()
+
+        async def fake_shutdown(p, port, pdir):
+            shutdown_calls.append((p, port, pdir))
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_port", wait_for_port), \
+                mock.patch.object(g, "_shutdown_launched_browser", fake_shutdown):
+            return profile, asyncio.run(g._run_status_single(profile, source="web"))
+
+    def test_port_timeout_shuts_down_launched_browser(self):
+        async def no_port(pdir, seconds):
+            return None
+        proc, calls = FakeProc(), []
+        profile, result = self._status_with(no_port, proc, calls)
+        self.assertEqual(result["error"], "browser_start_failed")
+        self.assertEqual(calls, [(proc, None, profile)])
+
+    def test_cancel_while_waiting_for_port_still_shuts_down_browser(self):
+        async def cancelled(pdir, seconds):
+            raise asyncio.CancelledError()
+        proc, calls = FakeProc(), []
+        with self.assertRaises(asyncio.CancelledError):
+            self._status_with(cancelled, proc, calls)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], proc)
+        self.assertIsNone(calls[0][1])
+
+    def test_shutdown_kills_tree_when_browser_does_not_exit(self):
+        import subprocess
+
+        class Stuck(FakeProc):
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("chrome", timeout)
+
+        closed = []
+
+        async def fake_close(port):
+            closed.append(port)
+
+        proc = Stuck()
+        with mock.patch.object(g, "_close_browser", fake_close), \
+                mock.patch.object(g, "_kill_process_tree") as kill:
+            asyncio.run(g._shutdown_launched_browser(proc, 9222))
+        self.assertEqual(closed, [9222])
+        kill.assert_called_once_with(proc)
+
+    def test_shutdown_finds_late_port_and_closes_gracefully(self):
+        tmp, profile = make_profile()
+        closed = []
+
+        async def fake_close(port):
+            closed.append(port)
+
+        proc = FakeProc()
+        with mock.patch.object(g, "_live_port", return_value=9333), \
+                mock.patch.object(g, "_close_browser", fake_close), \
+                mock.patch.object(g, "_kill_process_tree") as kill:
+            asyncio.run(g._shutdown_launched_browser(proc, None, profile))
+        self.assertEqual(closed, [9333])
+        self.assertTrue(proc.waited)
+        kill.assert_not_called()
+
+    def test_kill_process_tree_windows_uses_taskkill_tree(self):
+        proc = FakeProc(pid=1234)
+        with mock.patch.object(g.subprocess, "run") as run:
+            g._kill_process_tree(proc, windows=True)
+        args = run.call_args[0][0]
+        self.assertEqual(args, ["taskkill", "/PID", "1234", "/T", "/F"])
+        self.assertTrue(proc.waited)
+
+    def test_kill_process_tree_posix_signals_process_group(self):
+        import signal
+        proc = FakeProc(pid=4321)
+        with mock.patch.object(g.os, "killpg", create=True) as killpg:
+            g._kill_process_tree(proc, windows=False)
+        killpg.assert_called_once_with(4321, signal.SIGTERM)
+
+    # 5. Bundled Chromium next to the script is found when the data folder differs.
+    def test_bundled_chromium_next_to_script_is_found(self):
+        script_dir = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, script_dir, True)
+        bundled = script_dir / "chromium-9" / "chrome-win64" / "chrome.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.write_text("")
+        with mock.patch.object(g, "__file__", str(script_dir / "gemini_web_bridge.py")), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self._test_bridge / "none")},
+                                clear=True):
+            self.assertEqual(g._find_chrome_candidates(windows=True), [bundled])
+
+    # 6. Encoding, doctor location check, UA version.
+    def test_prompt_file_bom_is_stripped_and_non_utf8_is_a_prompt_error(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        bom = d / "bom.txt"
+        bom.write_bytes("\ufeff리뷰해줘".encode("utf-8"))
+        self.assertEqual(g.resolve_prompt(None, str(bom)), "리뷰해줘")
+        self.assertEqual(g.resolve_system_instruction(None, str(bom)), "리뷰해줘")
+        cp949 = d / "cp949.txt"
+        cp949.write_bytes("리뷰해줘".encode("cp949"))
+        with self.assertRaises(g.PromptError):
+            g.resolve_prompt(None, str(cp949))
+
+    def test_stdin_bom_is_stripped(self):
+        self.assertEqual(g.resolve_prompt("-", None, stdin=io.StringIO("\ufeffhello")), "hello")
+
+    def test_doctor_audit_outside_localappdata_is_not_ok_on_windows(self):
+        tmp, profile = make_profile()
+        (profile.parent / "audit.jsonl").write_text("", encoding="utf-8")
+        elsewhere = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        with mock.patch.object(g, "IS_WINDOWS", True):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(elsewhere)}):
+                outside = g._audit_permission_report(profile)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(tmp)}):
+                inside = g._audit_permission_report(profile)
+        self.assertFalse(outside["ok"])
+        self.assertEqual(outside["permissions"], "windows-acl-unchecked")
+        self.assertTrue(inside["ok"])
+        self.assertEqual(inside["permissions"], "windows-acl")
+
+    def test_windows_user_agent_uses_installed_chrome_version(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        chrome = d / "chrome-win64" / "chrome.exe"
+        (chrome.parent / "161.0.8219.4").mkdir(parents=True)
+        (chrome.parent / "locales").mkdir()
+        chrome.write_text("")
+        ua = g._headless_user_agent(chrome, windows=True)
+        self.assertIn("Windows NT 10.0", ua)
+        self.assertIn("Chrome/161.0.8219.4 ", ua)
+        self.assertEqual(g._headless_user_agent(chrome, windows=False), g.DEFAULT_USER_AGENT)
+        cft = d / "cft" / "chrome.exe"
+        cft.parent.mkdir()
+        (cft.parent / "161.0.8219.4.manifest").write_text("")
+        (cft.parent / "160.0.1.2.manifest").write_text("")
+        self.assertIn("Chrome/161.0.8219.4 ", g._headless_user_agent(cft, windows=True))
+        bare = d / "other" / "chrome.exe"
+        bare.parent.mkdir()
+        self.assertEqual(g._headless_user_agent(bare, windows=True), g._WINDOWS_USER_AGENT)
+
+
+
+class TestWebResponseLabel(BridgeTestCase):
+    """Gemini web puts a visually hidden <h6 class="cdk-visually-hidden
+    screen-reader-model-response-label">Gemini의 응답</h6> in each model-response; innerText
+    includes it, so replies came back as "Gemini의 응답\\n\\n<body>"."""
+
+    def test_strip_known_labels(self):
+        self.assertEqual(g.strip_web_response_label("Gemini의 응답\n\n2"), "2")
+        self.assertEqual(g.strip_web_response_label("Gemini의 응답\r\n\r\n본문\n둘째 줄"), "본문\n둘째 줄")
+        self.assertEqual(g.strip_web_response_label("Gemini said\n\nHello"), "Hello")
+        self.assertEqual(g.strip_web_response_label("  Gemini 응답\n본문"), "본문")
+        self.assertEqual(g.strip_web_response_label("Gemini의 응답"), "")
+
+    def test_leaves_real_text_alone(self):
+        self.assertEqual(g.strip_web_response_label(""), "")
+        self.assertEqual(g.strip_web_response_label("2"), "2")
+        self.assertEqual(g.strip_web_response_label("Gemini의 응답 속도는 빠릅니다."),
+                         "Gemini의 응답 속도는 빠릅니다.")
+        self.assertEqual(g.strip_web_response_label("본문\n\nGemini의 응답\n\n끝"),
+                         "본문\n\nGemini의 응답\n\n끝")
+
+    def test_state_js_strips_hidden_label_in_page(self):
+        self.assertIn("screen-reader-model-response-label", g.JS_HELPERS)
+        self.assertIn("responseEls.map(__responseText)", g.STATE_JS)
+        self.assertIn("__responseText(inner || drPanel)", g.STATE_JS)
+
+    @unittest.skipUnless(shutil.which("node"), "node not installed")
+    def test_response_text_helper_in_node(self):
+        import subprocess
+        script = g.JS_HELPERS + r"""
+const label = {textContent: ' Gemini의 응답 '};
+const mk = (text, labels) => ({innerText: text, querySelectorAll: (sel) => {
+  if (!sel.includes('screen-reader-model-response-label')) throw new Error('selector ' + sel);
+  return labels;
+}});
+console.log(JSON.stringify([
+  __responseText(mk('Gemini의 응답\n\n2', [label])),
+  __responseText(mk('본문만', [])),
+  __responseText(mk('앞 Gemini의 응답', [label])),
+  __responseText(null)
+]));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                             encoding="utf-8", timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), ["2", "본문만", "앞 Gemini의 응답", ""])
+
+    def test_fetch_reply_text_strips_label_for_web(self):
+        state = {"last_response": "Gemini의 응답\n\n답", "deep_research_report": ""}
+        self.assertEqual(g._fetch_reply_text(state, "web"), "답")
+        self.assertEqual(g._deep_research_text(
+            {"deep_research_report": "Gemini의 응답\n\n보고서"}, 0), "보고서")
+
+    def test_review_reply_has_no_label(self):
+        flow = TestReviewFlow("success_states")
+        states = flow.success_states()
+        states[-1] = dict(states[-1], last_response="Gemini의 응답\n\n최종 답변")
+        replies = {
+            g.MODEL_OPEN_JS: True,
+            g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+            g.model_click_js(0): True,
+            g.FOCUS_INPUT_JS: True,
+        }
+        result = flow.run_flow(states, replies=replies)[0]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["reply"], "최종 답변")
+
+
+class TestLoginOpenEarlyExit(BridgeTestCase):
+    """login-open must notice a browser that dies right after launch, without leaking stderr."""
+
+    SECRET_STDERR = (
+        "[1:2:ERROR] opening /srv/example/secret-profile/Cookies SID=abc123cookievalue\n")
+
+    def _open(self, stderr_text="", returncode=None, no_sandbox=False, linux=True,
+              env_opt_in=False):
+        tmp, profile = make_profile()
+        calls = []
+
+        def fake_popen(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            log = kwargs.get("stderr")
+            self.assertNotIn(log, (None, g.subprocess.DEVNULL, g.subprocess.PIPE))
+            log.write(stderr_text.encode("utf-8"))
+            log.flush()
+            return FakeProc(pid=888, returncode=returncode)
+
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("/fake/chrome")), \
+                mock.patch.object(g, "IS_WINDOWS", False), \
+                mock.patch.object(g, "IS_LINUX", linux), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            os.environ.pop(g.NO_SANDBOX_ENV, None)  # restored by patch.dict
+            if env_opt_in:
+                os.environ[g.NO_SANDBOX_ENV] = "1"
+            result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0"},
+                                  no_sandbox=no_sandbox)
+        return result, calls
+
+    def assertNoLeak(self, result):
+        dumped = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("abc123cookievalue", dumped)
+        self.assertNotIn("secret-profile", dumped)
+        self.assertNotIn("Cookies", dumped)
+        self.assertNotIn("/fake/chrome", dumped)
+        self.assertNotIn("[1:2:ERROR]", dumped)
+
+    def test_browser_that_stays_up_is_reported_open(self):
+        result, calls = self._open(stderr_text=self.SECRET_STDERR, returncode=None)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["pid"], 888)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("error", result)
+        self.assertNoLeak({k: v for k, v in result.items() if k != "profile"})
+
+    def test_immediate_exit_is_an_error_with_redacted_summary(self):
+        result, _ = self._open(stderr_text=self.SECRET_STDERR, returncode=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "browser_start_failed")
+        self.assertEqual(result["reason"], "exited_immediately")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertIn("exit code 1", result["detail"])
+        self.assertIn("--no-sandbox", result["detail"])
+        self.assertIn("GEMINI_BRIDGE_NO_SANDBOX=1", result["detail"])
+        self.assertNotIn("pid", result)
+        self.assertNoLeak(result)
+
+    def test_immediate_exit_with_code_zero_is_still_a_failure(self):
+        result, _ = self._open(returncode=0)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "exited_immediately")
+        self.assertEqual(result["exit_code"], 0)
+
+    def test_sandbox_failure_explains_no_sandbox_opt_in(self):
+        stderr = (self.SECRET_STDERR +
+                  "[3:3:FATAL:zygote_host_impl_linux.cc] No usable sandbox! Update your kernel\n")
+        result, _ = self._open(stderr_text=stderr, returncode=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "sandbox_unavailable")
+        self.assertEqual(result["detail"], g._SANDBOX_HINT)
+        self.assertIn("--no-sandbox", result["detail"])
+        self.assertIn("GEMINI_BRIDGE_NO_SANDBOX=1", result["detail"])
+        self.assertFalse(result["sandbox_disabled"])
+        self.assertNoLeak(result)
+        self.assertNotIn("zygote", json.dumps(result))
+
+    def test_sandbox_hint_is_not_repeated_when_sandbox_already_disabled(self):
+        stderr = "No usable sandbox!\n" + self.SECRET_STDERR
+        result, calls = self._open(stderr_text=stderr, returncode=1, no_sandbox=True)
+        self.assertIn("--no-sandbox", calls[0][0])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "exited_immediately")
+        self.assertTrue(result["sandbox_disabled"])
+        self.assertNotIn("GEMINI_BRIDGE_NO_SANDBOX", result["detail"])
+        self.assertNoLeak(result)
+
+    def test_known_causes_are_summarised(self):
+        cases = {
+            "missing_libraries": "chrome: error while loading shared libraries: libnss3.so\n",
+            "no_display": "Missing X server or $DISPLAY\n",
+            "profile_in_use": "The profile appears to be in use by another Chromium process\n",
+        }
+        for reason, text in cases.items():
+            result, _ = self._open(stderr_text=self.SECRET_STDERR + text, returncode=21)
+            self.assertFalse(result["ok"], reason)
+            self.assertEqual(result["reason"], reason)
+            self.assertEqual(result["exit_code"], 21)
+            self.assertNoLeak(result)
+            self.assertNotIn("libnss3", result["detail"])
+
+    def test_parent_stderr_handle_is_closed(self):
+        captured = []
+        tmp, profile = make_profile()
+
+        def fake_popen(cmd, **kwargs):
+            captured.append(kwargs["stderr"])
+            return FakeProc(pid=5, returncode=None)
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("/fake/chrome")), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0"})
+        self.assertTrue(result["ok"])
+        self.assertTrue(captured[0].closed)
+
+    def test_generic_exit_does_not_recommend_no_sandbox_off_linux_or_when_opted_in(self):
+        sandbox_text = "No usable sandbox!\n"
+        for kwargs in ({"linux": False}, {"env_opt_in": True}, {"no_sandbox": True}):
+            for stderr in ("", sandbox_text):
+                result, _ = self._open(stderr_text=stderr, returncode=1, **kwargs)
+                self.assertEqual(result["reason"], "exited_immediately", kwargs)
+                self.assertNotIn("--no-sandbox", result["detail"], kwargs)
+                self.assertNotIn("GEMINI_BRIDGE_NO_SANDBOX", result["detail"], kwargs)
+        result, calls = self._open(returncode=1, linux=False, no_sandbox=True)
+        self.assertNotIn("--no-sandbox", calls[0][0])  # never passed outside Linux
+        self.assertFalse(result["sandbox_disabled"])
+        opted, _ = self._open(returncode=1, env_opt_in=True)
+        self.assertTrue(opted["sandbox_disabled"])
+
+    def test_sandbox_message_at_the_end_of_long_stderr_is_found(self):
+        noise = "[1:1:WARNING:some_component.cc] harmless startup chatter\n" * 600
+        self.assertGreater(len(noise), 3 * 8192)
+        result, _ = self._open(
+            stderr_text=noise + "[9:9:FATAL:zygote_host_impl_linux.cc] No usable sandbox!\n",
+            returncode=1)
+        self.assertEqual(result["reason"], "sandbox_unavailable")
+
+    def test_login_open_releases_captured_stderr_once_running(self):
+        logs = []
+        tmp, profile = make_profile()
+
+        def fake_popen(cmd, **kwargs):
+            log = kwargs["stderr"]
+            log.write(b"x" * 4096)
+            log.flush()
+            logs.append((log, os.fstat(log.fileno()).st_size))
+            return FakeProc(pid=6, returncode=None)
+
+        sizes = []
+        real_close = g._close_launch_log
+
+        def spy_close(proc):
+            log = getattr(proc, "_gemini_stderr", None)
+            if log is not None:
+                sizes.append(os.fstat(log.fileno()).st_size)
+            real_close(proc)
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_chrome_path", return_value=Path("/fake/chrome")), \
+                mock.patch.object(g, "_close_launch_log", spy_close), \
+                mock.patch.object(g.subprocess, "Popen", fake_popen):
+            result = g.login_open(profile_dir=profile, env={"DISPLAY": ":0"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(logs[0][1], 4096)
+        self.assertEqual(sizes, [0])  # truncated before our handle is closed
+        self.assertTrue(logs[0][0].closed)
+
+
+    def test_wait_early_exit_polls_until_deadline(self):
+        class Later(FakeProc):
+            def __init__(self):
+                super().__init__()
+                self.polls = 0
+
+            def poll(self):
+                self.polls += 1
+                return 3 if self.polls >= 3 else None
+
+        proc = Later()
+        with mock.patch.object(g.time, "sleep", lambda _s: None):
+            self.assertEqual(g._wait_early_exit(proc, 5.0), 3)
+        self.assertIsNone(g._wait_early_exit(FakeProc(), 0.0))
+
+
+class TestSandboxDiagnostics(BridgeTestCase):
+    # Fatal start-up messages as they appear in the Chromium binary.
+    REAL_FAILURES = (
+        "[1:1:FATAL:zygote_host_impl_linux.cc(132)] No usable sandbox! If you are running on "
+        "Ubuntu 23.10+ or another Linux distro that has disabled unprivileged user namespaces "
+        "with AppArmor, see https://chromium.googlesource.com/...",
+        "[1:1:FATAL:setuid_sandbox_host.cc(163)] The SUID sandbox helper binary was found, but "
+        "is not configured correctly. Rather than run without sandboxing I'm aborting now.",
+        "The SUID sandbox helper binary is missing: /opt/chromium/chrome-sandbox Aborting now.",
+        "Failed to instantiate the setuid sandbox client.",
+        "[1:1:FATAL:credentials.cc] Check failed: . : failed to move to new namespaces",
+        "[1:1:ERROR:zygote_host_impl_linux.cc(100)] Running as root without --no-sandbox is "
+        "not supported. See https://crbug.com/638180.",
+    )
+    # Lines that mention a sandbox but do not stop Chromium; the old pattern matched them all.
+    BENIGN = (
+        "[1:1:WARNING:sandbox_linux.cc] Sandbox disabled for the utility process by policy",
+        "[1:1:ERROR:gpu_init.cc] GPU process sandbox setup failed, continuing without GPU",
+        "Network service sandbox is not supported on this platform",
+        "renderer sandbox: seccomp-bpf unavailable for this process type",
+    )
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.object(g, "IS_LINUX", True),
+                        mock.patch.dict(os.environ, {}, clear=False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop(g.NO_SANDBOX_ENV, None)
+
+    def test_real_chromium_sandbox_failures_are_recognised(self):
+        for text in self.REAL_FAILURES:
+            self.assertTrue(g._is_sandbox_failure(text), text)
+            self.assertEqual(g._sandbox_failure_detail(exc=RuntimeError(text)), g._SANDBOX_HINT)
+
+    def test_benign_sandbox_mentions_are_not_failures(self):
+        for text in self.BENIGN:
+            self.assertFalse(g._is_sandbox_failure(text), text)
+            self.assertIsNone(g._sandbox_failure_detail(exc=RuntimeError(text)))
+
+    def test_no_hint_off_linux_or_when_sandbox_already_disabled(self):
+        exc = RuntimeError(self.REAL_FAILURES[0])
+        self.assertIsNone(g._sandbox_failure_detail(exc=exc, no_sandbox=True))
+        with mock.patch.dict(os.environ, {g.NO_SANDBOX_ENV: "1"}):
+            self.assertIsNone(g._sandbox_failure_detail(exc=exc))
+            self.assertNotIn("--no-sandbox", g._browser_start_failed(exc=exc)["detail"])
+        with mock.patch.object(g, "IS_LINUX", False):
+            self.assertIsNone(g._sandbox_failure_detail(exc=exc))
+            self.assertNotIn("GEMINI_BRIDGE_NO_SANDBOX", g._browser_start_failed(exc=exc)["detail"])
+
+    def test_stderr_text_reads_head_and_tail(self):
+        proc = FakeProc()
+        body = b"HEAD-MARK" + b"." * 30000 + b"TAIL-MARK"
+        proc._gemini_stderr = io.BytesIO(body)
+        try:
+            text = g._proc_stderr_text(proc)
+            self.assertIn("HEAD-MARK", text)
+            self.assertIn("TAIL-MARK", text)
+            self.assertLessEqual(len(text), 2 * 8192 + 1)
+            self.assertEqual(proc._gemini_stderr.tell(), len(body))  # offset left at the end
+            proc._gemini_stderr = io.BytesIO(b"short output")
+            self.assertEqual(g._proc_stderr_text(proc), "short output")
+        finally:
+            g._close_launch_log(proc)
+
+    @unittest.skipIf(os.name == "nt", "O_APPEND is set through fcntl on POSIX only")
+    def test_launch_log_is_append_only(self):
+        import fcntl
+        log = g._new_launch_log()
+        try:
+            self.assertTrue(fcntl.fcntl(log.fileno(), fcntl.F_GETFL) & os.O_APPEND)
+            log.write(b"abc")
+            log.flush()
+            log.seek(0)
+            log.read(1)
+            log.write(b"def")  # a shared-offset write still lands at the end
+            log.flush()
+            log.seek(0)
+            self.assertEqual(log.read(), b"abcdef")
+        finally:
+            log.close()
+
+
+class TestDedupeRequestId(BridgeTestCase):
+    """Dedupe may only reuse a cached reply whose request_id matches the latest audit record."""
+
+    def _run(self, profile, prompt, calls, reply="reply one", **kwargs):
+        async def fake_single(p, **kw):
+            calls.append((p, kw))
+            return {"ok": True, "source": kw.get("source"), "reply": reply,
+                    "selected_model": "Neon High",
+                    "conversation_url": "https://gemini.google.com/app/conv-test"}
+
+        err = io.StringIO()
+        with mock.patch.object(g, "_run_single_review", fake_single), \
+                contextlib.redirect_stderr(err):
+            result = asyncio.run(g.run_review(prompt, profile_dir=profile, source="web", **kwargs))
+        return result
+
+    def _cache_file(self, profile, prompt):
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        return g._reply_cache_file(profile, prompt_hash, "standard", "web",
+                                   model=g.DEFAULT_MODEL)
+
+    def _audit(self, profile):
+        path = profile.parent / "audit.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def assertUnverified(self, result, reason):
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "dedupe_cache_unverified")
+        self.assertEqual(result["reason"], reason)
+        self.assertFalse(result["deduped"])
+        self.assertFalse(result["sent"])
+        self.assertNotIn("reply", result)
+        self.assertIn("--force", result["detail"])
+
+    def test_matching_request_id_is_reused(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "same prompt", calls)
+        self.assertTrue(first["ok"])
+        self.assertRegex(first["request_id"], r"^[0-9a-f]{32}$")
+        cached = json.loads(self._cache_file(profile, "same prompt").read_text(encoding="utf-8"))
+        audit = self._audit(profile)
+        self.assertEqual(cached["request_id"], first["request_id"])
+        self.assertEqual(audit[0]["request_id"], first["request_id"])
+        self.assertEqual(audit[0]["reply_cache"], "written")
+        second = self._run(profile, "same prompt", calls)
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["deduped"])
+        self.assertEqual(second["reply"], "reply one")
+        self.assertEqual(second["request_id"], first["request_id"])
+        self.assertEqual(len(calls), 1)
+
+    def test_next_call_after_failed_cache_replace_does_not_return_old_reply(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "replace prompt", calls, reply="OLD answer")
+        self.assertTrue(first["ok"])
+        with mock.patch.object(g.os, "replace", side_effect=OSError("disk full")):
+            forced = self._run(profile, "replace prompt", calls, reply="NEW answer", force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(forced["reply"], "NEW answer")
+        self.assertIn("reply_cache_failed", forced["record_warnings"])
+        self.assertEqual(self._audit(profile)[-1]["reply_cache"], "failed")
+        cached = json.loads(self._cache_file(profile, "replace prompt").read_text(encoding="utf-8"))
+        self.assertEqual(cached["request_id"], first["request_id"])  # stale file left behind
+        third = self._run(profile, "replace prompt", calls, reply="THIRD answer")
+        self.assertUnverified(third, "mismatch")
+        self.assertNotIn("OLD answer", json.dumps(third))
+        self.assertEqual(len(calls), 2)  # no automatic resend
+        self.assertEqual(third["original_request_id"], forced["request_id"])
+
+    def test_mismatched_request_id_errors_without_sending(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "mismatch prompt", calls)
+        cache_file = self._cache_file(profile, "mismatch prompt")
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        data["request_id"] = "0" * 32
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        result = self._run(profile, "mismatch prompt", calls)
+        self.assertUnverified(result, "mismatch")
+        self.assertEqual(len(calls), 1)
+        last = self._audit(profile)[-1]
+        self.assertFalse(last["ok"])
+        self.assertEqual(last["error"], "dedupe_cache_unverified")
+
+    def test_corrupt_cache_errors_without_sending(self):
+        tmp, profile = make_profile()
+        calls = []
+        for idx, garbage in enumerate(("{not json", "[]", json.dumps({"ok": True, "reply": ""}),
+                                       json.dumps({"ok": True, "reply": "x",
+                                                   "request_id": "not-a-uuid"}))):
+            prompt = f"corrupt prompt {idx}"
+            self._run(profile, prompt, calls)
+            self._cache_file(profile, prompt).write_text(garbage, encoding="utf-8")
+            result = self._run(profile, prompt, calls)
+            self.assertUnverified(result, "corrupt")
+        self.assertEqual(len(calls), 4)
+
+    def test_missing_cache_errors_without_sending(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "missing prompt", calls)
+        self._cache_file(profile, "missing prompt").unlink()
+        result = self._run(profile, "missing prompt", calls)
+        self.assertUnverified(result, "missing")
+        self.assertEqual(len(calls), 1)
+
+    def test_unverified_cache_does_not_fall_back_to_other_profiles(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "fallback prompt", calls)
+        self._cache_file(profile, "fallback prompt").unlink()
+        sub = profile.parent / "sub1"
+        sub.mkdir()
+        with mock.patch.object(g, "_resolve_profile_targets",
+                               return_value=[("default", profile), ("sub1", sub)]):
+            result = self._run(profile, "fallback prompt", calls)
+        self.assertUnverified(result, "missing")
+        self.assertEqual(len(calls), 1)
+
+    def test_legacy_cache_without_request_id_is_not_reused(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "legacy cache prompt", calls)
+        cache_file = self._cache_file(profile, "legacy cache prompt")
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        data.pop("request_id")
+        cache_file.write_text(json.dumps(data), encoding="utf-8")
+        result = self._run(profile, "legacy cache prompt", calls)
+        self.assertUnverified(result, "cache_legacy")
+        self.assertEqual(len(calls), 1)
+
+    def test_legacy_audit_and_cache_without_request_id_are_not_reused(self):
+        tmp, profile = make_profile()
+        calls = []
+        prompt = "legacy both prompt"
+        prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        g._write_private_json(self._cache_file(profile, prompt),
+                              {"ok": True, "source": "web", "reply": "legacy reply"})
+        legacy = {"timestamp": g._iso_now(), "prompt_sha256": prompt_hash, "prompt_len": 1,
+                  "system_instruction_sha256": "", "source": "web", "mode": "standard",
+                  "ok": True, "deduped": False}
+        (profile.parent / "audit.jsonl").write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        result = self._run(profile, prompt, calls)
+        self.assertUnverified(result, "audit_legacy")
+        self.assertNotIn("legacy reply", json.dumps(result))
+        self.assertEqual(len(calls), 0)
+
+    def test_uncached_success_is_not_resent_inside_window(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "uncached prompt", calls, reply="   ")
+        self.assertTrue(first["ok"])
+        self.assertEqual(self._audit(profile)[0]["reply_cache"], "skipped")
+        marker = json.loads(self._cache_file(profile, "uncached prompt").read_text("utf-8"))
+        self.assertNotIn("reply", marker)
+        second = self._run(profile, "uncached prompt", calls, reply="real answer")
+        self.assertUnverified(second, "skipped")
+        self.assertEqual(second["original_request_id"], first["request_id"])
+        self.assertEqual(len(calls), 1)
+        forced = self._run(profile, "uncached prompt", calls, reply="real answer", force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(forced["reply"], "real answer")
+        self.assertEqual(len(calls), 2)
+        third = self._run(profile, "uncached prompt", calls)
+        self.assertTrue(third["deduped"])
+        self.assertEqual(third["reply"], "real answer")
+        self.assertEqual(len(calls), 2)
+
+    def test_uncached_success_is_sent_again_after_window(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "late prompt", calls, reply="")
+        self._age(profile, "late prompt", 600)
+        again = self._run(profile, "late prompt", calls, reply="answer")
+        self.assertTrue(again["ok"])
+        self.assertFalse(again["deduped"])
+        self.assertEqual(len(calls), 2)
+
+    def _age(self, profile, prompt, seconds):
+        audit_path = profile.parent / "audit.jsonl"
+        old_ts = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(
+            timespec="seconds")
+        lines = self._audit(profile)
+        for line in lines:
+            line["timestamp"] = old_ts
+        audit_path.write_text("".join(json.dumps(line) + "\n" for line in lines),
+                              encoding="utf-8")
+        old = time.time() - seconds
+        os.utime(self._cache_file(profile, prompt), (old, old))
+
+    # Audit log lost or damaged while a fresh cache file exists: never resend.
+    def test_missing_audit_with_fresh_cache_blocks_resend(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "audit lost prompt", calls)
+        (profile.parent / "audit.jsonl").unlink()
+        second = self._run(profile, "audit lost prompt", calls)
+        self.assertUnverified(second, "audit_missing")
+        self.assertIsNone(second["original_request_id"])
+        self.assertIsNotNone(second["original_timestamp"])
+        self.assertNotIn(first["reply"], json.dumps(second))
+        # The blocked call recreated the audit log; the next call must still not resend.
+        third = self._run(profile, "audit lost prompt", calls)
+        self.assertUnverified(third, "audit_unmatched")
+        self.assertEqual(len(calls), 1)
+        forced = self._run(profile, "audit lost prompt", calls, force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(len(calls), 2)
+
+    def test_corrupt_audit_with_fresh_cache_blocks_resend(self):
+        for garbage in ("{not json\n", "\x00\x00\x00garbage", "[1, 2]\n"):
+            tmp, profile = make_profile()
+            calls = []
+            self._run(profile, "audit corrupt prompt", calls)
+            (profile.parent / "audit.jsonl").write_text(garbage, encoding="utf-8")
+            second = self._run(profile, "audit corrupt prompt", calls)
+            self.assertUnverified(second, "audit_corrupt")
+            third = self._run(profile, "audit corrupt prompt", calls)
+            self.assertUnverified(third, "audit_corrupt")
+            self.assertEqual(len(calls), 1, garbage)
+
+    def test_audit_with_invalid_utf8_blocks_instead_of_crashing(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "binary audit prompt", calls)
+        (profile.parent / "audit.jsonl").write_bytes(b"\xff\xfe\x80 not utf-8\n")
+        result = self._run(profile, "binary audit prompt", calls)
+        self.assertUnverified(result, "audit_corrupt")
+        self.assertEqual(len(calls), 1)
+
+    def test_truncated_latest_audit_line_does_not_reuse_older_reply(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "truncated prompt", calls, reply="OLD answer")
+        newer = self._run(profile, "truncated prompt", calls, reply="NEW answer", force=True)
+        audit_path = profile.parent / "audit.jsonl"
+        text = audit_path.read_text(encoding="utf-8")
+        audit_path.write_text(text[: len(text) - 40], encoding="utf-8")  # cut the newest line
+        result = self._run(profile, "truncated prompt", calls)
+        self.assertUnverified(result, "mismatch")
+        self.assertNotIn("OLD answer", json.dumps(result))
+        self.assertNotIn(newer["reply"], json.dumps(result))
+        self.assertEqual(len(calls), 2)
+
+    def test_failed_audit_write_blocks_resend(self):
+        tmp, profile = make_profile()
+        calls = []
+        with mock.patch.object(g, "_append_audit", return_value=False):
+            first = self._run(profile, "audit write prompt", calls)
+        self.assertTrue(first["ok"])
+        self.assertIn("audit_log_failed", first["record_warnings"])
+        second = self._run(profile, "audit write prompt", calls)
+        self.assertUnverified(second, "audit_missing")
+        self.assertEqual(len(calls), 1)
+
+    def test_lost_audit_after_skipped_success_blocks_resend(self):
+        tmp, profile = make_profile()
+        calls = []
+        self._run(profile, "skipped lost prompt", calls, reply="")
+        (profile.parent / "audit.jsonl").unlink()
+        result = self._run(profile, "skipped lost prompt", calls)
+        self.assertUnverified(result, "audit_missing")
+        self.assertEqual(len(calls), 1)
+
+    def test_no_audit_and_no_cache_still_sends(self):
+        tmp, profile = make_profile()
+        calls = []
+        result = self._run(profile, "fresh prompt", calls)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["deduped"])
+        self.assertEqual(len(calls), 1)
+
+    # The requested model is part of the dedupe key and the audit record.
+    def test_different_models_do_not_share_cached_replies(self):
+        tmp, profile = make_profile()
+        calls = []
+        flash = self._run(profile, "model prompt", calls, reply="flash answer", model="Flash")
+        pro = self._run(profile, "model prompt", calls, reply="pro answer", model="Pro")
+        self.assertTrue(pro["ok"])
+        self.assertFalse(pro["deduped"])
+        self.assertEqual(pro["reply"], "pro answer")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c[1]["model"] for c in calls], ["Flash", "Pro"])
+        flash_again = self._run(profile, "model prompt", calls, model="Flash")
+        pro_again = self._run(profile, "model prompt", calls, model="Pro")
+        self.assertTrue(flash_again["deduped"])
+        self.assertEqual(flash_again["reply"], "flash answer")
+        self.assertEqual(flash_again["request_id"], flash["request_id"])
+        self.assertTrue(pro_again["deduped"])
+        self.assertEqual(pro_again["reply"], "pro answer")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([r["model"] for r in self._audit(profile)],
+                         ["Flash", "Pro", "Flash", "Pro"])
+        same = self._run(profile, "model prompt", calls, model=" pro ")
+        self.assertTrue(same["deduped"])  # only case/spacing differ: same model
+        self.assertEqual(same["reply"], "pro answer")
+        self.assertEqual(len(calls), 2)
+        prompt_hash = hashlib.sha256(b"model prompt").hexdigest()
+        self.assertNotEqual(
+            g._reply_cache_file(profile, prompt_hash, "standard", "web", model="Flash"),
+            g._reply_cache_file(profile, prompt_hash, "standard", "web", model="Pro"))
+
+    def test_legacy_audit_without_model_is_not_reused_or_resent(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run(profile, "pre-model prompt", calls, model="Flash")
+        audit_path = profile.parent / "audit.jsonl"
+        legacy = self._audit(profile)[0]
+        legacy.pop("model")
+        audit_path.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+        for model in ("Flash", "Pro"):
+            result = self._run(profile, "pre-model prompt", calls, model=model)
+            self.assertUnverified(result, "audit_legacy")
+            self.assertEqual(result["original_request_id"], first["request_id"])
+        self.assertEqual(len(calls), 1)
+
+    # source=both and --save-images bookkeeping.
+    def _run_both(self, profile, calls, web_reply="web answer", **kwargs):
+        async def fake_single(p, **kw):
+            calls.append((p, kw))
+            reply = web_reply if kw.get("source") == "web" else "studio answer"
+            return {"ok": True, "source": kw.get("source"), "reply": reply}
+
+        with mock.patch.object(g, "_run_single_review", fake_single), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return asyncio.run(g.run_review("both prompt", profile_dir=profile, source="both",
+                                            **kwargs))
+
+    def test_source_both_success_is_cached_and_not_resent(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run_both(profile, calls)
+        self.assertTrue(first["ok"])
+        self.assertEqual(self._audit(profile)[0]["reply_cache"], "written")
+        self.assertEqual(len(calls), 2)  # one AI Studio send + one web send
+        again = self._run_both(profile, calls)
+        self.assertTrue(again["deduped"])
+        self.assertEqual(again["web"]["reply"], "web answer")
+        self.assertEqual(again["aistudio"]["reply"], "studio answer")
+        self.assertEqual(len(calls), 2)
+
+    def test_source_both_with_one_empty_reply_blocks_inside_window(self):
+        tmp, profile = make_profile()
+        calls = []
+        first = self._run_both(profile, calls, web_reply="  ")
+        self.assertTrue(first["ok"])
+        self.assertEqual(self._audit(profile)[0]["reply_cache"], "skipped")
+        again = self._run_both(profile, calls)
+        self.assertUnverified(again, "skipped")
+        self.assertEqual(len(calls), 2)
+        forced = self._run_both(profile, calls, force=True)
+        self.assertTrue(forced["ok"])
+        self.assertEqual(len(calls), 4)
+
+    def test_image_run_record_does_not_block_text_request(self):
+        tmp, profile = make_profile()
+        calls = []
+        prompt_hash = hashlib.sha256(b"image prompt").hexdigest()
+        record = g._audit_record(
+            prompt_sha256=prompt_hash, prompt_len=12, source="web", mode="standard",
+            profile="default", result={"ok": True, "request_id": "a" * 32}, secrets_masked=0,
+            deduped=False, model=g.DEFAULT_MODEL, reply_cache=g.REPLY_CACHE_IMAGE_RUN)
+        (profile.parent / "audit.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+        result = self._run(profile, "image prompt", calls)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["deduped"])
+        self.assertEqual(len(calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

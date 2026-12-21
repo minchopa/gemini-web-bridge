@@ -1,0 +1,61 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets and local settings
+.env
+.env.*
+*.pem
+*.key
+*.token
+credentials*.json
+cookies.json
+session.json
+id_rsa
+id_ed25519
+secrets*
+
+# Browser profiles, cookies, sessions (created by login-open)
+profiles/
+browser-profile/
+*Cookies*
+*.sqlite
+*.db
+DevToolsActivePort
+
+# Bundled Chromium downloads
+chromium-*/
+
+# Audit logs, reply cache, lock files
+audit.jsonl
+*.jsonl
+reply_cache/
+web-bridge.lock
+*.lock
+*.log
+
+# Generated images and scratch output
+out/
+output/
+images/
+test-images/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+
+# Backups and editor files
+*.bak*
+*.orig
+*.swp
+.DS_Store
+.idea/
+.vscode/
+
+# Editable-install metadata
+*.egg-info/
+build/
