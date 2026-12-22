@@ -55,7 +55,9 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 - UTF-8 텍스트·코드 파일만 됩니다. 이미지·PDF 같은 바이너리는 안의 비밀값을 가릴 수 없어서 `attachment_not_text`로 막습니다(`--no-secret-shield`여도 같습니다).
 - 첨부에도 Secret Shield를 적용합니다. 원본은 올리지도 고치지도 않고, 가린 사본(권한 0600, 원래 파일 이름)을 임시 폴더에 만들어 올린 뒤 성공·실패와 관계없이 지웁니다. 강제 종료(SIGKILL)로 남은 사본은 다음 첨부 때 지웁니다.
-- 파일을 못 쓰면 전송 전에 멈춥니다: `attachment_not_found`, `attachment_not_a_file`, `attachment_unreadable`, `attachment_too_large`, `attachment_empty`, `attachment_not_text`, `attachment_invalid_name`, `too_many_attachments`. 오류에는 파일 이름만 나오고 내용은 나오지 않습니다.
+- 파일을 못 쓰면 전송 전에 멈춥니다: `attachment_not_found`, `attachment_not_a_file`, `attachment_unreadable`, `attachment_too_large`, `attachment_empty`, `attachment_not_text`, `attachment_invalid_name`, `attachment_sensitive_name`, `attachment_symlink`, `too_many_attachments`. 오류에는 파일 이름만 나오고 내용은 나오지 않습니다.
+- 인증 정보가 든 파일로 보이는 이름은 `--no-secret-shield`여도 `attachment_sensitive_name`으로 막습니다: `.env`, `.env.*`, `*.env`, `id_rsa` 같은 SSH 개인 키, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `cookies.json`, `session.json`, `secrets*`, `*cookies*`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`. 대소문자는 가리지 않습니다. `secrets.py`, `cookies.ts`, `.env.example`도 막히므로 필요하면 다른 이름으로 복사해 첨부하세요.
+- 이름에 줄바꿈 같은 제어문자가 있으면 `attachment_invalid_name`, 심볼릭 링크면 `attachment_symlink`로 막습니다. 상위 폴더가 링크인 것은 괜찮습니다. 일반 파일인지는 연 파일에서 확인하고 바로 그 파일에서 읽으므로, 검사 뒤에 경로를 바꿔치기해도 다른 파일이 올라가지 않습니다(Windows에는 링크를 따라가지 않고 여는 옵션이 없어 열기 직전에만 링크를 검사합니다).
 - 사이트가 파일을 안 받으면 `attachment_rejected`, `attachment_upload_timeout`, `attachment_input_missing`입니다. 아직 보내기 전이므로 폴백 체인은 다음 순서로 넘어갑니다.
 - AI Studio는 계정에서 처음 파일을 올릴 때 업로드 권리와 데이터 활용에 대한 확인 창을 띄웁니다. 계정 주인이 판단할 동의라서 브릿지는 누르지 않고 `attachment_consent_required`를 돌려줍니다. 쓰려면 `login-open`으로 AI Studio를 열어 아무 파일이나 한 번 첨부하고 내용을 읽은 뒤 직접 확인하세요. `--source auto`면 그 전에도 공홈으로 넘어갑니다.
 
@@ -63,6 +65,7 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 - 헤드리스 Chromium은 호출이 끝나면 자식 프로세스와 crashpad까지 닫습니다. `timeout` 같은 도구가 보내는 SIGTERM, SIGHUP, Ctrl+C를 받아도 닫고 임시 파일을 지운 뒤 `interrupted`와 종료 코드 128+신호 번호로 끝냅니다(Linux·macOS). Linux에서는 브릿지가 SIGKILL로 죽어도 브라우저가 같이 종료됩니다.
 - 예전 버전이나 비정상 종료가 남긴 헤드리스 브라우저를 발견하면 재사용하지 않고 닫은 뒤 새로 띄웁니다. 로그인 창은 닫지 않습니다.
+- 남은 브라우저를 강제 종료할 때는 소유자와 시작 시간이 기록과 같은 프로세스에만 신호를 보냅니다. Linux에서는 pidfd로 대상을 고정해, 그사이 같은 PID를 받은 다른 프로세스를 건드리지 않습니다. 시작 시간 기록이 없으면 강제 종료하지 않습니다. macOS는 시작 시간을 기록하지 않으므로 CDP로 닫기만 하고, Windows는 저장해 둔 브라우저 id가 응답할 때만 `taskkill`을 씁니다.
 - 연속 호출에서 시작 시간을 아끼려면 `--keep-browser`를 씁니다. 마지막 호출 뒤 `--idle-timeout`초(기본 300) 동안 쓰지 않으면 저절로 닫힙니다. 바로 닫으려면 `login-close`를 실행합니다. 남아 있는 동안에는 `--keep-browser` 없는 호출도 그 브라우저를 씁니다.
 - Linux에서 systemd 사용자 세션이 있으면 `systemd-run --user --scope`로 메모리 상한을 겁니다. 기본 2500MB이고 `--memory-max-mb` 또는 `GEMINI_BRIDGE_MEMORY_MAX_MB`로 바꾸며 `0`이면 끕니다. 상한을 스왑으로 우회하지 못하게 스왑도 막습니다. 넘으면 브라우저만 종료되고 호출은 기다리지 않고 `browser_memory_limit`로 끝납니다.
 - 상한을 걸 수 없는 환경에서는 그냥 실행하고 결과의 `browser_memory_limit`에 `unavailable`로 알립니다. Chromium은 세션 버스가 있으면 자기 scope로 옮겨 가 상한을 벗어나므로, 상한을 걸 때는 Chromium에만 버스 주소를 막고 실행 뒤 실제 적용 여부를 확인합니다.

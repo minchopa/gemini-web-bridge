@@ -4,11 +4,13 @@
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2661,7 +2663,6 @@ class TestReviewFixes(BridgeTestCase):
         self.assertTrue(proc.waited)
 
     def test_kill_process_tree_posix_signals_process_group(self):
-        import signal
         proc = FakeProc(pid=4321)
         with mock.patch.object(g.os, "killpg", create=True) as killpg:
             g._kill_process_tree(proc, windows=False)
@@ -3632,6 +3633,71 @@ class TestAttachments(BridgeTestCase):
             g.load_attachments([self.dir / "pipe"])
         self.assertEqual(ctx.exception.code, "attachment_not_a_file")
 
+    def refused(self, path, code):
+        with self.assertRaises(g.AttachmentError) as ctx:
+            g.load_attachments([path], secret_shield=False)
+        self.assertEqual(ctx.exception.code, code)
+        return str(ctx.exception)
+
+    def test_credential_files_are_refused_by_name_without_being_opened(self):
+        names = [".env", ".env.local", ".ENV", "prod.env", ".env.", "id_rsa", "id_ed25519", "server.pem",
+                 "tls.KEY", "cookies.json", "session.json", "secrets.yaml", "Cookies", "Cookies-journal"]
+        with mock.patch.object(g.os, "open") as opened, mock.patch.object(g.os, "lstat") as lstat:
+            for name in names:
+                with self.subTest(name=name):
+                    self.refused(self.dir / name, "attachment_sensitive_name")
+        opened.assert_not_called()
+        lstat.assert_not_called()
+        self.refused(self.file(".env", b"SYNTHETIC=1\n"), "attachment_sensitive_name")
+        for name in ("environment.md", "id_rsa.pub", "keyboard.py", "session.py", "한글 메모.txt"):
+            with self.subTest(name=name):
+                self.assertEqual(g.load_attachments([self.file(name)])[0][0].name, name)
+
+    def test_control_characters_in_a_name_are_refused_and_not_echoed(self):
+        for ch in ("\n", "\r", "\0", "\t", "\x1b", "\x7f", "\x85", "\u2028", "\udcff"):
+            with self.subTest(ch=ascii(ch)):
+                message = self.refused(self.dir / f"a{ch}b.txt", "attachment_invalid_name")
+                self.assertNotIn(ch, message)
+        self.refused(f"{self.dir}/x\0y/a.txt", "attachment_not_found")
+        if os.name != "nt":
+            self.refused(self.file("a\nb.txt"), "attachment_invalid_name")
+
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_symbolic_links_and_special_files_are_refused(self):
+        target = self.file("real.txt")
+        link = self.dir / "link.txt"
+        link.symlink_to(target)
+        dangling = self.dir / "dangling.txt"
+        dangling.symlink_to(self.dir / "none")
+        os.mkfifo(self.dir / "pipe")
+        cases = [(link, "attachment_symlink"), (dangling, "attachment_symlink"),
+                 (self.dir / "pipe", "attachment_not_a_file"), (Path("/dev/null"), "attachment_not_a_file")]
+        for path, code in cases:
+            with self.subTest(path=path.name):
+                self.refused(path, code)
+        # The same when the path was a regular file at the first look and is swapped before open.
+        regular = os.lstat(target)
+        with mock.patch.object(g.os, "lstat", return_value=regular):
+            for path, code in cases:
+                with self.subTest(swapped=path.name):
+                    self.refused(path, code)
+        (self.dir / "folder").symlink_to(self.dir, target_is_directory=True)
+        self.assertEqual(len(g.load_attachments([self.dir / "folder" / "real.txt"])[0]), 1)
+
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_content_comes_from_the_checked_descriptor(self):
+        path, other = self.file("a.txt", b"checked"), self.file("b.txt", b"swapped in")
+        real = os.fstat
+
+        def swap(fd):
+            info = real(fd)
+            if other.exists():
+                os.replace(other, path)
+            return info
+        with mock.patch.object(g.os, "fstat", swap):
+            self.assertEqual(g.load_attachments([path])[0][0].data, b"checked")
+        self.assertEqual(path.read_bytes(), b"swapped in")
+
     @unittest.skipIf(os.name == "nt", "POSIX only")
     def test_copies_left_by_a_killed_call_are_removed(self):
         gone = subprocess.Popen([sys.executable, "-c", ""])
@@ -3887,7 +3953,7 @@ class TestBrowserLifecycle(BridgeTestCase):
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.kill)
         child.stdout.readline()
-        self.assertEqual(g._browser_pids({"marker": marker}), {child.pid})
+        self.assertEqual(set(g._browser_pids({"marker": marker})), {child.pid})
         g._reap_browser_leftovers({"marker": marker}, grace=0.2)
         self.assertEqual(child.wait(timeout=5), -9)
 
@@ -3937,6 +4003,129 @@ class TestBrowserLifecycle(BridgeTestCase):
         self.assertEqual(err.split(), ["closed"])  # one attempt, cleaned up, no fallback
         result = json.loads(out)
         self.assertEqual((result["error"], result["sent"]), ("interrupted", True))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux process handling")
+class TestStopOnlyOurProcess(BridgeTestCase):
+    """A saved pid may belong to another process by now; that one must survive."""
+
+    def child(self, code="import time; print('up', flush=True); time.sleep(60)", **kw):
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                                start_new_session=True, **kw)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        proc.first_line = proc.stdout.readline().decode().strip()
+        return proc
+
+    def stop(self, state):
+        _tmp, profile = make_profile()
+        with mock.patch.object(g, "BROWSER_EXIT_WAIT", 0):
+            return asyncio.run(g._stop_running_browser(profile, None, state))
+
+    def test_saved_pid_without_a_start_time_is_left_alone(self):
+        marker = g.uuid.uuid4().hex
+        proc = self.child(env={**os.environ, g.RUN_MARKER_ENV: marker})
+        for start in ({}, {"start_time": None}, {"start_time": ""}):
+            with self.subTest(start=start):
+                self.stop({"guid": "x", "pid": proc.pid, "marker": marker, **start})
+                self.assertIsNone(proc.poll())
+        self.assertIsNone(g._RunningBrowser(proc.pid).poll())  # unknown is not "exited"
+
+    def test_another_start_time_or_owner_is_left_alone(self):
+        proc = self.child()
+        start = g._proc_start_time(proc.pid)
+        self.stop({"guid": "x", "pid": proc.pid, "start_time": str(int(start) - 1)})
+        self.assertFalse(g._signal_process(proc.pid, signal.SIGKILL, str(int(start) - 1)))
+        with mock.patch.object(g, "_proc_uid", return_value=os.getuid() + 1):
+            self.stop({"guid": "x", "pid": proc.pid, "start_time": start})
+            self.assertFalse(g._signal_process(proc.pid, signal.SIGKILL, start))
+        with mock.patch.object(g, "_proc_uid", return_value=None):
+            self.assertFalse(g._signal_process(proc.pid, signal.SIGKILL, start))
+        for pid in (0, 1, -proc.pid, str(proc.pid), True, None, os.getpid()):
+            self.assertFalse(g._signal_process(pid, signal.SIGKILL, start))
+        self.assertIsNone(proc.poll())
+
+    def test_matching_browser_and_its_process_group_are_stopped(self):
+        proc = self.child("import subprocess, sys, time\n"
+                          "p = subprocess.Popen(['sleep', '60'], stdout=subprocess.DEVNULL)\n"
+                          "print(p.pid, flush=True); time.sleep(60)")
+        helper = int(proc.first_line)
+        helper_start = g._proc_start_time(helper)
+        self.assertIsNotNone(helper_start)
+        state = {"guid": "x", "pid": proc.pid, "start_time": g._proc_start_time(proc.pid)}
+        with mock.patch.object(g.os, "kill") as kill, mock.patch.object(g.os, "killpg") as killpg:
+            self.stop(state)
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        while g._proc_start_time(helper) == helper_start and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertNotEqual(g._proc_start_time(helper), helper_start)
+        kill.assert_not_called()
+        killpg.assert_not_called()
+
+    def test_non_dumpable_process_like_a_sandboxed_child_is_still_ours(self):
+        proc = self.child("import ctypes, time; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); "  # PR_SET_DUMPABLE
+                          "print('up', flush=True); time.sleep(60)")
+        self.assertIn(proc.pid, g._our_pids())
+        self.assertTrue(g._signal_process(proc.pid, signal.SIGKILL, g._proc_start_time(proc.pid)))
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL)
+
+    def test_headless_leftover_without_a_state_file_is_still_stopped(self):
+        proc = self.child()
+        with mock.patch.object(g, "_headless_browser_pid", return_value=proc.pid):
+            self.stop(None)
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)
+
+    def signal_with(self, opened=77, sent=None, same=(True, True)):
+        """Order of the calls _signal_process makes, with everything around it faked."""
+        calls = []
+
+        def fake(name, outcome):
+            def call(*args):
+                calls.append(name)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            return call
+        checks = iter(same)
+        with mock.patch.object(g.os, "pidfd_open", fake("open", opened), create=True), \
+                mock.patch.object(g.signal, "pidfd_send_signal", fake("send", sent), create=True), \
+                mock.patch.object(g, "_is_same_process", lambda *a: calls.append("check") or next(checks)), \
+                mock.patch.object(g.os, "kill", fake("kill", None)), \
+                mock.patch.object(g.os, "close", fake("close", None)):
+            done = g._signal_process(4321, signal.SIGTERM, "99")
+        return done, calls
+
+    def test_pidfd_is_opened_before_the_check_and_used_for_the_signal(self):
+        self.assertEqual(self.signal_with(), (True, ["open", "check", "send", "close"]))
+        self.assertEqual(self.signal_with(same=[False]), (False, ["open", "check", "close"]))
+        self.assertEqual(self.signal_with(opened=ProcessLookupError()), (False, ["open"]))
+        self.assertEqual(self.signal_with(sent=ProcessLookupError()),
+                         (False, ["open", "check", "send", "close"]))
+
+    def test_without_pidfd_it_checks_and_falls_back_to_kill(self):
+        nosys = OSError(errno.ENOSYS, "x")
+        self.assertEqual(self.signal_with(opened=nosys), (True, ["open", "check", "kill"]))
+        self.assertEqual(self.signal_with(opened=AttributeError()), (True, ["open", "check", "kill"]))
+        self.assertEqual(self.signal_with(opened=nosys, same=[False]), (False, ["open", "check"]))
+        self.assertEqual(self.signal_with(sent=nosys),
+                         (True, ["open", "check", "send", "check", "kill", "close"]))
+        self.assertEqual(self.signal_with(sent=nosys, same=[True, False]),
+                         (False, ["open", "check", "send", "check", "close"]))
+
+
+class TestStopOnWindows(BridgeTestCase):
+    def test_taskkill_needs_the_saved_browser_id_to_answer(self):
+        for guid, killed in (("live", 1), ("other", 0), (None, 0)):
+            _tmp, profile = make_profile()
+            with self.subTest(guid=guid), mock.patch.object(g, "IS_WINDOWS", True), \
+                    mock.patch.object(g, "IS_LINUX", False), \
+                    mock.patch.object(g, "_live_port", return_value=9333), \
+                    mock.patch.object(g, "_browser_guid", return_value=guid), \
+                    mock.patch.object(g.subprocess, "run") as run:
+                asyncio.run(g._stop_running_browser(profile, None, {"guid": "live", "pid": 4321}))
+            self.assertEqual(run.call_count, killed)
 
 
 class ReliabilityTests(unittest.TestCase):

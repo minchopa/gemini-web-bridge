@@ -32,6 +32,8 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import errno
+import fnmatch
 import hashlib
 import json
 import os
@@ -43,6 +45,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -597,6 +600,74 @@ def _proc_start_time(pid: int) -> str | None:
     return None if fields[0] in ("Z", "X") else fields[19]
 
 
+def _proc_uid(pid: int) -> int | None:
+    """Real uid of a live process (Linux)."""
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("Uid:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _is_same_process(pid: int, start_time: str) -> bool:
+    return _proc_uid(pid) == os.getuid() and _proc_start_time(pid) == start_time
+
+
+def _signal_process(pid, sig, start_time) -> bool:
+    """Send sig to one process of ours, only if it still is the one that started at start_time.
+    The pid may have been reused since it was noted, so when the owner or the start time is
+    unknown or differs nothing is sent. A pidfd pins the process before the check, so it cannot
+    be swapped between the check and the signal."""
+    if (not IS_LINUX or type(pid) is not int or pid <= 1 or pid == os.getpid()
+            or not isinstance(start_time, str) or not start_time):
+        return False
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return False
+    except (AttributeError, OSError):
+        fd = None  # old kernel, or blocked by a container's seccomp filter
+    try:
+        if not _is_same_process(pid, start_time):
+            return False
+        if fd is not None:
+            try:
+                signal.pidfd_send_signal(fd, sig)
+                return True
+            except ProcessLookupError:
+                return False
+            except (AttributeError, OSError):
+                if not _is_same_process(pid, start_time):
+                    return False
+        try:
+            os.kill(pid, sig)
+            return True
+        except OSError:
+            return False
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _signal_browser(pid: int, sig, start_time: str | None) -> bool:
+    """Signal a browser's main process and the rest of its process group, each one verified."""
+    members = []
+    for member in _our_pids():
+        started = _proc_start_time(member)  # before the group check, so both are about one process
+        try:
+            if member != pid and started and os.getpgid(member) == pid:
+                members.append((member, started))
+        except OSError:
+            continue
+    if not _signal_process(pid, sig, start_time):
+        return False  # not our browser, so not its group either
+    for member, started in members:
+        _signal_process(member, sig, started)
+    return True
+
+
 def _our_pids() -> list[int]:
     pids = []
     try:
@@ -612,28 +683,33 @@ def _our_pids() -> list[int]:
     return pids
 
 
-def _browser_pids(info: dict) -> set[int]:
-    """Live processes of one launched browser: the members of its scope plus everything that
-    inherited its environment marker. crashpad handlers start their own sessions, so the process
-    group alone misses them."""
+def _browser_pids(info: dict) -> dict[int, str]:
+    """Live processes of one launched browser, with their start times: the members of its scope
+    plus everything that inherited its environment marker. crashpad handlers start their own
+    sessions, so the process group alone misses them. Each start time is read before the evidence
+    is (re)checked, so a pid reused in between fails the check in _signal_process."""
     if not IS_LINUX:
-        return set()
-    pids: set[int] = set()
+        return {}
+    found: dict[int, str | None] = {}
     if info.get("cgroup") and info.get("unit") and Path(info["cgroup"]).name == info["unit"]:
+        procs = Path(info["cgroup"]) / "cgroup.procs"
         try:
-            pids.update(int(x) for x in (Path(info["cgroup"]) / "cgroup.procs").read_text().split())
+            started = {int(x): _proc_start_time(int(x)) for x in procs.read_text().split()}
+            members = {int(x) for x in procs.read_text().split()}
+            found.update((pid, start) for pid, start in started.items() if pid in members)
         except (OSError, ValueError):
             pass
     marker = str(info.get("marker") or "")
     if re.fullmatch(r"[0-9a-f]{32}", marker):
         needle = f"{RUN_MARKER_ENV}={marker}".encode()
         for pid in _our_pids():
+            start = _proc_start_time(pid)
             try:
                 if needle in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
-                    pids.add(pid)
+                    found[pid] = start
             except OSError:
                 continue
-    return {pid for pid in pids if _proc_start_time(pid) is not None}
+    return {pid: start for pid, start in found.items() if start is not None}
 
 
 def _reap_browser_leftovers(info: dict, grace: float = 2.0) -> None:
@@ -643,11 +719,8 @@ def _reap_browser_leftovers(info: dict, grace: float = 2.0) -> None:
     for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
         deadline = time.monotonic() + grace
         pids = _browser_pids(info)
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+        for pid, start_time in pids.items():
+            _signal_process(pid, sig, start_time)
         while pids and time.monotonic() < deadline:
             time.sleep(0.05)
             pids = _browser_pids(info)
@@ -768,20 +841,32 @@ class _RunningBrowser:
 
     def __init__(self, pid: int, start_time: str | None = None, info: dict | None = None):
         self.pid = pid
-        self._start = start_time or _proc_start_time(pid)
+        self._start = start_time  # never filled in from the live pid: it may be another process now
         self._gemini_browser = info or {}
 
     def poll(self) -> int | None:
-        if not IS_LINUX:
-            return None
-        return None if self._start and _proc_start_time(self.pid) == self._start else 0
+        if not IS_LINUX or not self._start:
+            return None  # cannot tell, so do not report an exit
+        return None if _proc_start_time(self.pid) == self._start else 0
+
+
+def _running_browser(profile_dir: Path, state: dict) -> _RunningBrowser | None:
+    """The browser to stop. A pid from the state file keeps only the start time saved with it; if
+    there is none, nothing is ever signalled. Without a saved pid, look for a headless browser on
+    this profile now; its command line is what identifies it."""
+    if state.get("pid"):
+        return _RunningBrowser(state["pid"], state.get("start_time"), state)
+    pid = _headless_browser_pid(profile_dir)
+    start_time = _proc_start_time(pid) if pid else None
+    if start_time is None or _headless_browser_pid(profile_dir) != pid:
+        return None
+    return _RunningBrowser(pid, start_time, state)
 
 
 async def _stop_running_browser(profile_dir: Path, port: int | None, state: dict | None) -> bool:
     """Close a browser no call is using. The caller holds the profile lock."""
     state = state or {}
-    pid = state.get("pid") or _headless_browser_pid(profile_dir)
-    browser = _RunningBrowser(pid, state.get("start_time"), state) if pid else None
+    browser = _running_browser(profile_dir, state)
     if port is not None:
         await _close_browser(port)
     deadline = time.monotonic() + (BROWSER_EXIT_WAIT if port is not None else 0)
@@ -790,22 +875,23 @@ async def _stop_running_browser(profile_dir: Path, port: int | None, state: dict
             break
         await asyncio.sleep(0.1)
     if IS_WINDOWS:
-        if pid and _live_port(profile_dir) is not None:
+        # No start time here. The browser id answering on the port is the one saved together with
+        # this pid, so that browser is still running and the pid is still its own.
+        pid, live = state.get("pid"), _live_port(profile_dir)
+        if pid and state.get("guid") and live is not None and _browser_guid(live) == state["guid"]:
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
-    elif browser is not None:
+    elif browser is not None and browser._start:
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if browser.poll() is not None:
                 break
-            try:
-                (os.killpg if os.getpgid(pid) == pid else os.kill)(pid, sig)
-            except OSError:
+            if not _signal_browser(browser.pid, sig, browser._start):
                 break
             for _ in range(30):
                 if browser.poll() is not None:
                     break
                 await asyncio.sleep(0.1)
-        _reap_browser_leftovers(state)
+        _reap_browser_leftovers(state)  # finds its processes by scope and marker, not by the pid
     stopped = _live_port(profile_dir) is None
     if stopped:
         _clear_browser_state(profile_dir)
@@ -2227,19 +2313,68 @@ class Attachment:
         return {"name": self.name, "bytes": len(self.data), "sha256": self.sha256}
 
 
-def _read_attachment(path) -> tuple[str, bytes]:
-    path = Path(path).expanduser()
-    name = path.name or str(path)
+# Files that hold credentials. Refused by name, with or without Secret Shield: masking cannot be
+# relied on to find every secret in them. Compared in lower case.
+SENSITIVE_ATTACHMENT_NAMES = (
+    ".env", ".env.*", "*.env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key",
+    "*.p12", "*.pfx", "cookies.json", "session.json", "secrets*", "*cookies*",
+    ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+)
+
+
+def _check_attachment_name(name: str) -> None:
+    if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in name):
+        raise AttachmentError("attachment_invalid_name",
+                              "an attachment's file name contains a control character or line break; rename it")
     if mask_secrets(name)[1]:
         raise AttachmentError("attachment_invalid_name",
                               "an attachment's file name looks like it contains a secret; rename it")
+    plain = name.casefold().rstrip(" .")  # Windows ignores trailing dots and spaces
+    if any(fnmatch.fnmatchcase(plain, pattern) for pattern in SENSITIVE_ATTACHMENT_NAMES):
+        raise AttachmentError("attachment_sensitive_name",
+                              f"attachment looks like a credential file and is never sent: {name}")
+
+
+def _open_attachment(path: Path, name: str) -> int:
+    """Open a regular file that is not a symbolic link. The checks that count are made on the open
+    descriptor, so swapping the path afterwards changes nothing."""
+    symlink = AttachmentError("attachment_symlink",
+                              f"attachment is a symbolic link: {name} (attach the file itself)")
+    not_a_file = AttachmentError("attachment_not_a_file", f"attachment is not a regular file: {name}")
+    mode = os.lstat(path).st_mode  # first, because merely opening a device can have effects
+    if stat.S_ISLNK(mode):
+        raise symlink
+    if not stat.S_ISREG(mode):
+        raise not_a_file
+    flags = os.O_RDONLY
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_CLOEXEC", "O_BINARY"):
+        flags |= getattr(os, flag, 0)  # O_NONBLOCK: a FIFO swapped in here must not hang the call
     try:
-        if not path.exists():
-            raise AttachmentError("attachment_not_found", f"attachment not found: {name}")
-        if not path.is_file():
-            raise AttachmentError("attachment_not_a_file", f"attachment is not a regular file: {name}")
-        with path.open("rb") as handle:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise symlink from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise not_a_file
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_attachment(path) -> tuple[str, bytes]:
+    path = Path(path).expanduser()
+    name = path.name or str(path)
+    _check_attachment_name(name)
+    try:
+        with os.fdopen(_open_attachment(path, name), "rb") as handle:
             data = handle.read(MAX_ATTACHMENT_BYTES + 1)
+    except AttachmentError:  # is a ValueError, see below
+        raise
+    except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: a NUL in the folder part
+        raise AttachmentError("attachment_not_found", f"attachment not found: {name}") from None
     except OSError as exc:
         raise AttachmentError("attachment_unreadable",
                               f"could not read attachment {name}: {exc.strerror or 'I/O error'}") from None

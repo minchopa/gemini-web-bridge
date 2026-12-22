@@ -265,6 +265,7 @@ def add(items=[]):
 | `logged_out`, `no_profile` | 2단계 로그인 절차를 해당 `--profile`로 다시 합니다. |
 | `busy` | 다른 호출이 끝나길 기다립니다. 비정상 종료로 남은 헤드리스 브라우저는 다음 호출이 알아서 닫습니다. |
 | `attachment_consent_required` | `login-open`으로 AI Studio를 열어 파일을 한 번 첨부하고, 확인 창을 읽은 뒤 직접 답하고 `login-close`합니다. |
+| `attachment_sensitive_name`, `attachment_symlink` | 인증 정보 파일로 보이는 이름이거나 심볼릭 링크입니다. 내용에 비밀값이 없는지 확인한 뒤 다른 이름의 일반 파일로 복사해 첨부합니다. |
 | `browser_memory_limit` | 긴 입력은 `--attach`로 보내고, 그래도 나면 `--memory-max-mb`를 올립니다. |
 | `paid_api_key_selected` | AI Studio에서 API 키 선택을 `No API key selected`로 되돌립니다. |
 | `page_not_ready`, 선택자 관련 오류 | `doctor`로 확인합니다. Google 화면이 바뀐 경우일 수 있습니다. |
