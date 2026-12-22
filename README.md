@@ -19,7 +19,7 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 
 ### 동작 방식
 
-1. 프로필 폴더(`profiles/gemini/browser-profile`, 추가 계정은 `profiles/gemini-<별칭>/browser-profile`)로 Chromium을 헤드리스로 띄우고 CDP(DevTools 프로토콜)로 붙습니다. 이미 떠 있으면 그 브라우저에 새 탭만 엽니다.
+1. 프로필 폴더(`profiles/gemini/browser-profile`, 추가 계정은 `profiles/gemini-<별칭>/browser-profile`)로 Chromium을 헤드리스로 띄우고 CDP(DevTools 프로토콜)로 붙습니다. 로그인 창(`login-open`)이나 `--keep-browser`로 남겨 둔 브라우저가 있으면 거기에 새 탭만 엽니다. 호출이 끝나면 브릿지가 띄운 브라우저를 닫습니다.
 2. 매 호출마다 새 탭에서 빈 새 채팅을 엽니다. 기존 대화를 이어 쓰지 않습니다(컨텍스트 격리).
 3. 모델을 고르고 프롬프트를 넣어 보낸 뒤, 답변이 몇 번 연속 같아질 때까지 기다렸다가 JSON으로 출력합니다.
 4. 같은 계정 폴더 단위로 잠금 파일을 써서 동시 호출을 막습니다(`busy`).
@@ -49,10 +49,29 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 전송 직전에 프롬프트와 시스템 지시문에서 비밀값처럼 보이는 문자열을 `[REDACTED:종류]`로 바꿉니다. 대상은 OpenAI·Anthropic·GitHub·Google·AWS·Slack·Stripe 키, JWT, PEM 개인키, `.env` 형식의 `KEY=값`, URL 안 자격증명, Bearer 헤더 등입니다. 기본으로 켜져 있고 `--no-secret-shield`로 끌 수 있습니다. 결과 JSON에 `secrets_masked`(개수)와 `masked_types`가 붙습니다. 이것은 안전망일 뿐이니 보내기 전에 직접 비밀값을 빼는 것이 원칙입니다.
 
+### 파일 첨부
+
+`review --attach <파일>`은 긴 코드·문서를 입력창에 붙여넣지 않고 파일로 올립니다. 여러 개면 `--attach`를 반복합니다(최대 10개, 파일당 20MB). AI Studio와 공홈 모두 페이지의 파일 입력에 CDP `DOM.setFileInputFiles`로 넣고, 모든 파일의 업로드가 끝난 것을 확인한 뒤에만 프롬프트를 보냅니다.
+
+- UTF-8 텍스트·코드 파일만 됩니다. 이미지·PDF 같은 바이너리는 안의 비밀값을 가릴 수 없어서 `attachment_not_text`로 막습니다(`--no-secret-shield`여도 같습니다).
+- 첨부에도 Secret Shield를 적용합니다. 원본은 올리지도 고치지도 않고, 가린 사본(권한 0600, 원래 파일 이름)을 임시 폴더에 만들어 올린 뒤 성공·실패와 관계없이 지웁니다. 강제 종료(SIGKILL)로 남은 사본은 다음 첨부 때 지웁니다.
+- 파일을 못 쓰면 전송 전에 멈춥니다: `attachment_not_found`, `attachment_not_a_file`, `attachment_unreadable`, `attachment_too_large`, `attachment_empty`, `attachment_not_text`, `attachment_invalid_name`, `too_many_attachments`. 오류에는 파일 이름만 나오고 내용은 나오지 않습니다.
+- 사이트가 파일을 안 받으면 `attachment_rejected`, `attachment_upload_timeout`, `attachment_input_missing`입니다. 아직 보내기 전이므로 폴백 체인은 다음 순서로 넘어갑니다.
+- AI Studio는 계정에서 처음 파일을 올릴 때 업로드 권리와 데이터 활용에 대한 확인 창을 띄웁니다. 계정 주인이 판단할 동의라서 브릿지는 누르지 않고 `attachment_consent_required`를 돌려줍니다. 쓰려면 `login-open`으로 AI Studio를 열어 아무 파일이나 한 번 첨부하고 내용을 읽은 뒤 직접 확인하세요. `--source auto`면 그 전에도 공홈으로 넘어갑니다.
+
+### 브라우저 수명과 메모리 상한
+
+- 헤드리스 Chromium은 호출이 끝나면 자식 프로세스와 crashpad까지 닫습니다. `timeout` 같은 도구가 보내는 SIGTERM, SIGHUP, Ctrl+C를 받아도 닫고 임시 파일을 지운 뒤 `interrupted`와 종료 코드 128+신호 번호로 끝냅니다(Linux·macOS). Linux에서는 브릿지가 SIGKILL로 죽어도 브라우저가 같이 종료됩니다.
+- 예전 버전이나 비정상 종료가 남긴 헤드리스 브라우저를 발견하면 재사용하지 않고 닫은 뒤 새로 띄웁니다. 로그인 창은 닫지 않습니다.
+- 연속 호출에서 시작 시간을 아끼려면 `--keep-browser`를 씁니다. 마지막 호출 뒤 `--idle-timeout`초(기본 300) 동안 쓰지 않으면 저절로 닫힙니다. 바로 닫으려면 `login-close`를 실행합니다. 남아 있는 동안에는 `--keep-browser` 없는 호출도 그 브라우저를 씁니다.
+- Linux에서 systemd 사용자 세션이 있으면 `systemd-run --user --scope`로 메모리 상한을 겁니다. 기본 2500MB이고 `--memory-max-mb` 또는 `GEMINI_BRIDGE_MEMORY_MAX_MB`로 바꾸며 `0`이면 끕니다. 상한을 스왑으로 우회하지 못하게 스왑도 막습니다. 넘으면 브라우저만 종료되고 호출은 기다리지 않고 `browser_memory_limit`로 끝납니다.
+- 상한을 걸 수 없는 환경에서는 그냥 실행하고 결과의 `browser_memory_limit`에 `unavailable`로 알립니다. Chromium은 세션 버스가 있으면 자기 scope로 옮겨 가 상한을 벗어나므로, 상한을 걸 때는 Chromium에만 버스 주소를 막고 실행 뒤 실제 적용 여부를 확인합니다.
+- 헤드리스 실행에는 V8 힙 상한(1024MB), 렌더러 프로세스 수 제한, 확장·백그라운드 통신·동기화 끄기 플래그를 씁니다. 로그인 창에는 쓰지 않습니다.
+
 ### 감사 로그와 중복 전송 방지
 
-- 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
-- 같은 프롬프트, 같은 시스템 지시(마스킹 후 해시), 같은 모드·백엔드, 같은 요청 모델(`--model`, 대소문자·공백·기호 차이는 무시)로 짧은 시간 안에 다시 부르면 브라우저를 띄우지 않고 캐시된 성공 결과를 돌려줍니다(`deduped: true`). 기본 창은 일반 60초, Deep Research 3600초이고 `--dedupe-window 0` 또는 `--force`로 끕니다. 캐시 저장에 실패해도 응답은 그대로 반환하고 자동 재전송하지 않으며 stderr와 `record_warnings`로 알립니다.
+- 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 첨부는 개수, 파일 이름, 크기, 가린 뒤 내용의 SHA-256을 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
+- 같은 프롬프트, 같은 시스템 지시(마스킹 후 해시), 같은 첨부 파일(이름과 가린 뒤 내용), 같은 모드·백엔드, 같은 요청 모델(`--model`, 대소문자·공백·기호 차이는 무시)로 짧은 시간 안에 다시 부르면 브라우저를 띄우지 않고 캐시된 성공 결과를 돌려줍니다(`deduped: true`). 기본 창은 일반 60초, Deep Research 3600초이고 `--dedupe-window 0` 또는 `--force`로 끕니다. 캐시 저장에 실패해도 응답은 그대로 반환하고 자동 재전송하지 않으며 stderr와 `record_warnings`로 알립니다.
 - 성공한 전송마다 `request_id`를 만들어 감사 기록과 캐시 파일에 같이 남깁니다. 중복 판정 때는 창 안의 가장 최근 성공 기록과 캐시의 `request_id`가 일치할 때만 캐시 답변을 돌려줍니다. 캐시가 없거나 손상됐거나 다른 요청의 것이면(예: 캐시 교체 실패 뒤 옛 캐시가 남은 경우) 이전 답을 돌려주지도, 자동으로 다시 보내지도 않고 `dedupe_cache_unverified` 오류와 `reason`(`missing`, `corrupt`, `mismatch`, `cache_legacy`, `audit_legacy`, `skipped`, `audit_missing`, `audit_corrupt`, `audit_unmatched`)을 반환합니다. 이전 대화를 확인한 뒤 다시 보내려면 `--force`를 씁니다.
 - 감사 로그가 없거나 손상됐거나 해당 기록이 빠졌는데 창 안에 쓰인 캐시 파일이 있으면, 이미 보낸 요청을 대조할 수 없으므로 다시 보내지 않고 같은 오류(`audit_missing`, `audit_corrupt`, `audit_unmatched`)로 멈춥니다.
 - 빈 답·오류성 답처럼 재사용할 수 없는 성공(`source both`에서 한쪽 답이 빈 경우 포함)도 실제로 전송된 것이므로 창 안에서는 다시 보내지 않고 `skipped`로 멈춥니다. 이때 캐시에는 답 없이 전송 사실만 남깁니다. 창이 지나면 다시 보낼 수 있습니다. `--save-images` 요청은 중복 판정을 하지 않으며 일반 텍스트 요청의 판정에도 쓰이지 않습니다.
@@ -139,6 +158,12 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 ./gemini-web-bridge review --source web --prompt-file /tmp/review.txt
 ./gemini-web-bridge review --source both --prompt-file /tmp/review.txt
 
+# 긴 코드·문서는 파일로 첨부
+./gemini-web-bridge review "첨부한 코드를 리뷰해 주세요." --source auto --attach src/main.py --attach docs/spec.md
+
+# 메모리 상한 변경, 브라우저를 10분 유휴까지 남겨 두고 연속 호출
+./gemini-web-bridge review --prompt-file /tmp/review.txt --memory-max-mb 3000 --keep-browser --idle-timeout 600
+
 # 공홈을 일반(저장되는) 채팅으로
 ./gemini-web-bridge review --source web --no-temp-chat --prompt-file /tmp/review.txt
 
@@ -172,7 +197,9 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `request_id` | 이 답을 만든 전송의 식별자(중복 판정 때 감사 기록·캐시와 대조) |
 | `record_warnings` | 감사 로그·캐시 저장 실패 코드 목록(응답은 이미 처리됨) |
 | `secrets_masked`, `masked_types` | Secret Shield가 가린 개수와 종류 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `browser_start_failed`, `dedupe_cache_unverified` 등)와 세부 원인 |
+| `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
+| `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
+| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
 
 ## 테스트
 

@@ -151,6 +151,9 @@ $B review --source both --prompt-file /tmp/review-prompt.txt --model "네온 하
 # 3) 공홈 Deep Research (시장·경쟁사·최신 사례 기반 심층 아이디어/기획, 기본 --wait 600초)
 $B review --mode deep-research --prompt-file /tmp/research-prompt.txt --wait 600
 
+# 3-1) 긴 코드·문서는 붙여넣지 말고 파일로 첨부 (UTF-8 텍스트만, 반복 가능)
+$B review "첨부한 코드를 리뷰해 주세요." --source auto --fallback-profiles sub1 --attach /path/to/main.py --attach /path/to/spec.md --wait 240
+
 # 4) 이미지 생성 후 저장
 $B image "만들 이미지 설명" --out-dir /tmp/gemini-images
 
@@ -164,7 +167,9 @@ $B fetch "https://gemini.google.com/app/<대화ID>" --profile default --wait 30
 $B status --source aistudio
 $B status --source web
 ```
-- 긴 코드·diff는 `mktemp` 임시 파일에 저장해 `--prompt-file`로 넘기고, 완료 후 삭제한다.
+- 긴 코드·diff는 `mktemp` 임시 파일에 저장해 `--prompt-file`로 넘기고, 완료 후 삭제한다. 수만 자가 넘으면 `--attach`로 첨부한다(입력창 붙여넣기보다 메모리와 시간이 적게 든다).
+- 브라우저는 호출이 끝나면 자동으로 닫힌다. 연속 호출이 예정된 때만 `--keep-browser --idle-timeout 300`을 쓴다. 메모리 상한은 기본 2500MB이고 `--memory-max-mb`로 바꾼다(`0`은 해제).
+- 셸 `timeout`으로 감쌀 때는 `--wait`보다 90초 이상 길게 잡는다(폴백까지 쓰면 시도 횟수만큼 더).
 - 전송 전 `.env`, API 키, 토큰, 비밀번호, 개인정보가 포함되지 않았는지 확인하고 제거한다. 브릿지 자체에 Secret Shield가 기본 켜져 있어(`--no-secret-shield`로 해제 가능) OpenAI/Anthropic/GitHub/Google/AWS/Slack/Stripe/JWT/PEM/`.env` 시크릿을 전송 직전 `[REDACTED:...]`로 자동 마스킹한다.
 - 감사 로그와 중복 방지: 모든 호출은 `~/Projects/gemini-web-bridge/profiles/gemini/audit.jsonl`(0600, 원문 미저장)에 기록되며, 동일 프롬프트·시스템 지시·모델 재호출 시 `standard` 60초·`deep-research` 3600초 내에는 브라우저를 띄우지 않고 캐시 결과를 반환한다(`deduped: true`, 강제 재실행은 `--force` 또는 `--dedupe-window 0`).
 - AI Studio에서는 `System instructions`가 필요할 때 `--system-instruction` 또는 `--system-file`을 사용할 수 있다.
@@ -174,6 +179,8 @@ $B status --source web
 - `error: paid_api_key_selected`: AI Studio에 유료 API 키가 연결된 상태이므로 전송을 차단했다(`--source auto`면 공홈으로 자동 폴백). 사용자에게 `No API key selected` 확인을 안내한다.
 - `error: logged_out` 또는 `no_profile`: 아래 3번 절차로 1회 수동 로그인을 안내한다.
 - `error: busy`: 같은 프로필에서 다른 호출이 진행 중이다. 잠시 뒤 재시도하거나 다른 `--profile`을 사용한다.
+- `error: attachment_consent_required`: AI Studio의 첫 업로드 확인 창이다. 대신 누르지 않는다. 사용자가 `login-open` 창에서 직접 읽고 확인해야 한다(`--source auto`면 공홈으로 자동 폴백).
+- `error: browser_memory_limit`: 브라우저가 메모리 상한에 걸려 종료됐다. `sent: true`면 다시 보내지 말고 그대로 보고한다. 아니면 긴 입력을 `--attach`로 바꾼다.
 - 그 밖의 오류·타임아웃은 JSON 상태를 그대로 보고한다. 추측해서 리뷰를 지어내지 않는다.
 
 ## 3. 새 계정 추가 또는 로그인 만료 시 (1회 수동 로그인)
@@ -210,6 +217,13 @@ cd "$HOME/Projects/gemini-web-bridge"
 # 기본 폴백 체인(보조 계정이 없으면 --fallback-profiles 를 뺍니다)
 ./gemini-web-bridge review 'SMOKE-AUTO 라고만 답해 주세요.' --source auto --fallback-profiles sub1 --force --wait 120
 
+# 파일 첨부: reply에 PINEAPPLE-7이 나오고 secrets_masked가 1이어야 합니다
+printf 'codeword: PINEAPPLE-7\nAPI_TOKEN=not-a-real-token-123\n' > /tmp/attach-smoke.txt
+./gemini-web-bridge review '첨부 파일의 codeword만 답해 주세요.' --source web --attach /tmp/attach-smoke.txt --force --wait 120
+
+# 호출이 끝난 뒤 남은 브라우저가 없어야 합니다(아무것도 안 나오면 정상)
+pgrep -af 'headless=new.*gemini-web-bridge/profiles'
+
 # 이미지 한 장
 ./gemini-web-bridge image '흰 배경 가운데 파란 원 하나' --out-dir /tmp/gemini-smoke
 ls -la /tmp/gemini-smoke
@@ -218,6 +232,7 @@ ls -la /tmp/gemini-smoke
 확인할 것
 
 - 각 결과의 `ok`가 `true`이고 `reply`에 요청한 단어가 들어 있습니다.
+- Linux 데스크톱이면 `browser_memory_limit`가 `applied`입니다. `unavailable`이면 systemd 사용자 세션이 없는 환경이라 상한 없이 돕니다.
 - 공홈 호출은 `temporary_chat: true`입니다. gemini.google.com의 최근 채팅 목록에 SMOKE-WEB 대화가 생기지 않았는지 브라우저에서 확인합니다.
 - `profiles/gemini/audit.jsonl`이 생기고 권한이 `-rw-------`입니다.
 
@@ -248,6 +263,8 @@ def add(items=[]):
 | --- | --- |
 | `Chromium not found` | 1단계의 `playwright install chromium`을 다시 하거나 `GEMINI_BRIDGE_CHROME`을 지정합니다. |
 | `logged_out`, `no_profile` | 2단계 로그인 절차를 해당 `--profile`로 다시 합니다. |
-| `busy` | 다른 호출이 끝나길 기다립니다. 비정상 종료 뒤라면 `login-close --profile <별칭>`으로 남은 브라우저를 닫습니다. |
+| `busy` | 다른 호출이 끝나길 기다립니다. 비정상 종료로 남은 헤드리스 브라우저는 다음 호출이 알아서 닫습니다. |
+| `attachment_consent_required` | `login-open`으로 AI Studio를 열어 파일을 한 번 첨부하고, 확인 창을 읽은 뒤 직접 답하고 `login-close`합니다. |
+| `browser_memory_limit` | 긴 입력은 `--attach`로 보내고, 그래도 나면 `--memory-max-mb`를 올립니다. |
 | `paid_api_key_selected` | AI Studio에서 API 키 선택을 `No API key selected`로 되돌립니다. |
 | `page_not_ready`, 선택자 관련 오류 | `doctor`로 확인합니다. Google 화면이 바뀐 경우일 수 있습니다. |

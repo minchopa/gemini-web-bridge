@@ -21,6 +21,10 @@ appear in the account's recent chats; pass --no-temp-chat for a normal saved cha
 A Temporary Chat has no /app/<id> URL, so `conversation_url` is null and the reply cannot
 be re-fetched later. Deep Research is not offered inside Temporary Chat; such calls fall
 back to a normal chat automatically (see temporary_chat / temporary_chat_fallback_reason).
+
+The headless Chromium is closed when the call ends (also on SIGTERM), and on Linux it runs in
+a systemd scope with a memory limit (--memory-max-mb, 0 = off). `review --attach FILE` uploads
+text files instead of pasting them; --keep-browser leaves the browser up until --idle-timeout.
 """
 from __future__ import annotations
 
@@ -32,12 +36,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -379,13 +387,29 @@ def _headless_user_agent(chrome: Path, windows: bool | None = None) -> str:
     return re.sub(r"Chrome/[\d.]+", f"Chrome/{version}", _WINDOWS_USER_AGENT)
 
 
+# Memory and background-work savings for headless runs. Chromium honours only the last
+# --disable-features / --js-flags on the command line, so keep one of each.
+LIGHT_FLAGS = (
+    "--js-flags=--max-old-space-size=1024",
+    "--renderer-process-limit=2",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-sync",
+    "--disable-breakpad",
+    "--mute-audio",
+    "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider",
+)
+
+
 def build_headless_cmd(profile_dir: Path, url: str, chrome: Path | None = None,
                        no_sandbox: bool = False) -> list[str]:
     chrome = chrome or _chrome_path()
     return [
         str(chrome), "--headless=new", f"--user-data-dir={profile_dir}",
         "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
-        *_sandbox_flags(no_sandbox=no_sandbox), "--disable-dev-shm-usage",
+        *_sandbox_flags(no_sandbox=no_sandbox), "--disable-dev-shm-usage", *LIGHT_FLAGS,
         "--disable-blink-features=AutomationControlled", "--password-store=basic",
         f"--user-agent={_headless_user_agent(chrome)}",
         "--window-size=1440,900", url,
@@ -407,24 +431,454 @@ def _new_launch_log():
     return log
 
 
+MEMORY_MAX_ENV = "GEMINI_BRIDGE_MEMORY_MAX_MB"
+DEFAULT_MEMORY_MAX_MB = 2500
+DEFAULT_IDLE_TIMEOUT = 300.0
+RUN_MARKER_ENV = "GEMINI_BRIDGE_RUN"
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+@dataclass(frozen=True)
+class BrowserOptions:
+    memory_max_mb: int | None = None  # None: environment variable, then the default
+    keep: bool = False
+    idle_timeout: float = DEFAULT_IDLE_TIMEOUT
+
+
+def _resolve_memory_max_mb(value: int | None = None, environ=None) -> int:
+    """Requested limit in MB; 0 means no limit. An unreadable environment value falls back to
+    the default, so a typo never removes the protection."""
+    if value is None:
+        env = os.environ if environ is None else environ
+        try:
+            value = int(str(env.get(MEMORY_MAX_ENV, "")).strip())
+        except ValueError:
+            value = DEFAULT_MEMORY_MAX_MB
+        if value < 0:
+            value = DEFAULT_MEMORY_MAX_MB
+    return max(0, int(value))
+
+
+def _systemd_env(environ=None) -> dict:
+    """systemd-run --user needs XDG_RUNTIME_DIR, which cron-like callers do not have."""
+    env = dict(os.environ if environ is None else environ)
+    if not env.get("XDG_RUNTIME_DIR") and hasattr(os, "getuid"):
+        runtime = f"/run/user/{os.getuid()}"
+        if os.path.isdir(runtime):
+            env["XDG_RUNTIME_DIR"] = runtime
+    return env
+
+
+# Without MemorySwapMax=0 a runaway browser fills swap and stalls the PC anyway.
+# OOMPolicy=kill stops the whole browser at once instead of leaving a half-dead one; systemd
+# before 253 rejects it for scopes, so weaker sets are tried next.
+_SCOPE_PROPERTY_SETS = (
+    ("MemorySwapMax=0", "OOMPolicy=kill"),
+    ("MemorySwapMax=0",),
+    (),
+)
+_SCOPE_PROBE = 'cat "/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)/memory.max"'
+
+
+def _memory_scope_prefix(memory_max_mb: int, unit: str) -> list[str] | None:
+    """Command prefix that runs a program under a systemd memory limit, or None when this host
+    cannot enforce one. A short probe first reads the limit back from inside a scope."""
+    systemd_run = shutil.which("systemd-run")
+    if not systemd_run or not shutil.which("env"):
+        return None
+    base = [systemd_run, "--user", "--scope", "--quiet"]
+    for extra in _SCOPE_PROPERTY_SETS:
+        props = [arg for prop in (f"MemoryMax={memory_max_mb}M", *extra) for arg in ("-p", prop)]
+        try:
+            probe = subprocess.run(
+                [*base, *props, "--", "sh", "-c", _SCOPE_PROBE], env=_systemd_env(),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        if probe.returncode == 0 and probe.stdout.strip().isdigit():
+            return [*base, f"--unit={unit}", *props, "--"]
+    return None
+
+
+def _die_with_parent():
+    """preexec_fn: have the kernel stop the browser if this process is killed outright (SIGKILL),
+    when no cleanup code can run. None where unsupported."""
+    if not IS_LINUX:
+        return None
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except Exception:
+        return None
+    return lambda: prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG; survives exec
+
+
 def _launch_headless(profile_dir: Path, url: str = "about:blank",
-                     no_sandbox: bool = False) -> subprocess.Popen:
+                     no_sandbox: bool = False, options: BrowserOptions | None = None) -> subprocess.Popen:
+    options = options or BrowserOptions()
     profile_dir.mkdir(parents=True, exist_ok=True)
     (profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    marker = uuid.uuid4().hex
+    env[RUN_MARKER_ENV] = marker
+    cmd = build_headless_cmd(profile_dir, url, no_sandbox=no_sandbox)
+    memory_max_mb = _resolve_memory_max_mb(options.memory_max_mb)
+    unit = None
+    limit_state = "disabled" if memory_max_mb == 0 else "unavailable"
+    if IS_LINUX and memory_max_mb:
+        name = f"gemini-web-bridge-{marker[:12]}"
+        prefix = _memory_scope_prefix(memory_max_mb, name)
+        if prefix is not None:
+            unit, limit_state = f"{name}.scope", "applied"
+            env = _systemd_env(env)
+            # With a session bus Chromium moves itself into its own app-*.scope and escapes the
+            # limit. Only Chromium loses the bus; systemd-run needs it.
+            cmd = [*prefix, "env", "DBUS_SESSION_BUS_ADDRESS=disabled:", *cmd]
+    popen_kwargs = _detached_popen_kwargs()
+    if not options.keep:
+        preexec = _die_with_parent()
+        if preexec is not None:
+            popen_kwargs["preexec_fn"] = preexec
     log = _new_launch_log()
     try:
         proc = subprocess.Popen(
-            build_headless_cmd(profile_dir, url, no_sandbox=no_sandbox), env=env,
-            stdout=subprocess.DEVNULL, stderr=log, **_detached_popen_kwargs())
+            cmd, env=env, stdout=subprocess.DEVNULL, stderr=log, **popen_kwargs)
     except Exception:
         log.close()
         raise
     try:
         proc._gemini_stderr = log
+        proc._gemini_browser = {
+            "marker": marker, "unit": unit, "memory_limit": limit_state,
+            "memory_max_mb": memory_max_mb if unit else None, "cgroup": None,
+            "no_sandbox": bool(no_sandbox or _sandbox_opt_in())}
     except Exception:
         log.close()
     return proc
+
+
+def _browser_info(proc) -> dict:
+    info = getattr(proc, "_gemini_browser", None)
+    return info if isinstance(info, dict) else {}
+
+
+def _proc_cgroup(pid: int) -> Path | None:
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if line.startswith("0::/"):
+                return _CGROUP_ROOT / line[4:]
+    except OSError:
+        pass
+    return None
+
+
+def _verify_memory_limit(proc) -> None:
+    """Report the limit as applied only if the running browser really is inside our scope."""
+    info = _browser_info(proc)
+    if not info.get("unit"):
+        return
+    cgroup = _proc_cgroup(proc.pid)
+    try:
+        if cgroup is not None and cgroup.name == info["unit"]:
+            info["cgroup"] = str(cgroup)
+            if (cgroup / "memory.max").read_text().strip().isdigit():
+                return
+    except OSError:
+        pass
+    info["memory_limit"], info["memory_max_mb"] = "not_applied", None
+
+
+def _proc_start_time(pid: int) -> str | None:
+    """Kernel start time of a live process (Linux); with the pid it identifies one process."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    except OSError:
+        return None
+    return None if fields[0] in ("Z", "X") else fields[19]
+
+
+def _our_pids() -> list[int]:
+    pids = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        try:  # per process: any of them can vanish during the scan
+            if name.isdigit() and int(name) != os.getpid() and os.stat(f"/proc/{name}").st_uid == os.getuid():
+                pids.append(int(name))
+        except OSError:
+            continue
+    return pids
+
+
+def _browser_pids(info: dict) -> set[int]:
+    """Live processes of one launched browser: the members of its scope plus everything that
+    inherited its environment marker. crashpad handlers start their own sessions, so the process
+    group alone misses them."""
+    if not IS_LINUX:
+        return set()
+    pids: set[int] = set()
+    if info.get("cgroup") and info.get("unit") and Path(info["cgroup"]).name == info["unit"]:
+        try:
+            pids.update(int(x) for x in (Path(info["cgroup"]) / "cgroup.procs").read_text().split())
+        except (OSError, ValueError):
+            pass
+    marker = str(info.get("marker") or "")
+    if re.fullmatch(r"[0-9a-f]{32}", marker):
+        needle = f"{RUN_MARKER_ENV}={marker}".encode()
+        for pid in _our_pids():
+            try:
+                if needle in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                    pids.add(pid)
+            except OSError:
+                continue
+    return {pid for pid in pids if _proc_start_time(pid) is not None}
+
+
+def _reap_browser_leftovers(info: dict, grace: float = 2.0) -> None:
+    """Stop whatever a closed browser left behind: SIGTERM, then SIGKILL."""
+    if not info:
+        return
+    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        deadline = time.monotonic() + grace
+        pids = _browser_pids(info)
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        while pids and time.monotonic() < deadline:
+            time.sleep(0.05)
+            pids = _browser_pids(info)
+        if not pids:
+            return
+
+
+def _scope_hit_memory_limit(info: dict) -> bool:
+    """Whether systemd stopped the scope because it ran out of memory; also clears that failed
+    unit so it does not stay in `systemctl --user --failed`."""
+    unit = info.get("unit")
+    if not unit:
+        return False
+
+    def systemctl(*args):
+        return subprocess.run(["systemctl", "--user", *args], env=_systemd_env(), text=True,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    try:
+        for _ in range(10):  # systemd needs a moment to notice
+            shown = systemctl("show", unit, "-p", "Result", "-p", "ActiveState").stdout
+            if "Result=oom-kill" in shown:
+                systemctl("reset-failed", unit)
+                return True
+            if "ActiveState=active" not in shown:
+                return False
+            time.sleep(0.1)
+    except Exception:
+        pass
+    return False
+
+
+# ---- which browser is already running on a profile ----
+
+def _browser_state_path(profile_dir: Path) -> Path:
+    return Path(profile_dir).parent / "browser.json"
+
+
+def _browser_guid(port: int) -> str | None:
+    """The id Chromium makes up for each browser instance; identifies it on every OS."""
+    try:
+        return str(_http(port, "/json/version")["webSocketDebuggerUrl"]).rsplit("/", 1)[-1] or None
+    except Exception:
+        return None
+
+
+def _read_browser_state(profile_dir: Path) -> dict | None:
+    try:
+        data = json.loads(_browser_state_path(profile_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("guid") else None
+
+
+def _write_browser_state(profile_dir: Path, state: dict) -> bool:
+    try:
+        _write_private_json(_browser_state_path(profile_dir), state)
+        return True
+    except Exception:
+        return False
+
+
+def _clear_browser_state(profile_dir: Path | None) -> None:
+    if profile_dir is not None:
+        try:
+            _browser_state_path(profile_dir).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _register_browser(proc, port: int, profile_dir: Path, options: BrowserOptions | None) -> None:
+    """Note a headless browser this bridge started, so a later call can tell it from a login
+    window, and start the idle timer for --keep-browser."""
+    info = _browser_info(proc)
+    if not info:
+        return
+    options = options or BrowserOptions()
+    _verify_memory_limit(proc)
+    guid = _browser_guid(port)
+    if guid is None:
+        return
+    state = {**info, "guid": guid, "pid": proc.pid, "start_time": _proc_start_time(proc.pid),
+             "keep": bool(options.keep), "idle_timeout": float(options.idle_timeout),
+             "last_used": time.time()}
+    if not _write_browser_state(profile_dir, state) or not options.keep:
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), IDLE_REAPER_ACTION,
+             str(profile_dir), guid],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_detached_popen_kwargs())
+        info["kept"] = True
+    except Exception:
+        pass  # nothing would ever close it, so it is closed with this call instead
+
+
+def _headless_browser_pid(profile_dir: Path) -> int | None:
+    """Main process of a headless Chromium on this profile (Linux), whoever started it. A login
+    window is not headless, so it never matches."""
+    if not IS_LINUX:
+        return None
+    # Chromium rewrites its command line with spaces instead of NULs, so match on text.
+    wanted = f" --user-data-dir={profile_dir} "
+    for pid in _our_pids():
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        line = raw.decode("utf-8", "replace").replace("\0", " ") + " "
+        if (wanted in line and " --headless=new " in line and " --type=" not in line
+                and "chrom" in os.path.basename(line.split(" --", 1)[0])):
+            return pid
+    return None
+
+
+class _RunningBrowser:
+    """poll()/wait() for a browser started by an earlier call (not our child process)."""
+
+    def __init__(self, pid: int, start_time: str | None = None, info: dict | None = None):
+        self.pid = pid
+        self._start = start_time or _proc_start_time(pid)
+        self._gemini_browser = info or {}
+
+    def poll(self) -> int | None:
+        if not IS_LINUX:
+            return None
+        return None if self._start and _proc_start_time(self.pid) == self._start else 0
+
+
+async def _stop_running_browser(profile_dir: Path, port: int | None, state: dict | None) -> bool:
+    """Close a browser no call is using. The caller holds the profile lock."""
+    state = state or {}
+    pid = state.get("pid") or _headless_browser_pid(profile_dir)
+    browser = _RunningBrowser(pid, state.get("start_time"), state) if pid else None
+    if port is not None:
+        await _close_browser(port)
+    deadline = time.monotonic() + (BROWSER_EXIT_WAIT if port is not None else 0)
+    while time.monotonic() < deadline:
+        if _live_port(profile_dir) is None and (browser is None or browser.poll() is not None):
+            break
+        await asyncio.sleep(0.1)
+    if IS_WINDOWS:
+        if pid and _live_port(profile_dir) is not None:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+    elif browser is not None:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if browser.poll() is not None:
+                break
+            try:
+                (os.killpg if os.getpgid(pid) == pid else os.kill)(pid, sig)
+            except OSError:
+                break
+            for _ in range(30):
+                if browser.poll() is not None:
+                    break
+                await asyncio.sleep(0.1)
+        _reap_browser_leftovers(state)
+    stopped = _live_port(profile_dir) is None
+    if stopped:
+        _clear_browser_state(profile_dir)
+    return stopped
+
+
+async def _reusable_port(profile_dir: Path, port: int | None, no_sandbox: bool = False,
+                         options: BrowserOptions | None = None) -> int | None:
+    """Decide what to do with a browser already on this profile. Reused: a login window, or one
+    kept with --keep-browser. Closed: a headless browser left behind by a call that was killed,
+    since nothing else would ever close it. The caller holds the profile lock, so no other call
+    is using it."""
+    state = _read_browser_state(profile_dir)
+    if port is None:
+        if _headless_browser_pid(profile_dir) is not None:
+            await _stop_running_browser(profile_dir, None, None)
+        return None
+    if state is not None and state["guid"] != _browser_guid(port):
+        _clear_browser_state(profile_dir)  # about a browser that is gone
+        state = None
+    if state is None:
+        if _headless_browser_pid(profile_dir) is None:
+            return port
+    elif state.get("keep"):
+        limit = options.memory_max_mb if options is not None else None
+        same_sandbox = (not state.get("no_sandbox")) or no_sandbox or _sandbox_opt_in()
+        if same_sandbox and (limit is None or limit == (state.get("memory_max_mb") or 0)):
+            return port
+    return None if await _stop_running_browser(profile_dir, port, state) else port
+
+
+def _touch_kept_browser(profile_dir: Path, options: BrowserOptions | None = None) -> None:
+    """Restart the idle timer after a call used a kept browser."""
+    state = _read_browser_state(profile_dir)
+    if state is None or not state.get("keep"):
+        return
+    state["last_used"] = time.time()
+    if options is not None and options.keep:
+        state["idle_timeout"] = float(options.idle_timeout)
+    _write_browser_state(profile_dir, state)
+
+
+IDLE_REAPER_ACTION = "_idle-reaper"
+
+
+def run_idle_reaper(profile_dir: Path, guid: str) -> None:
+    """Background process behind --keep-browser: closes that one browser once it has been idle
+    long enough. It takes the profile lock first, so it never closes a browser in use."""
+    profile_dir = Path(profile_dir)
+    while True:
+        state = _read_browser_state(profile_dir)
+        if state is None or state["guid"] != guid:
+            return
+        port = _live_port(profile_dir)
+        alive = port is not None and _browser_guid(port) == guid
+        remaining = float(state.get("last_used") or 0) + float(state.get("idle_timeout") or 0) - time.time()
+        if alive and remaining > 0:
+            time.sleep(min(remaining, 15.0))
+            continue
+        lock = _try_lock(profile_dir)
+        if lock is None:
+            time.sleep(1.0)
+            continue
+        try:
+            latest = _read_browser_state(profile_dir)
+            if latest is None or latest["guid"] != guid:
+                return
+            if alive and latest.get("last_used") != state.get("last_used"):
+                continue
+            asyncio.run(_stop_running_browser(profile_dir, port if alive else None, latest))
+            return
+        finally:
+            lock.close()
 
 
 def _proc_stderr_text(proc, limit: int = 8192) -> str:
@@ -570,6 +1024,26 @@ async def _wait_for_port(profile_dir: Path, seconds: float) -> int | None:
     return None
 
 
+def _proc_exited(proc) -> bool:
+    poll = getattr(proc, "poll", None)
+    try:
+        return poll is not None and poll() is not None
+    except Exception:
+        return False
+
+
+async def _wait_for_launch(proc, profile_dir: Path) -> int | None:
+    """DevTools port of a browser just launched, or None. Gives up as soon as it has exited."""
+    waiter = asyncio.ensure_future(_wait_for_port(profile_dir, 40))
+    try:
+        while not (await asyncio.wait({waiter}, timeout=0.3))[0]:
+            if _proc_exited(proc):
+                return None
+        return waiter.result()
+    finally:
+        waiter.cancel()
+
+
 async def _close_browser(port: int) -> None:
     try:
         ver = _http(port, "/json/version")
@@ -604,13 +1078,31 @@ async def _shutdown_launched_browser(proc, port: int | None, profile_dir: Path |
         _kill_process_tree(proc)
     finally:
         _close_launch_log(proc)
+        info = _browser_info(proc)
+        if info:
+            _reap_browser_leftovers(info)
+            _clear_browser_state(profile_dir)
+
+
+async def _release_browser(proc, port: int | None, launched: bool, profile_dir: Path,
+                           target_id: str | None = None,
+                           options: BrowserOptions | None = None) -> None:
+    """End of a call: close the browser it launched, unless --keep-browser left it running; in a
+    browser that stays up close only this call's tab."""
+    if proc is not None and not (_browser_info(proc).get("kept") and not _proc_exited(proc)):
+        await _shutdown_launched_browser(proc, port if launched else None, profile_dir)
+        return
+    if proc is not None:
+        _release_launch_log(proc)
+    if target_id and port is not None:
+        await _close_target(port, target_id)
+    _touch_kept_browser(profile_dir, options)
 
 
 def _kill_process_tree(proc, windows: bool | None = None) -> None:
     """Force-stop proc and its children, then wait for proc. Windows: taskkill /T /F (plain
     TerminateProcess only kills the parent). POSIX: the browser leads its own session
     (start_new_session), so signal its process group: SIGTERM, then SIGKILL."""
-    import signal
     windows = IS_WINDOWS if windows is None else windows
     pid = proc.pid
     if windows:
@@ -813,6 +1305,8 @@ const __collectImages = () => __imageElements().map((el, i) => {
 """
 
 STATE_JS = "(() => {" + JS_HELPERS + r"""
+  // Citation chips next to attached files ("note.md +1") are buttons, not part of the answer.
+  for (const chip of document.querySelectorAll('sources-carousel-inline')) chip.style.display = 'none';
   const input = __findInput();
   const host = (location.hostname || '').toLowerCase();
   const onAccounts = /(^|\.)accounts\.google\.com$/.test(host);
@@ -1144,7 +1638,10 @@ AI_STUDIO_FOCUS_JS = "(() => {" + JS_HELPERS + r"""
 })()"""
 
 AI_STUDIO_SEND_JS = "(() => {" + JS_HELPERS + r"""
-  const btn = document.querySelector('button.ctrl-enter-submits');
+  // Newer layouts dropped that class: match the prompt box's own button by its text.
+  const btn = document.querySelector('button.ctrl-enter-submits')
+    || [...document.querySelectorAll('ms-prompt-box button, button.ms-button-primary')].find(
+      b => __visible(b) && /^(run|실행)(\s|$)/i.test((b.innerText || '').trim()));
   if (!btn || !__visible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
   btn.click();
   return true;
@@ -1707,6 +2204,129 @@ def _system_instruction_sha256(text: str | None) -> str:
     return _sha256_text(text) if text else ""
 
 
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+ATTACH_DIR_PREFIX = "gemini-bridge-attach-"
+
+
+class AttachmentError(ValueError):
+    """An --attach file that cannot be sent. The message names the file, never its content."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Attachment:
+    name: str
+    data: bytes  # exactly what is uploaded, already masked
+    sha256: str
+
+    def summary(self) -> dict:
+        return {"name": self.name, "bytes": len(self.data), "sha256": self.sha256}
+
+
+def _read_attachment(path) -> tuple[str, bytes]:
+    path = Path(path).expanduser()
+    name = path.name or str(path)
+    if mask_secrets(name)[1]:
+        raise AttachmentError("attachment_invalid_name",
+                              "an attachment's file name looks like it contains a secret; rename it")
+    try:
+        if not path.exists():
+            raise AttachmentError("attachment_not_found", f"attachment not found: {name}")
+        if not path.is_file():
+            raise AttachmentError("attachment_not_a_file", f"attachment is not a regular file: {name}")
+        with path.open("rb") as handle:
+            data = handle.read(MAX_ATTACHMENT_BYTES + 1)
+    except OSError as exc:
+        raise AttachmentError("attachment_unreadable",
+                              f"could not read attachment {name}: {exc.strerror or 'I/O error'}") from None
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise AttachmentError("attachment_too_large",
+                              f"attachment {name} is larger than {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB")
+    if not data.strip():
+        raise AttachmentError("attachment_empty", f"attachment is empty: {name}")
+    return name, data
+
+
+def load_attachments(paths, secret_shield: bool = True) -> tuple[list[Attachment], int, list[str]]:
+    """Read and mask every --attach file once, before anything is sent. Returns (attachments,
+    masked count, masked types). Text only: secrets inside a binary file cannot be masked."""
+    paths = [paths] if isinstance(paths, (str, os.PathLike)) else list(paths or [])
+    if len(paths) > MAX_ATTACHMENTS:
+        raise AttachmentError("too_many_attachments", f"at most {MAX_ATTACHMENTS} files can be attached")
+    attachments: list[Attachment] = []
+    total = 0
+    masked_types: list[str] = []
+    for path in paths:
+        name, data = _read_attachment(path)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is None or "\0" in text or data.startswith(b"%PDF-"):
+            raise AttachmentError("attachment_not_text",
+                                  f"attachment is not UTF-8 text: {name} (only text and code files are supported)")
+        if secret_shield:
+            text, count, types = mask_secrets(text)
+            total += count
+            masked_types.extend(kind for kind in types if kind not in masked_types)
+            data = text.encode("utf-8")
+        attachments.append(Attachment(name, data, hashlib.sha256(data).hexdigest()))
+    return attachments, total, masked_types
+
+
+def _attachments_sha256(attachments) -> str:
+    """Digest of the names and masked contents, in order; empty when nothing is attached."""
+    if not attachments:
+        return ""
+    return _sha256_text(json.dumps([[a.name, a.sha256] for a in attachments], ensure_ascii=False))
+
+
+def _prune_stale_staging() -> None:
+    """Remove upload copies left by a call that was killed before it could delete them."""
+    if IS_WINDOWS:
+        return
+    for folder in Path(tempfile.gettempdir()).glob(f"{ATTACH_DIR_PREFIX}*"):
+        try:
+            pid = int(folder.name[len(ATTACH_DIR_PREFIX):].split("-", 1)[0])
+            if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+                continue
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            shutil.rmtree(folder, ignore_errors=True)
+        except (OSError, ValueError):
+            continue
+
+
+@contextlib.contextmanager
+def _staged_attachments(attachments):
+    """Private copies (0600, original file names) that the browser uploads; always deleted on
+    the way out. Yields their paths. The original files are never touched or uploaded."""
+    if not attachments:
+        yield []
+        return
+    _prune_stale_staging()
+    root = Path(tempfile.mkdtemp(prefix=f"{ATTACH_DIR_PREFIX}{os.getpid()}-"))
+    try:
+        staged = []
+        for index, item in enumerate(attachments):
+            folder = root / str(index)  # one folder each: two files may share a name
+            folder.mkdir(mode=0o700)
+            target = folder / item.name
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(item.data)
+            staged.append(target)
+        yield staged
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+        if root.exists():
+            print("warning: could not delete the temporary attachment copies", file=sys.stderr)
+
+
 _RECORD_WARNING_MESSAGES = {
     "audit_log_failed": "warning: audit log write failed; the result was already produced and will not be resent",
     "reply_cache_failed": "warning: reply cache write failed; the result was already produced and will not be resent",
@@ -1753,15 +2373,20 @@ def _dedupe_model(model) -> str:
 
 
 def _dedupe_cache_key(prompt_sha256: str, mode: str, source: str,
-                      system_sha256: str = "", *, model: str) -> str:
-    raw = json.dumps([prompt_sha256, mode, source, system_sha256, _dedupe_model(model)],
-                     ensure_ascii=False)
+                      system_sha256: str = "", *, model: str,
+                      attachments_sha256: str = "") -> str:
+    parts = [prompt_sha256, mode, source, system_sha256, _dedupe_model(model)]
+    if attachments_sha256:  # keys without attachments stay as they were
+        parts.append(attachments_sha256)
+    raw = json.dumps(parts, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _reply_cache_file(profile_dir: Path, prompt_sha256: str, mode: str, source: str,
-                      system_sha256: str = "", *, model: str) -> Path:
-    key = _dedupe_cache_key(prompt_sha256, mode, source, system_sha256, model=model)
+                      system_sha256: str = "", *, model: str,
+                      attachments_sha256: str = "") -> Path:
+    key = _dedupe_cache_key(prompt_sha256, mode, source, system_sha256, model=model,
+                            attachments_sha256=attachments_sha256)
     return _reply_cache_dir(profile_dir) / f"{key}.json"
 
 
@@ -1845,7 +2470,8 @@ AUDIT_CORRUPT = "corrupt"
 def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
                                source: str, window: float, now: float | None = None,
                                system_sha256: str = "", *,
-                               model: str) -> tuple[dict | None, str]:
+                               model: str,
+                               attachments_sha256: str = "") -> tuple[dict | None, str]:
     """Return (latest matching successful send inside the window, audit log state).
 
     A record without a "model" field predates model-aware dedupe and matches any model, so the
@@ -1880,6 +2506,8 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
                 if record.get("mode") != mode or record.get("source") != source:
                     continue
                 if record.get("system_instruction_sha256", "") != system_sha256:
+                    continue
+                if (record.get("attachments_sha256") or "") != attachments_sha256:
                     continue
                 if "model" in record and _dedupe_model(record.get("model")) != model:
                     continue
@@ -1934,7 +2562,8 @@ REPLY_CACHE_IMAGE_RUN = "image_run"
 def _load_cached_reply(profile_dir: Path, prompt_sha256: str, mode: str, source: str,
                        system_sha256: str = "",
                        expected_request_id: str | None = None, *,
-                       model: str) -> tuple[dict | None, str]:
+                       model: str,
+                       attachments_sha256: str = "") -> tuple[dict | None, str]:
     """Load the dedupe cache entry and check it belongs to the audit record being reused.
 
     Returns (data, status). data is only returned when status is "ok": the file parses, holds a
@@ -1943,7 +2572,7 @@ def _load_cached_reply(profile_dir: Path, prompt_sha256: str, mode: str, source:
     if not _valid_request_id(expected_request_id):
         return None, "audit_legacy"
     path = _reply_cache_file(profile_dir, prompt_sha256, mode, source, system_sha256,
-                             model=model)
+                             model=model, attachments_sha256=attachments_sha256)
     try:
         if not path.is_file():
             return None, "missing"
@@ -2011,7 +2640,8 @@ def _dedupe_cache_error(status: str, history: dict | None,
 
 
 def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: str,
-                     system_sha256: str, model: str, window: float):
+                     system_sha256: str, model: str, window: float,
+                     attachments_sha256: str = ""):
     """Decide what a non-forced request inside the dedupe window may do.
 
     Returns ("send", None, None, None), ("reuse", cached, history, None) or
@@ -2019,10 +2649,10 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
     already sent but cannot be verified blocks: the prompt is never resent automatically."""
     history, audit_state = _find_recent_success_audit(
         profile_dir, prompt_sha256, mode, source, window,
-        system_sha256=system_sha256, model=model)
+        system_sha256=system_sha256, model=model, attachments_sha256=attachments_sha256)
     if history is None:
         cache = _reply_cache_file(profile_dir, prompt_sha256, mode, source, system_sha256,
-                                  model=model)
+                                  model=model, attachments_sha256=attachments_sha256)
         mtime = _recent_cache_mtime(cache, window)
         if mtime is None:
             return "send", None, None, None
@@ -2033,7 +2663,8 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
         return "block", "skipped", history, None
     cached, status = _load_cached_reply(
         profile_dir, prompt_sha256, mode, source, system_sha256,
-        expected_request_id=history.get("request_id"), model=model)
+        expected_request_id=history.get("request_id"), model=model,
+        attachments_sha256=attachments_sha256)
     if cached is None:
         return "block", status, history, None
     return "reuse", cached, history, None
@@ -2042,9 +2673,16 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
 def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str,
                   profile: str, result: dict, secrets_masked: int,
                   deduped: bool, model: str, timestamp: str | None = None,
-                  system_sha256: str = "", reply_cache: str | None = None) -> dict:
+                  system_sha256: str = "", reply_cache: str | None = None,
+                  attachments=None) -> dict:
     result = result if isinstance(result, dict) else {}
+    attached = {} if not attachments else {
+        "attachments_sha256": _attachments_sha256(attachments),
+        "attachment_count": len(attachments),
+        "attachments": [a.summary() for a in attachments],
+    }
     return {
+        **attached,
         "timestamp": timestamp or _iso_now(),
         "prompt_sha256": prompt_sha256,
         "prompt_len": prompt_len,
@@ -2583,6 +3221,121 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
     return None, "timeout", last
 
 
+ATTACH_UPLOAD_TIMEOUT = 120.0
+ATTACH_REJECT_AFTER = 10.0
+
+# The page keeps a hidden file input for documents next to one for images and videos only.
+ATTACH_INPUT_JS = r"""(() => {
+  const inputs = [...document.querySelectorAll('input[type=file]')].filter(
+    e => !e.accept || /(^|,)\s*(\.txt|text\/)/i.test(e.accept));
+  return inputs.pop() || null;
+})()"""
+
+ATTACH_MENU_OPEN_JS = "(() => {" + JS_HELPERS + r"""
+  const re = /(업로드|파일 추가|upload|add files|insert .*files|insert assets)/i;
+  const b = [...document.querySelectorAll('button')].find(
+    e => e.getBoundingClientRect().width > 0 && re.test(e.getAttribute('aria-label') || ''));
+  if (!b) return false;
+  b.click(); return true;
+})()"""
+
+
+def _attach_state_js(names) -> str:
+    """How many of our files show up around the prompt box, and whether any is still uploading.
+    Gemini draws one chip per file but shortens names; AI Studio is matched by chip or by name."""
+    return "(() => { const names = " + json.dumps(list(names)) + r""";
+  const shown = e => e.getBoundingClientRect().width > 0;
+  const dialog = [...document.querySelectorAll('mat-dialog-container, [role=dialog]')].find(
+    e => shown(e) && (e.innerText || '').trim());
+  const box = document.querySelector('ms-prompt-box, ms-prompt-input-wrapper, input-area-v2, .text-input-field')
+    || document.body;
+  const chips = [...document.querySelectorAll('uploader-file-preview')].filter(shown);
+  const busy = [...box.querySelectorAll(
+    '.loading, mat-spinner, mat-progress-spinner, mat-progress-bar, [role=progressbar]')].some(shown);
+  let text = box.innerText || '';
+  for (const e of box.querySelectorAll('[aria-label],[title],[alt]'))
+    text += '\n' + ['aria-label', 'title', 'alt'].map(a => e.getAttribute(a) || '').join('\n');
+  const named = names.filter(n => text.includes(n)).length;
+  const notice = [...document.querySelectorAll('.mat-mdc-snack-bar-container, [role=alert]')]
+    .filter(shown).map(e => (e.innerText || '').trim()).filter(Boolean).join(' ');
+  return {count: Math.max(chips.length, named), busy, notice: notice.slice(0, 200),
+          dialog: dialog ? (dialog.innerText || '').trim().split('\n')[0].slice(0, 120) : null};
+})()"""
+
+
+async def _attach_files(cdp: Cdp, paths) -> dict | None:
+    """Upload files through the page's own file input and wait until all of them are ready.
+    Returns None on success or an error result. Nothing has been sent at that point, so falling
+    back to another source stays safe."""
+    async def find_input() -> str | None:
+        found = await cdp.call("Runtime.evaluate", expression=ATTACH_INPUT_JS)
+        return (found.get("result") or {}).get("objectId")
+
+    object_id = await find_input()
+    if object_id is None and await cdp.js(ATTACH_MENU_OPEN_JS):
+        for _ in range(6):
+            await asyncio.sleep(0.5)
+            object_id = await find_input()
+            if object_id is not None:
+                break
+        await _press_escape(cdp)
+    if object_id is None:
+        return {"ok": False, "error": "attachment_input_missing",
+                "detail": "the page has no file upload control for text files"}
+    names = [Path(p).name for p in paths]
+    files = [str(p) for p in paths]
+    several = await cdp.call("Runtime.callFunctionOn", objectId=object_id, returnByValue=True,
+                             functionDeclaration="function() { return this.multiple; }")
+    if len(files) == 1 or (several.get("result") or {}).get("value"):
+        batches = [files]
+    else:
+        batches = [[f] for f in files]
+    expected = 0
+    for batch in batches:
+        if expected:
+            object_id = await find_input() or object_id
+        await cdp.call("DOM.setFileInputFiles", objectId=object_id, files=batch)
+        expected += len(batch)
+        error = await _wait_attached(cdp, names[:expected])
+        if error is not None:
+            return error
+    return None
+
+
+async def _wait_attached(cdp: Cdp, names) -> dict | None:
+    state_js = _attach_state_js(names)
+    start = time.monotonic()
+    idle_since = None
+    ready = 0
+    while True:
+        state = await cdp.js(state_js) or {}
+        now = time.monotonic()
+        if state.get("dialog"):
+            # Often a one-time notice about upload rights and data use. Only the account owner
+            # may accept that, so it is never clicked here.
+            return {"ok": False, "error": "attachment_consent_required",
+                    "detail": f"the site shows a dialog before accepting files (\"{state['dialog']}\"); "
+                              "run login-open, attach any file once, answer the dialog yourself, "
+                              "then login-close"}
+        complete = int(state.get("count") or 0) >= len(names) and not state.get("busy")
+        ready = ready + 1 if complete else 0
+        if ready >= 2:
+            return None
+        if state.get("busy") or complete:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = now
+        elif now - idle_since >= ATTACH_REJECT_AFTER:
+            notice = mask_secrets(str(state.get("notice") or ""))[0]
+            return {"ok": False, "error": "attachment_rejected",
+                    "detail": f"the site accepted {int(state.get('count') or 0)} of {len(names)} files"
+                              + (f": {notice}" if notice else "")}
+        if now - start >= ATTACH_UPLOAD_TIMEOUT:
+            return {"ok": False, "error": "attachment_upload_timeout",
+                    "detail": f"files were still uploading after {ATTACH_UPLOAD_TIMEOUT:g}s"}
+        await asyncio.sleep(0.5)
+
+
 async def _press_enter(cdp: Cdp) -> None:
     for kind in ("keyDown", "keyUp"):
         await cdp.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter",
@@ -2767,7 +3520,8 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
         if last.get("login_required"):
             return None, [], "logged_out", last
         count = int(last.get("response_count") or 0)
-        current = count > baseline_responses
+        # A reply can be an image with no text at all, which response_count does not count.
+        current = count > baseline_responses or (baseline_responses == 0 and bool(last.get("images")))
         text = (last.get("last_response") or "") if current else ""
         raw_images = (last.get("images") or []) if current else []
         if not isinstance(raw_images, list):
@@ -2868,7 +3622,7 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
 
 async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                                 state_timeout: float, system_instruction: str | None = None,
-                                progress: dict | None = None) -> dict:
+                                progress: dict | None = None, attach_paths=None) -> dict:
     state = await _wait_state(cdp, state_timeout, state_js=AI_STUDIO_STATE_JS)
     if state.get("login_required"):
         return {"ok": False, "error": "logged_out", "source": "aistudio",
@@ -2900,6 +3654,12 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         system_applied = await apply_ai_studio_system_instruction(cdp, system_instruction)
 
     selected_model, model_fallback, thinking_level = await select_ai_studio_model(cdp, model, state)
+
+    if attach_paths:
+        attach_error = await _attach_files(cdp, attach_paths)
+        if attach_error is not None:
+            return {**attach_error, "source": "aistudio", "selected_model": selected_model,
+                    "model_fallback": bool(model_fallback), "thinking_level": thinking_level}
 
     try:
         focused = await cdp.js(AI_STUDIO_FOCUS_JS)
@@ -3016,11 +3776,13 @@ def _no_resend_reason(result) -> str | None:
     falling back from it is intended."""
     if not isinstance(result, dict) or result.get("ok"):
         return None
-    if result.get("source") == "both":
+    if result.get("source") == "both" and result.get("error") != "interrupted":
         return _no_resend_reason(result.get("aistudio")) or _no_resend_reason(result.get("web"))
     error = result.get("error")
     if error in ("no_images_found", "image_save_failed"):
         return "image_request_sent_no_duplicate"
+    if error == "interrupted":
+        return "interrupted"
     if not result.get("sent") or error == "aistudio_model_error":
         return None
     if error in ("timeout", "deep_research_plan_timeout"):
@@ -3191,11 +3953,13 @@ def _status_result(state: dict, source: str = "web") -> dict:
 
 
 async def _run_status_source_chain(profile_dir: Path | None, source: str,
-                                   no_sandbox: bool = False) -> dict:
+                                   no_sandbox: bool = False,
+                                   browser_opts: BrowserOptions | None = None) -> dict:
     async def single(src: str) -> dict:
-        if no_sandbox:
-            return await _run_status_single(profile_dir, src, no_sandbox=True)
-        return await _run_status_single(profile_dir, src)
+        kwargs: dict = {"no_sandbox": True} if no_sandbox else {}
+        if browser_opts is not None:
+            kwargs["browser_opts"] = browser_opts
+        return await _run_status_single(profile_dir, src, **kwargs)
 
     if source == "both":
         aistudio = await single("aistudio")
@@ -3225,7 +3989,7 @@ async def _run_status_source_chain(profile_dir: Path | None, source: str,
 
 async def run_status(profile_dir: Path | None = None, source: str = "web",
                      profile: str | None = "default", fallback_profiles=None,
-                     no_sandbox: bool = False) -> dict:
+                     no_sandbox: bool = False, browser_opts: BrowserOptions | None = None) -> dict:
     if source not in ("web", "aistudio", "both", "auto"):
         return {"ok": False, "error": "invalid_source", "detail": f"unknown source: {source}"}
     try:
@@ -3235,7 +3999,8 @@ async def run_status(profile_dir: Path | None = None, source: str = "web",
     reason_for_fallback = None
     last_result = None
     for idx, (alias, pdir) in enumerate(targets):
-        result = await _run_status_source_chain(pdir, source, no_sandbox=no_sandbox)
+        opts_kwargs = {} if browser_opts is None else {"browser_opts": browser_opts}
+        result = await _run_status_source_chain(pdir, source, no_sandbox=no_sandbox, **opts_kwargs)
         if not isinstance(result, dict):
             result = {"ok": False, "error": "invalid_result"}
         result["profile"] = alias
@@ -3253,7 +4018,7 @@ async def run_status(profile_dir: Path | None = None, source: str = "web",
 
 
 async def _run_status_single(profile_dir: Path | None, source: str = "web",
-                             no_sandbox: bool = False) -> dict:
+                             no_sandbox: bool = False, browser_opts: BrowserOptions | None = None) -> dict:
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     url = AI_STUDIO_URL if source == "aistudio" else GEMINI_APP_URL
     prefix = AI_STUDIO_PREFIX if source == "aistudio" else GEMINI_PREFIX
@@ -3273,17 +4038,18 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
     target_id = None
     launched = False
     try:
-        port = _live_port(profile_dir)
+        port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
+            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
             try:
-                proc = (_launch_headless(profile_dir, url, no_sandbox=True)
-                        if no_sandbox else _launch_headless(profile_dir, url))
+                proc = _launch_headless(profile_dir, url, **launch_kwargs)
             except Exception as exc:
                 return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_port(profile_dir, 40)
+            port = await _wait_for_launch(proc, profile_dir)
             if port is None:
                 return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
             launched = True
+            _register_browser(proc, port, profile_dir, browser_opts)
         ws_url, target_id = await _existing_or_new_page(port, prefix, url)
         async with _cdp_session(ws_url) as cdp:
             state = await _wait_state(cdp, LOAD_WAIT if launched else 10, state_js=state_js)
@@ -3292,11 +4058,17 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
                 return {"ok": False, "error": "page_not_ready", "detail": detail}
             return _status_result(state, source=source)
     finally:
-        if proc is not None:
-            await _shutdown_launched_browser(proc, port if launched else None, profile_dir)
-        elif target_id and port is not None:
-            await _close_target(port, target_id)
-        lock.close()
+        try:
+            await _release_browser(proc, port, launched, profile_dir, target_id, browser_opts)
+        finally:
+            lock.close()
+
+
+def _launch_kwargs(no_sandbox: bool, options: BrowserOptions | None) -> dict:
+    kwargs: dict = {"no_sandbox": True} if no_sandbox else {}
+    if options is not None:
+        kwargs["options"] = options
+    return kwargs
 
 
 async def _existing_or_new_page(port: int, prefix: str, url: str) -> tuple[str, str | None]:
@@ -3319,16 +4091,23 @@ def _result_reason(result) -> str:
 async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: Path | None,
                             source: str, system_instruction: str | None, mode: str,
                             save_images=None, require_images: bool = False,
-                            temp_chat: bool = True, no_sandbox: bool = False) -> dict:
+                            temp_chat: bool = True, no_sandbox: bool = False,
+                            attach_paths=None, browser_opts: BrowserOptions | None = None) -> dict:
     async def single(src: str, **kwargs) -> dict:
         if no_sandbox:
             kwargs["no_sandbox"] = True
+        if attach_paths:
+            kwargs["attach_paths"] = attach_paths
+        if browser_opts is not None:
+            kwargs["browser_opts"] = browser_opts
         return await _run_single_review(prompt, model=model, wait=wait,
                                         profile_dir=profile_dir, source=src, **kwargs)
 
     if source == "both":
         aistudio = await single(
             "aistudio", system_instruction=system_instruction, mode="standard")
+        if aistudio.get("error") == "interrupted":
+            return {**aistudio, "source": "both", "aistudio": dict(aistudio)}
         web = await single(
             "web", system_instruction=None, mode=mode, save_images=save_images,
             require_images=require_images, temp_chat=temp_chat)
@@ -3369,7 +4148,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      fallback_web: bool = False, secret_shield: bool = True,
                      dedupe_window: float | None = None, force: bool = False,
                      save_images=None, require_images: bool = False,
-                     temp_chat: bool = True, no_sandbox: bool = False) -> dict:
+                     temp_chat: bool = True, no_sandbox: bool = False,
+                     attach=None, browser_opts: BrowserOptions | None = None) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty",
                 **_shield_fields(secret_shield)}
@@ -3415,10 +4195,21 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         secrets_masked = 0
         masked_types = []
 
+    try:
+        attachments, attach_masked, attach_types = load_attachments(attach, secret_shield)
+    except AttachmentError as exc:
+        return {"ok": False, "error": exc.code, "detail": str(exc)[:300],
+                **_shield_fields(secret_shield, secrets_masked, masked_types)}
+    secrets_masked += attach_masked
+    masked_types.extend(kind for kind in attach_types if kind not in masked_types)
+    attachments_sha256 = _attachments_sha256(attachments)
+
     prompt_sha256 = _sha256_text(masked_prompt)
     system_sha256 = _system_instruction_sha256(masked_system)
     prompt_len = len(masked_prompt)
     shield = _shield_fields(secret_shield, secrets_masked, masked_types)
+    if attachments:
+        shield["attachments"] = [a.summary() for a in attachments]
     if dedupe_window is None:
         dedupe_window = (DEEP_RESEARCH_DEDUPE_WINDOW if mode == "deep-research"
                          else STANDARD_DEDUPE_WINDOW)
@@ -3434,7 +4225,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
     for idx, (alias, pdir) in enumerate(targets):
         if save_images is None and not force and dedupe_window > 0:
             action, payload, history, cache_mtime = _dedupe_decision(
-                pdir, prompt_sha256, mode, source, system_sha256, model_key, dedupe_window)
+                pdir, prompt_sha256, mode, source, system_sha256, model_key, dedupe_window,
+                attachments_sha256=attachments_sha256)
             if action == "block":
                 # Never fall through to a send (or to the next profile): an identical request
                 # already reached Gemini inside the window.
@@ -3451,7 +4243,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                         prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                         source=source, mode=mode, profile=primary_profile,
                         result=result, secrets_masked=secrets_masked, deduped=False,
-                        model=model, system_sha256=system_sha256)):
+                        model=model, system_sha256=system_sha256, attachments=attachments)):
                     _add_record_warning(result, "audit_log_failed")
                 return result
             if action == "reuse":
@@ -3473,14 +4265,18 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                         prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                         source=source, mode=mode, profile=primary_profile,
                         result=result, secrets_masked=secrets_masked, deduped=True,
-                        model=model, system_sha256=system_sha256)):
+                        model=model, system_sha256=system_sha256, attachments=attachments)):
                     _add_record_warning(result, "audit_log_failed")
                 return result
 
-        result = await _run_source_chain(
-            masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
-            system_instruction=masked_system, mode=mode, save_images=save_images,
-            require_images=require_images, temp_chat=temp_chat, no_sandbox=no_sandbox)
+        with _staged_attachments(attachments) as attach_paths:
+            extra: dict = {"attach_paths": attach_paths} if attach_paths else {}
+            if browser_opts is not None:
+                extra["browser_opts"] = browser_opts
+            result = await _run_source_chain(
+                masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
+                system_instruction=masked_system, mode=mode, save_images=save_images,
+                require_images=require_images, temp_chat=temp_chat, no_sandbox=no_sandbox, **extra)
         if not isinstance(result, dict):
             result = {"ok": False, "error": "invalid_result"}
         result.setdefault("mode", mode)
@@ -3499,7 +4295,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 reply_cache = REPLY_CACHE_IMAGE_RUN
             else:
                 cache_file = _reply_cache_file(pdir, prompt_sha256, mode, source,
-                                               system_sha256, model=model_key)
+                                               system_sha256, model=model_key,
+                                               attachments_sha256=attachments_sha256)
                 if _is_cacheable_result(result):
                     entry, reply_cache = result, REPLY_CACHE_WRITTEN
                 else:
@@ -3519,7 +4316,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                     source=source, mode=mode, profile=primary_profile,
                     result=result, secrets_masked=secrets_masked, deduped=False,
-                    model=model, system_sha256=system_sha256, reply_cache=reply_cache)):
+                    model=model, system_sha256=system_sha256, attachments=attachments, reply_cache=reply_cache)):
                 _add_record_warning(result, "audit_log_failed")
             return result
         no_resend = _no_resend_reason(result)
@@ -3530,7 +4327,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                 source=source, mode=mode, profile=primary_profile,
                 result=result, secrets_masked=secrets_masked, deduped=False,
-                model=model, system_sha256=system_sha256)):
+                model=model, system_sha256=system_sha256, attachments=attachments)):
             _add_record_warning(result, "audit_log_failed")
         last_result = result
         if no_resend:
@@ -3541,17 +4338,61 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
     return last_result
 
 
+BROWSER_WATCH_S = 1.0
+
+
 async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict:
     """One send to one source. An unexpected exception becomes a normal failure, so fallback and
-    the audit log still work and a prompt that was already sent is reported as sent."""
+    the audit log still work and a prompt that was already sent is reported as sent. If the
+    browser disappears (memory limit, crash) the call ends now instead of waiting for a reply."""
     progress: dict = {}
+
+    async def guarded() -> dict:
+        try:
+            return await _single_review(prompt, source=source, progress=progress, **kwargs)
+        except Exception as exc:
+            return {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
+
+    async def stop(task) -> dict | None:
+        task.cancel()
+        await asyncio.wait({task})
+        return None if task.cancelled() else task.result()
+
+    task = asyncio.ensure_future(guarded())
+    result = None
+    interrupted = False
     try:
-        return await _single_review(prompt, source=source, progress=progress, **kwargs)
-    except Exception as exc:
-        result = {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
-        if progress.get("sent"):
-            result["sent"] = True
+        while not (await asyncio.wait({task}, timeout=BROWSER_WATCH_S))[0]:
+            if _proc_exited(progress.get("browser")):
+                progress["browser_exited"] = True
+                result = await stop(task)
+                break
+        else:
+            result = task.result()
+    except asyncio.CancelledError:
+        interrupted = True
+        result = await stop(task)  # runs the cleanup that closes the browser
+    if interrupted and not (isinstance(result, dict) and result.get("ok")):
+        result = {"ok": False, "error": "interrupted", "source": source,
+                  "detail": "the bridge was asked to stop; the browser was closed"}
+    info = progress.get("browser_info") or {}
+    if progress.get("browser_exited") and not interrupted and not (result or {}).get("ok") \
+            and (result or {}).get("error") != "browser_start_failed":
+        if _scope_hit_memory_limit(info):
+            error = "browser_memory_limit"
+            detail = (f"Chromium was stopped at its {info.get('memory_max_mb')} MB memory limit; "
+                      f"use --attach for long input or raise --memory-max-mb")
+        else:
+            error, detail = "browser_crashed", "Chromium exited during the call"
+        result = {**(result or {}), "ok": False, "error": error, "source": source, "detail": detail}
+    if not isinstance(result, dict):
         return result
+    if progress.get("sent") and not result.get("ok"):
+        result["sent"] = True
+    if info.get("memory_limit"):
+        result["browser_memory_limit"] = info["memory_limit"]
+        result["browser_memory_max_mb"] = info.get("memory_max_mb")
+    return result
 
 
 async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
@@ -3559,7 +4400,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               system_instruction: str | None = None,
                               mode: str = "standard", save_images=None,
                               require_images: bool = False, temp_chat: bool = True,
-                              no_sandbox: bool = False, progress: dict | None = None) -> dict:
+                              no_sandbox: bool = False, progress: dict | None = None,
+                              attach_paths=None,
+                              browser_opts: BrowserOptions | None = None) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -3580,17 +4423,25 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
     target_id = None
     launched = False
     try:
-        port = _live_port(profile_dir)
+        port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
+            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
             try:
-                proc = (_launch_headless(profile_dir, "about:blank", no_sandbox=True)
-                        if no_sandbox else _launch_headless(profile_dir, "about:blank"))
+                proc = _launch_headless(profile_dir, "about:blank", **launch_kwargs)
+                progress["browser_info"] = _browser_info(proc)
             except Exception as exc:
                 return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_port(profile_dir, 40)
+            port = await _wait_for_launch(proc, profile_dir)
             if port is None:
                 return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
             launched = True
+            progress["browser"] = proc
+            _register_browser(proc, port, profile_dir, browser_opts)
+        else:
+            state = _read_browser_state(profile_dir)
+            if state is not None and state.get("pid"):
+                progress["browser"] = _RunningBrowser(state["pid"], state.get("start_time"), state)
+                progress["browser_info"] = state
 
         if source == "aistudio":
             # Context isolation: every AI Studio review opens a brand-new new_chat tab.
@@ -3598,7 +4449,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             async with _cdp_session(ws_url) as cdp:
                 return await _review_aistudio_page(
                     cdp, prompt, model, wait, LOAD_WAIT if launched else 25,
-                    system_instruction=system_instruction, progress=progress)
+                    system_instruction=system_instruction, progress=progress,
+                    attach_paths=attach_paths)
 
         # Context isolation: never reuse an existing tab; always create a new one at /app.
         ws_url, target_id = await _new_target(port, GEMINI_APP_URL)
@@ -3671,6 +4523,13 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                             "detail": "could not enable Deep Research in the Gemini web tools menu",
                             "selected_model": selected_model, "model_fallback": model_fallback,
                             "mode": mode, "url": state.get("url"), **temp_meta}
+
+            if attach_paths:
+                attach_error = await _attach_files(cdp, attach_paths)
+                if attach_error is not None:
+                    return {**attach_error, "source": "web", "mode": mode,
+                            "selected_model": selected_model, "model_fallback": model_fallback,
+                            **temp_meta}
 
             try:
                 focused = await cdp.js(FOCUS_INPUT_JS)
@@ -3760,10 +4619,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             return result
     finally:
         try:
-            if proc is not None:
-                await _shutdown_launched_browser(proc, port if launched else None, profile_dir)
-            elif target_id and port is not None:
-                await _close_target(port, target_id)
+            # Read before closing it: did the browser go away on its own?
+            progress["browser_exited"] = _proc_exited(progress.pop("browser", None))
+            await _release_browser(proc, port, launched, profile_dir, target_id, browser_opts)
         finally:
             lock.close()
 
@@ -3806,7 +4664,8 @@ def _fetch_reply_text(state: dict, source: str, baseline_responses: int = 0) -> 
 
 
 async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.0,
-                    profile_dir: Path | None = None, no_sandbox: bool = False) -> dict:
+                    profile_dir: Path | None = None, no_sandbox: bool = False,
+                    browser_opts: BrowserOptions | None = None) -> dict:
     source = _conversation_url_source(url)
     if source is None:
         return {"ok": False, "error": "invalid_url",
@@ -3832,17 +4691,18 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
     launched = False
     state_js = AI_STUDIO_STATE_JS if source == "aistudio" else STATE_JS
     try:
-        port = _live_port(pdir)
+        port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
+            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
             try:
-                proc = (_launch_headless(pdir, "about:blank", no_sandbox=True)
-                        if no_sandbox else _launch_headless(pdir, "about:blank"))
+                proc = _launch_headless(pdir, "about:blank", **launch_kwargs)
             except Exception as exc:
                 return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_port(pdir, 40)
+            port = await _wait_for_launch(proc, pdir)
             if port is None:
                 return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
             launched = True
+            _register_browser(proc, port, pdir, browser_opts)
         ws_url, target_id = await _new_target(port, url)
         async with _cdp_session(ws_url) as cdp:
             state = await _wait_state(cdp, LOAD_WAIT if launched else 25, state_js=state_js)
@@ -3892,10 +4752,7 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                             "url": state.get("url")}
     finally:
         try:
-            if proc is not None:
-                await _shutdown_launched_browser(proc, port if launched else None, pdir)
-            elif target_id and port is not None:
-                await _close_target(port, target_id)
+            await _release_browser(proc, port, launched, pdir, target_id, browser_opts)
         finally:
             lock.close()
 
@@ -4002,7 +4859,8 @@ def _doctor_missing_source(source: str, detail: str) -> dict:
 
 
 async def run_doctor(profile_dir: Path | None = None,
-                     profile: str | None = "default", no_sandbox: bool = False) -> dict:
+                     profile: str | None = "default", no_sandbox: bool = False,
+                     browser_opts: BrowserOptions | None = None) -> dict:
     try:
         alias = _validate_profile_alias(profile)
     except ProfileError as exc:
@@ -4026,21 +4884,22 @@ async def run_doctor(profile_dir: Path | None = None,
     launched = False
     results: dict[str, dict] = {}
     try:
-        port = _live_port(pdir)
+        port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
+            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
             try:
-                proc = (_launch_headless(pdir, "about:blank", no_sandbox=True)
-                        if no_sandbox else _launch_headless(pdir, "about:blank"))
+                proc = _launch_headless(pdir, "about:blank", **launch_kwargs)
             except Exception as exc:
                 return _browser_start_failed(
                     exc=exc, no_sandbox=no_sandbox, profile=alias,
                     profile_exists=True, audit=audit)
-            port = await _wait_for_port(pdir, 40)
+            port = await _wait_for_launch(proc, pdir)
             if port is None:
                 return _browser_start_failed(
                     proc=proc, no_sandbox=no_sandbox, profile=alias,
                     profile_exists=True, audit=audit)
             launched = True
+            _register_browser(proc, port, pdir, browser_opts)
         for source in ("web", "aistudio"):
             url = AI_STUDIO_URL if source == "aistudio" else GEMINI_APP_URL
             target_id = None
@@ -4068,8 +4927,7 @@ async def run_doctor(profile_dir: Path | None = None,
                 "audit": audit}
     finally:
         try:
-            if proc is not None:
-                await _shutdown_launched_browser(proc, port if launched else None, pdir)
+            await _release_browser(proc, port, launched, pdir, None, browser_opts)
         finally:
             lock.close()
 
@@ -4102,6 +4960,31 @@ class _ModeAction(argparse.Action):
                 setattr(namespace, "dedupe_window", DEEP_RESEARCH_DEDUPE_WINDOW)
 
 
+def _non_negative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return number
+
+
+def _positive_float(value: str) -> float:
+    number = float(value)
+    if not 0 < number < float("inf"):
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return number
+
+
+def _browser_options(args) -> dict:
+    """browser_opts keyword for the run_* functions, only when an option was given."""
+    memory = getattr(args, "memory_max_mb", None)
+    keep = bool(getattr(args, "keep_browser", False))
+    if memory is None and not keep:
+        return {}
+    return {"browser_opts": BrowserOptions(
+        memory_max_mb=memory, keep=keep,
+        idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT))}
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gemini-web-bridge",
@@ -4113,6 +4996,22 @@ def build_parser() -> argparse.ArgumentParser:
             "--no-sandbox", dest="no_sandbox", action="store_true", default=False,
             help="Linux only: opt in to disabling the Chromium sandbox "
                  "(the sandbox stays enabled by default; use only on hosts where it cannot run)")
+
+    def add_memory(parser):
+        parser.add_argument(
+            "--memory-max-mb", dest="memory_max_mb", type=_non_negative_int, default=None, metavar="MB",
+            help=f"Linux with systemd: memory limit for the headless browser (default: "
+                 f"{MEMORY_MAX_ENV} or {DEFAULT_MEMORY_MAX_MB}; 0 = no limit)")
+
+    def add_keep(parser):
+        parser.add_argument(
+            "--keep-browser", dest="keep_browser", action="store_true", default=False,
+            help="leave the headless browser running for the next call instead of closing it")
+        parser.add_argument(
+            "--idle-timeout", dest="idle_timeout", type=_positive_float,
+            default=DEFAULT_IDLE_TIMEOUT, metavar="SECONDS",
+            help=f"with --keep-browser: close it after this long without a call "
+                 f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
 
     open_p = sub.add_parser("login-open", help="open a visible Chromium window for one-time manual login")
     open_p.add_argument("--profile", default="default", help="profile alias (default: default)")
@@ -4127,10 +5026,12 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_p.add_argument("--wait", type=float, default=30.0,
                          help="seconds to wait for a complete reply (default: 30)")
     add_no_sandbox(fetch_p)
+    add_memory(fetch_p)
     doctor_p = sub.add_parser(
         "doctor", help="headless no-send diagnostics for web, AI Studio and audit permissions")
     doctor_p.add_argument("--profile", default="default", help="profile alias (default: default)")
     add_no_sandbox(doctor_p)
+    add_memory(doctor_p)
     status = sub.add_parser("status", help="headless check of login state, model and input readiness")
     status.add_argument("--source", choices=("web", "aistudio", "both", "auto"), default="web",
                         help="backend to inspect (default: web)")
@@ -4138,10 +5039,15 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--fallback-profiles", dest="fallback_profiles", default=None,
                         help="comma-separated profile aliases to try in order after the primary profile")
     add_no_sandbox(status)
+    add_memory(status)
     rev = sub.add_parser("review", help="start a new chat, send a prompt and return the reply JSON")
     rev.add_argument("prompt", nargs="?", default=None, help='prompt text, or "-" to read stdin')
     rev.add_argument("--prompt-file", dest="prompt_file", default=None,
                      help='read the prompt from a file, or "-" for stdin')
+    rev.add_argument("--attach", dest="attach", action="append", default=None, metavar="FILE",
+                     help="upload a UTF-8 text or code file with the prompt; repeat for more files "
+                          f"(up to {MAX_ATTACHMENTS}, {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB each; "
+                          "secrets are masked in the uploaded copy)")
     rev.add_argument("--source", choices=("aistudio", "web", "both", "auto"), default="aistudio",
                      help="backend to use (default: aistudio)")
     rev.add_argument("--fallback-web", dest="fallback_web", action="store_true",
@@ -4177,6 +5083,8 @@ def build_parser() -> argparse.ArgumentParser:
     rev.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
                      help="Gemini web: use a normal (saved) new chat instead of the default Temporary Chat")
     add_no_sandbox(rev)
+    add_memory(rev)
+    add_keep(rev)
     img = sub.add_parser(
         "image", help="generate image(s) in a new Gemini web chat and save them to a local directory")
     img.add_argument("prompt", nargs="?", default=None, help='prompt text, or "-" to read stdin')
@@ -4198,14 +5106,55 @@ def build_parser() -> argparse.ArgumentParser:
     img.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
                      help="use a normal (saved) new chat instead of the default Temporary Chat")
     add_no_sandbox(img)
+    add_memory(img)
+    add_keep(img)
     return ap
+
+
+_stop_signal: int | None = None
+
+
+async def _stop_on_signals(coro):
+    """Turn SIGTERM, SIGHUP and Ctrl+C into a cancellation, so the browser is closed and
+    temporary files are deleted. By default SIGTERM (for example from `timeout`) ends Python on
+    the spot and leaves the browser running."""
+    global _stop_signal
+    _stop_signal = None
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+
+    def on_signal(signum: int) -> None:
+        global _stop_signal
+        if _stop_signal is None:  # a second signal must not interrupt the cleanup
+            _stop_signal = signum
+            task.cancel()
+
+    installed = []
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        signum = getattr(signal, name, None)
+        try:
+            if signum is None or signal.getsignal(signum) == signal.SIG_IGN:  # nohup
+                continue
+            loop.add_signal_handler(signum, on_signal, signum)
+            installed.append(signum)
+        except (NotImplementedError, RuntimeError, ValueError):  # Windows, or not the main thread
+            pass
+    try:
+        return await coro
+    except asyncio.CancelledError:
+        if _stop_signal is None:
+            raise
+        return {"ok": False, "error": "interrupted", "detail": "the bridge was asked to stop"}
+    finally:
+        for signum in installed:
+            loop.remove_signal_handler(signum)
 
 
 def _call_async_compat(func, *args, **kwargs):
     kw = dict(kwargs)
     while True:
         try:
-            return asyncio.run(func(*args, **kw))
+            return asyncio.run(_stop_on_signals(func(*args, **kw)))
         except TypeError as exc:
             match = re.search(r"unexpected keyword argument '([^']+)'", str(exc))
             if match and match.group(1) in kw:
@@ -4215,6 +5164,12 @@ def _call_async_compat(func, *args, **kwargs):
 
 
 def main(argv: list[str] | None = None) -> None:
+    global _stop_signal
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == [IDLE_REAPER_ACTION] and len(argv) == 3:  # internal, see run_idle_reaper
+        run_idle_reaper(Path(argv[1]), argv[2])
+        return
+    _stop_signal = None
     args = build_parser().parse_args(argv)
     try:
         if args.action == "login-open":
@@ -4230,11 +5185,13 @@ def main(argv: list[str] | None = None) -> None:
             fetch_kwargs = {"profile": args.profile, "wait": max(0.0, float(args.wait))}
             if getattr(args, "no_sandbox", False):
                 fetch_kwargs["no_sandbox"] = True
+            fetch_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_fetch, args.url, **fetch_kwargs)
         elif args.action == "doctor":
             doctor_kwargs = {"profile": args.profile}
             if getattr(args, "no_sandbox", False):
                 doctor_kwargs["no_sandbox"] = True
+            doctor_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_doctor, **doctor_kwargs)
         elif args.action == "status":
             status_kwargs = {"source": args.source or "web"}
@@ -4244,6 +5201,7 @@ def main(argv: list[str] | None = None) -> None:
                 status_kwargs["fallback_profiles"] = args.fallback_profiles
             if getattr(args, "no_sandbox", False):
                 status_kwargs["no_sandbox"] = True
+            status_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_status, **status_kwargs)
         elif args.action == "review":
             prompt = resolve_prompt(args.prompt, args.prompt_file)
@@ -4271,6 +5229,9 @@ def main(argv: list[str] | None = None) -> None:
                 review_kwargs["temp_chat"] = False
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
+            if getattr(args, "attach", None):
+                review_kwargs["attach"] = args.attach
+            review_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_review, prompt, **review_kwargs)
         elif args.action == "image":
             prompt = resolve_prompt(args.prompt, args.prompt_file)
@@ -4287,6 +5248,7 @@ def main(argv: list[str] | None = None) -> None:
                 review_kwargs["temp_chat"] = False
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
+            review_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_review, prompt, **review_kwargs)
         else:
             result = {"ok": False, "error": "unknown_action"}
@@ -4297,6 +5259,9 @@ def main(argv: list[str] | None = None) -> None:
     except Exception as exc:
         result = {"ok": False, "error": "bridge_failed", "detail": str(exc)[:300]}
     print(json.dumps(result, ensure_ascii=False, indent=1))
+    if _stop_signal is not None:
+        sys.stdout.flush()
+        sys.exit(128 + int(_stop_signal))
 
 
 def _force_utf8_stdio() -> None:

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -110,6 +111,10 @@ class BridgeTestCase(_OrigTestCase):
         g.BRIDGE = self._test_bridge
         self._orig_startup_check = g.LOGIN_OPEN_STARTUP_CHECK_SECONDS
         g.LOGIN_OPEN_STARTUP_CHECK_SECONDS = 0.0
+        # Never start a real systemd scope from a unit test; the memory tests opt back in.
+        env = mock.patch.dict(os.environ, {g.MEMORY_MAX_ENV: "0"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         g.LOGIN_OPEN_STARTUP_CHECK_SECONDS = self._orig_startup_check
@@ -3433,6 +3438,505 @@ class TestDedupeRequestId(BridgeTestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["deduped"])
         self.assertEqual(len(calls), 1)
+
+
+class TestMemoryLimit(BridgeTestCase):
+    def test_limit_comes_from_flag_then_environment_then_default(self):
+        self.assertEqual(g._resolve_memory_max_mb(None, {}), 2500)
+        self.assertEqual(g._resolve_memory_max_mb(None, {g.MEMORY_MAX_ENV: "900"}), 900)
+        self.assertEqual(g._resolve_memory_max_mb(700, {g.MEMORY_MAX_ENV: "900"}), 700)
+        self.assertEqual(g._resolve_memory_max_mb(0, {}), 0)
+        for bad in ("abc", "-5", ""):
+            self.assertEqual(g._resolve_memory_max_mb(None, {g.MEMORY_MAX_ENV: bad}), 2500)
+
+    def launch(self, prefix, options=None):
+        _tmp, profile = make_profile()
+        with mock.patch.object(g, "IS_LINUX", True), \
+                mock.patch.object(g, "CHROME_CANDIDATES", [Path("/x/chrome")]), \
+                mock.patch.object(g, "_memory_scope_prefix", return_value=prefix) as scope, \
+                mock.patch.object(g.subprocess, "Popen", return_value=FakeProc()) as popen:
+            proc = g._launch_headless(profile, options=options)
+        g._close_launch_log(proc)
+        return proc._gemini_browser, popen, scope
+
+    def test_chromium_runs_in_the_scope_without_a_session_bus(self):
+        info, popen, _ = self.launch(["systemd-run", "--"], g.BrowserOptions(memory_max_mb=800))
+        cmd = popen.call_args.args[0]
+        # With a bus Chromium would move itself to another scope, outside the limit.
+        self.assertEqual(cmd[:5], ["systemd-run", "--", "env", "DBUS_SESSION_BUS_ADDRESS=disabled:",
+                                   "/x/chrome"])
+        self.assertEqual((info["memory_limit"], info["memory_max_mb"]), ("applied", 800))
+
+    def test_no_systemd_falls_back_to_a_plain_launch(self):
+        info, popen, _ = self.launch(None, g.BrowserOptions(memory_max_mb=800))
+        self.assertEqual(popen.call_args.args[0][0], "/x/chrome")
+        self.assertEqual((info["memory_limit"], info["memory_max_mb"]), ("unavailable", None))
+
+    def test_zero_disables_the_limit(self):
+        info, popen, scope = self.launch(["systemd-run", "--"], g.BrowserOptions(memory_max_mb=0))
+        scope.assert_not_called()
+        self.assertEqual(popen.call_args.args[0][0], "/x/chrome")
+        self.assertEqual(info["memory_limit"], "disabled")
+
+    def probe(self, results):
+        with mock.patch.object(g.shutil, "which", side_effect=lambda n: f"/usr/bin/{n}"), \
+                mock.patch.object(g.subprocess, "run", side_effect=results) as run:
+            return g._memory_scope_prefix(500, "unit-1"), run
+
+    def test_scope_probe_reads_the_limit_back(self):
+        ok = mock.Mock(returncode=0, stdout="524288000\n")
+        prefix, _ = self.probe([ok])
+        self.assertIn("MemoryMax=500M", prefix)
+        self.assertIn("MemorySwapMax=0", prefix)
+        self.assertIn("--unit=unit-1", prefix)
+
+    def test_scope_probe_drops_properties_an_old_systemd_rejects(self):
+        bad, ok = mock.Mock(returncode=1, stdout=""), mock.Mock(returncode=0, stdout="524288000\n")
+        prefix, run = self.probe([bad, ok])
+        self.assertEqual(run.call_count, 2)
+        self.assertNotIn("OOMPolicy=kill", prefix)
+
+    def test_scope_probe_gives_up_when_the_limit_is_not_enforced(self):
+        unlimited = mock.Mock(returncode=0, stdout="max\n")
+        self.assertIsNone(self.probe([unlimited] * 3)[0])
+        self.assertIsNone(self.probe(OSError("no bus"))[0])
+        with mock.patch.object(g.shutil, "which", return_value=None):
+            self.assertIsNone(g._memory_scope_prefix(500, "u"))
+
+    def test_limit_is_not_reported_when_chromium_left_the_scope(self):
+        proc = FakeProc()
+        proc._gemini_browser = {"unit": "ours.scope", "memory_limit": "applied", "memory_max_mb": 800}
+        with mock.patch.object(g, "_proc_cgroup", return_value=Path("/sys/fs/cgroup/app-chromium.scope")):
+            g._verify_memory_limit(proc)
+        self.assertEqual(proc._gemini_browser["memory_limit"], "not_applied")
+        self.assertIsNone(proc._gemini_browser["memory_max_mb"])
+
+    def test_headless_command_has_light_flags_once_and_login_window_has_none(self):
+        head = g.build_headless_cmd(Path("/p"), "about:blank", chrome=Path("/x/chrome"))
+        for flag in g.LIGHT_FLAGS:
+            self.assertEqual(head.count(flag), 1)
+        self.assertEqual(sum(a.startswith("--disable-features=") for a in head), 1)
+        visible = g.build_visible_cmd(Path("/p"), "about:blank", chrome=Path("/x/chrome"))
+        self.assertFalse(set(g.LIGHT_FLAGS) & set(visible))
+
+    def run_dying(self, sent, oom):
+        proc = FakeProc()
+
+        async def single(prompt, source="web", progress=None, **_kw):
+            progress["browser_info"] = {"memory_limit": "applied", "memory_max_mb": 800}
+            progress["browser"] = proc
+            if sent:
+                progress["sent"] = True
+            proc.returncode = -9
+            await asyncio.sleep(30)
+
+        with mock.patch.object(g, "_single_review", single), \
+                mock.patch.object(g, "BROWSER_WATCH_S", 0.01), \
+                mock.patch.object(g, "_scope_hit_memory_limit", return_value=oom):
+            return asyncio.run(g._run_single_review("hi"))
+
+    def test_browser_killed_by_the_limit_ends_the_call_at_once(self):
+        result = self.run_dying(sent=True, oom=True)
+        self.assertEqual(result["error"], "browser_memory_limit")
+        self.assertEqual(g._no_resend_reason(result), "sent_no_duplicate")
+        result = self.run_dying(sent=False, oom=False)
+        self.assertEqual(result["error"], "browser_crashed")
+        self.assertIsNone(g._no_resend_reason(result))
+
+
+class TestAttachments(BridgeTestCase):
+    SECRET = "sk-abcdef1234567890"
+
+    def setUp(self):
+        super().setUp()
+        self.dir = Path(tempfile.mkdtemp(prefix="gwb-src-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.staging = Path(tempfile.mkdtemp(prefix="gwb-tmp-"))
+        self.addCleanup(shutil.rmtree, self.staging, ignore_errors=True)
+        patcher = mock.patch.object(g.tempfile, "gettempdir", return_value=str(self.staging))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(g.tempfile, "tempdir", str(self.staging))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def file(self, name="a.py", data=b"print(1)\n"):
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_secrets_are_masked_in_a_private_copy_that_is_deleted(self):
+        src = self.file("conf.py", f"KEY = '{self.SECRET}'\n한글\n".encode())
+        items, count, types = g.load_attachments([src])
+        self.assertEqual((count, types), (1, ["OPENAI_KEY"]))
+        with self.assertRaises(RuntimeError):
+            with g._staged_attachments(items) as paths:
+                self.assertEqual(paths[0].name, "conf.py")
+                text = paths[0].read_text(encoding="utf-8")
+                self.assertNotIn(self.SECRET, text)
+                self.assertIn("한글", text)
+                if os.name != "nt":
+                    self.assertEqual(paths[0].stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(paths[0].parent.parent.stat().st_mode & 0o777, 0o700)
+                raise RuntimeError("send failed")
+        self.assertEqual(list(self.staging.iterdir()), [])
+        self.assertIn(self.SECRET, src.read_text(encoding="utf-8"))
+
+    def test_without_shield_the_original_is_still_only_copied(self):
+        src = self.file("conf.py", self.SECRET.encode())
+        items, count, _ = g.load_attachments([src], secret_shield=False)
+        self.assertEqual(count, 0)
+        with g._staged_attachments(items) as paths:
+            self.assertNotEqual(paths[0], src)
+            self.assertIn(self.SECRET, paths[0].read_text())
+        self.assertTrue(src.is_file())
+
+    def test_files_with_the_same_name_do_not_collide(self):
+        items, _, _ = g.load_attachments([self.file("x/a.py", b"one"), self.file("y/a.py", b"two")])
+        with g._staged_attachments(items) as paths:
+            self.assertEqual([p.read_text() for p in paths], ["one", "two"])
+            self.assertEqual([p.name for p in paths], ["a.py", "a.py"])
+
+    def test_bad_files_give_clear_errors_without_content(self):
+        cases = [
+            (self.dir / "none.txt", "attachment_not_found"),
+            (self.dir, "attachment_not_a_file"),
+            (self.file("bin.dat", self.SECRET.encode() + b"\xff\xfe"), "attachment_not_text"),
+            (self.file("nul.txt", b"a\0b"), "attachment_not_text"),
+            (self.file("doc.pdf", b"%PDF-1.7 text"), "attachment_not_text"),
+            (self.file("empty.txt", b" \n"), "attachment_empty"),
+            (self.file(f"{self.SECRET}.txt"), "attachment_invalid_name"),
+        ]
+        for path, code in cases:
+            with self.subTest(code=code, path=path.name), self.assertRaises(g.AttachmentError) as ctx:
+                g.load_attachments([path])
+            self.assertEqual(ctx.exception.code, code)
+            self.assertNotIn(self.SECRET, str(ctx.exception))
+        with mock.patch.object(g, "MAX_ATTACHMENT_BYTES", 4), self.assertRaises(g.AttachmentError) as ctx:
+            g.load_attachments([self.file()])
+        self.assertEqual(ctx.exception.code, "attachment_too_large")
+        with self.assertRaises(g.AttachmentError) as ctx:
+            g.load_attachments([self.file()] * (g.MAX_ATTACHMENTS + 1))
+        self.assertEqual(ctx.exception.code, "too_many_attachments")
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "POSIX, not root")
+    def test_unreadable_file_and_fifo(self):
+        path = self.file("locked.txt")
+        path.chmod(0)
+        with self.assertRaises(g.AttachmentError) as ctx:
+            g.load_attachments([path])
+        self.assertEqual(ctx.exception.code, "attachment_unreadable")
+        os.mkfifo(self.dir / "pipe")
+        with self.assertRaises(g.AttachmentError) as ctx:
+            g.load_attachments([self.dir / "pipe"])
+        self.assertEqual(ctx.exception.code, "attachment_not_a_file")
+
+    @unittest.skipIf(os.name == "nt", "POSIX only")
+    def test_copies_left_by_a_killed_call_are_removed(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        stale = self.staging / f"{g.ATTACH_DIR_PREFIX}{gone.pid}-abc"
+        live = self.staging / f"{g.ATTACH_DIR_PREFIX}{os.getpid()}-abc"
+        stale.mkdir()
+        live.mkdir()
+        g._prune_stale_staging()
+        self.assertEqual((stale.exists(), live.exists()), (False, True))
+
+    def review(self, profile, attach, send=None, **kw):
+        seen = []
+
+        async def chain(prompt, attach_paths=None, **_kw):
+            seen.append([p.read_text() for p in attach_paths or []])
+            if send is not None:
+                return send()
+            return {"ok": True, "sent": True, "source": "web", "reply": f"reply {len(seen)} {seen[-1]}"}
+
+        with mock.patch.object(g, "_run_source_chain", chain):
+            result = asyncio.run(g.run_review("same prompt", profile_dir=profile, attach=attach, **kw))
+        return result, seen
+
+    def test_dedupe_and_audit_follow_the_attached_content(self):
+        _tmp, profile = make_profile()
+        src = self.file("a.py", f"v = 1  # {self.SECRET}\n".encode())
+        first, _ = self.review(profile, [src])
+        again, sent = self.review(profile, [src])
+        self.assertTrue(again["deduped"])
+        self.assertEqual((sent, again["reply"]), ([], first["reply"]))
+        src.write_text("v = 2\n")
+        self.assertFalse(self.review(profile, [src])[0]["deduped"])
+        self.assertFalse(self.review(profile, None)[0]["deduped"])
+        renamed = self.file("b.py", b"v = 2\n")
+        self.assertFalse(self.review(profile, [renamed])[0]["deduped"])
+        raw = g._audit_path(profile).read_text(encoding="utf-8")
+        self.assertNotIn(self.SECRET, raw)
+        self.assertNotIn(str(self.dir), raw)
+        records = [json.loads(line) for line in raw.splitlines()]
+        self.assertEqual(records[0]["attachment_count"], 1)
+        self.assertEqual(records[0]["attachments"][0]["name"], "a.py")
+        self.assertEqual(records[0]["attachments"][0]["sha256"], first["attachments"][0]["sha256"])
+        self.assertEqual(first["secrets_masked"], 1)
+        self.assertNotIn("attachments_sha256", records[3])
+
+    def test_copies_are_deleted_when_the_send_raises_and_never_made_for_bad_files(self):
+        _tmp, profile = make_profile()
+
+        def boom():
+            raise RuntimeError("x")
+        with self.assertRaises(RuntimeError):
+            self.review(profile, [self.file()], send=boom)
+        self.assertEqual(list(self.staging.glob(f"{g.ATTACH_DIR_PREFIX}*")), [])
+        result, sent = self.review(profile, [self.dir / "none.txt"])
+        self.assertEqual((result["error"], sent), ("attachment_not_found", []))
+
+    class PageCdp:
+        """Upload page: hands out scripted attach states."""
+        def __init__(self, states, multiple=True, has_input=True):
+            self.states, self.multiple, self.has_input = list(states), multiple, has_input
+            self.uploads = []
+
+        async def call(self, method, **params):
+            if method == "Runtime.evaluate":
+                return {"result": {"objectId": "obj"} if self.has_input else {"subtype": "null"}}
+            if method == "Runtime.callFunctionOn":
+                return {"result": {"value": self.multiple}}
+            if method == "DOM.setFileInputFiles":
+                self.uploads.append(params["files"])
+            return {}
+
+        async def js(self, expr):
+            if expr == g.ATTACH_MENU_OPEN_JS:
+                return False
+            return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def attach(self, cdp, names=("a.py", "b.md")):
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep), \
+                mock.patch.object(g, "ATTACH_REJECT_AFTER", 0.02), \
+                mock.patch.object(g, "ATTACH_UPLOAD_TIMEOUT", 0.2):
+            return asyncio.run(g._attach_files(cdp, [Path("/t") / n for n in names]))
+
+    def test_waits_until_every_file_is_uploaded(self):
+        cdp = self.PageCdp([{"count": 0}, {"count": 2, "busy": True}, {"count": 2, "busy": False}])
+        self.assertIsNone(self.attach(cdp))
+        self.assertEqual(cdp.uploads, [[str(Path("/t/a.py")), str(Path("/t/b.md"))]])
+        single = self.PageCdp([{"count": 1}, {"count": 1}, {"count": 2}], multiple=False)
+        self.assertIsNone(self.attach(single))
+        self.assertEqual(len(single.uploads), 2)
+
+    def test_attach_failures_are_reported_as_not_sent(self):
+        cases = [
+            (self.PageCdp([{"count": 1}]), "attachment_rejected"),
+            (self.PageCdp([{"count": 2, "busy": True}]), "attachment_upload_timeout"),
+            (self.PageCdp([{"count": 2, "dialog": "Upload terms"}]), "attachment_consent_required"),
+            (self.PageCdp([{}], has_input=False), "attachment_input_missing"),
+        ]
+        for cdp, code in cases:
+            with self.subTest(code=code):
+                result = self.attach(cdp)
+                self.assertEqual(result["error"], code)
+                self.assertIsNone(g._no_resend_reason(result))
+
+    def test_failed_attach_stops_before_the_prompt_is_typed(self):
+        flow = TestReviewFlow()
+
+        async def refuse(cdp, paths):
+            return {"ok": False, "error": "attachment_rejected"}
+        with mock.patch.object(g, "_attach_files", refuse):
+            result, cdp, *_ = flow.run_flow([fresh_state()], attach=[self.file()], replies=FakeReplies())
+        self.assertEqual(result["error"], "attachment_rejected")
+        self.assertNotIn("Input.insertText", [name for name, _ in cdp.calls])
+        self.assertFalse(result.get("sent"))
+
+    def test_cli_repeats_attach(self):
+        args = g.build_parser().parse_args(["review", "x", "--attach", "a", "--attach", "b"])
+        self.assertEqual(args.attach, ["a", "b"])
+
+
+class FakeReplies(dict):
+    """Answers every page script not scripted elsewhere with False."""
+    def __contains__(self, key):
+        return True
+
+    def __getitem__(self, key):
+        return False
+
+
+class TestBrowserLifecycle(BridgeTestCase):
+    def test_image_reply_without_any_text_is_complete(self):
+        image = {"index": 0, "loaded": True, "width": 1024, "height": 1024, "source_kind": "blob"}
+        cdp = FakeCdp(states=[fresh_state(images=[image])])
+        text, images, error, _ = asyncio.run(g._wait_image_reply(cdp, 0, 2.0, poll_s=0.001))
+        self.assertEqual((text, images, error), ("", [image], None))
+
+    def acquire(self, state, guid="live", headless_pid=None, options=None, stopped=True, **kw):
+        _tmp, profile = make_profile()
+        if state is not None:
+            g._write_browser_state(profile, state)
+        stops = []
+
+        async def stop(*args):
+            stops.append(args)
+            return stopped
+        with mock.patch.object(g, "_browser_guid", return_value=guid), \
+                mock.patch.object(g, "_headless_browser_pid", return_value=headless_pid), \
+                mock.patch.object(g, "_stop_running_browser", stop):
+            port = asyncio.run(g._reusable_port(profile, 9333, options=options, **kw))
+        return port, len(stops)
+
+    def test_login_window_is_reused_and_leftovers_are_closed(self):
+        self.assertEqual(self.acquire(None), (9333, 0))
+        self.assertEqual(self.acquire({"guid": "older"}), (9333, 0))
+        self.assertEqual(self.acquire({"guid": "live", "keep": False}), (None, 1))
+        self.assertEqual(self.acquire(None, headless_pid=77), (None, 1))
+
+    def test_kept_browser_is_reused_unless_its_settings_differ(self):
+        kept = {"guid": "live", "keep": True, "memory_max_mb": 2500}
+        self.assertEqual(self.acquire(kept), (9333, 0))
+        self.assertEqual(self.acquire(kept, options=g.BrowserOptions(memory_max_mb=900)), (None, 1))
+        self.assertEqual(self.acquire({**kept, "no_sandbox": True}), (None, 1))
+        self.assertEqual(self.acquire({**kept, "no_sandbox": True}, no_sandbox=True), (9333, 0))
+
+    def release(self, kept):
+        proc = FakeProc()
+        proc._gemini_browser = {"kept": kept}
+        shut, tabs = [], []
+
+        async def shutdown(*args):
+            shut.append(args)
+
+        async def close_tab(*args):
+            tabs.append(args)
+        _tmp, profile = make_profile()
+        with mock.patch.object(g, "_shutdown_launched_browser", shutdown), \
+                mock.patch.object(g, "_close_target", close_tab):
+            asyncio.run(g._release_browser(proc, 9333, True, profile, "tab"))
+        return len(shut), len(tabs)
+
+    def test_browser_is_closed_by_default_and_kept_only_on_request(self):
+        self.assertEqual(self.release(False), (1, 0))
+        self.assertEqual(self.release(True), (0, 1))
+
+    def test_without_an_idle_timer_the_browser_is_not_kept(self):
+        _tmp, profile = make_profile()
+        proc = FakeProc()
+        proc._gemini_browser = {"marker": "0" * 32, "unit": None}
+        with mock.patch.object(g, "_browser_guid", return_value="live"), \
+                mock.patch.object(g.subprocess, "Popen", side_effect=OSError):
+            g._register_browser(proc, 9333, profile, g.BrowserOptions(keep=True))
+        self.assertFalse(proc._gemini_browser.get("kept"))
+
+    def reap(self, last_used, busy=0):
+        _tmp, profile = make_profile()
+        g._write_browser_state(profile, {"guid": "live", "keep": True, "idle_timeout": 5,
+                                         "last_used": last_used})
+        events = []
+
+        async def stop(pd, port, state):
+            events.append("stop")
+            g._clear_browser_state(pd)
+            return True
+
+        def nap(seconds):
+            events.append("sleep")
+            state = g._read_browser_state(profile)
+            if state:
+                g._write_browser_state(profile, {**state, "last_used": 0})
+        locks = [None] * busy + [mock.Mock()]
+        with mock.patch.object(g, "_live_port", return_value=9333), \
+                mock.patch.object(g, "_browser_guid", return_value="live"), \
+                mock.patch.object(g, "_stop_running_browser", stop), \
+                mock.patch.object(g, "_try_lock", side_effect=locks), \
+                mock.patch.object(g.time, "sleep", nap):
+            g.run_idle_reaper(profile, "live")
+        return events
+
+    def test_idle_timer_waits_for_the_timeout_and_for_running_calls(self):
+        self.assertEqual(self.reap(last_used=0), ["stop"])
+        self.assertEqual(self.reap(last_used=time.time()), ["sleep", "stop"])
+        self.assertEqual(self.reap(last_used=0, busy=1), ["sleep", "stop"])
+
+    def test_options_reach_the_bridge_only_when_given(self):
+        parse = g.build_parser().parse_args
+        self.assertEqual(g._browser_options(parse(["review", "x"])), {})
+        opts = g._browser_options(parse(["review", "x", "--keep-browser", "--idle-timeout", "9",
+                                         "--memory-max-mb", "0"]))["browser_opts"]
+        self.assertEqual(opts, g.BrowserOptions(memory_max_mb=0, keep=True, idle_timeout=9.0))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse(["review", "x", "--memory-max-mb", "-1"])
+
+    def test_interrupted_call_does_not_fall_back(self):
+        self.assertEqual(g._no_resend_reason({"ok": False, "error": "interrupted"}), "interrupted")
+        calls = []
+
+        async def single(prompt, source="web", **_kw):
+            calls.append(source)
+            return {"ok": False, "error": "interrupted", "source": source}
+        with mock.patch.object(g, "_run_single_review", single):
+            result = asyncio.run(g._run_source_chain("x", "m", 1, None, "both", None, "standard"))
+        self.assertEqual((calls, result["error"]), (["aistudio"], "interrupted"))
+        self.assertEqual(g._no_resend_reason(result), "interrupted")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process handling")
+    def test_leftover_process_in_its_own_session_is_found_and_stopped(self):
+        marker = g.uuid.uuid4().hex
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import signal,time; signal.signal(15, signal.SIG_IGN); "
+                                   "print('up', flush=True); time.sleep(60)"],
+            env={**os.environ, g.RUN_MARKER_ENV: marker}, start_new_session=True,
+            stdout=subprocess.PIPE)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.kill)
+        child.stdout.readline()
+        self.assertEqual(g._browser_pids({"marker": marker}), {child.pid})
+        g._reap_browser_leftovers({"marker": marker}, grace=0.2)
+        self.assertEqual(child.wait(timeout=5), -9)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process handling")
+    def test_a_process_that_vanishes_during_the_scan_hides_no_others(self):
+        parent = os.getppid()
+        with mock.patch.object(g.os, "listdir", return_value=["999999999", "self", str(parent)]):
+            self.assertEqual(g._our_pids(), [parent])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process handling")
+    def test_only_a_headless_browser_on_this_profile_counts_as_a_leftover(self):
+        _tmp, profile = make_profile()
+        data = f"--user-data-dir={profile}"
+        with mock.patch.object(g, "_our_pids", return_value=[111, 222, 333]), \
+                mock.patch.object(g.Path, "read_bytes", autospec=True) as read:
+            lines = {"111": f"/x/chrome {data} --no-first-run about:blank",
+                     "222": f"/x/chrome --type=renderer --headless=new {data} x",
+                     "333": f"/x/chrome --headless=new {data}-other --x"}
+            read.side_effect = lambda path: lines[path.parts[2]].encode()
+            self.assertIsNone(g._headless_browser_pid(profile))
+            lines["333"] = f"/x/chrome --headless=new {data} --remote-debugging-port=0"
+            self.assertEqual(g._headless_browser_pid(profile), 333)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX signals")
+    def test_sigterm_runs_the_cleanup_and_exits_143(self):
+        code = (
+            "import asyncio, sys\n"
+            f"sys.path.insert(0, {str(Path(g.__file__).parent)!r})\n"
+            "import gemini_web_bridge as g\n"
+            "async def fake(prompt, source='web', progress=None, **k):\n"
+            "    progress['sent'] = True\n"
+            "    try:\n"
+            "        print('up', file=sys.stderr, flush=True)\n"
+            "        await asyncio.sleep(60)\n"
+            "    finally:\n"
+            "        await asyncio.sleep(0.05)\n"
+            "        print('closed', file=sys.stderr, flush=True)\n"
+            "g._single_review = fake\n"
+            "g.main(['review', 'hi', '--source', 'auto', '--fallback-profiles', 'sub1'])\n")
+        proc = subprocess.Popen([sys.executable, "-c", code], text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                env={**os.environ, "GEMINI_BRIDGE_HOME": str(self._test_bridge)})
+        self.assertEqual(proc.stderr.readline().strip(), "up")
+        proc.terminate()
+        out, err = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 143)
+        self.assertEqual(err.split(), ["closed"])  # one attempt, cleaned up, no fallback
+        result = json.loads(out)
+        self.assertEqual((result["error"], result["sent"]), ("interrupted", True))
 
 
 class ReliabilityTests(unittest.TestCase):

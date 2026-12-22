@@ -2,6 +2,20 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - 메모리 상한, 파일 첨부, 브라우저 자동 종료
+
+- Linux에서 헤드리스 Chromium을 systemd scope 안에서 메모리 상한(기본 2500MB, 스왑 금지)으로 실행합니다. `--memory-max-mb`와 `GEMINI_BRIDGE_MEMORY_MAX_MB`를 추가했고 `0`이면 끕니다. 상한을 걸 수 없으면 그냥 실행합니다.
+- 상한에 걸리거나 브라우저가 죽으면 대기 시간을 다 채우지 않고 `browser_memory_limit` 또는 `browser_crashed`로 끝냅니다. 결과에 `browser_memory_limit`, `browser_memory_max_mb`를 추가했습니다.
+- 헤드리스 실행에 경량 플래그를 추가했습니다(V8 힙 상한, 렌더러 수 제한, 확장·백그라운드 통신·동기화 끄기).
+- `review --attach <파일>`(반복 가능)로 텍스트·코드 파일을 AI Studio와 공홈에 업로드합니다. Secret Shield를 거친 0600 임시 사본만 올리고 반드시 지웁니다.
+- 중복 판정 키와 감사 기록에 첨부 파일을 넣었습니다. 첨부가 없는 호출의 키와 기록은 그대로입니다.
+- `timeout` 등이 보낸 SIGTERM에 브릿지만 죽고 Chromium이 계속 남아, 이후 호출이 그 브라우저를 닫지 않고 재사용하던 문제를 고쳤습니다. SIGTERM·SIGHUP·Ctrl+C에 브라우저를 닫고 `interrupted`로 끝내며, 남은 헤드리스 브라우저는 다음 호출이 닫습니다.
+- 브라우저를 남겨 두는 `--keep-browser`와 유휴 종료 시간 `--idle-timeout`(기본 300초)을 추가했습니다. 기본은 호출이 끝나면 닫기입니다.
+- AI Studio 화면 개편으로 Run 버튼을 못 찾아 `send_unconfirmed`로 실패하던 문제를 고쳤습니다.
+- 공홈이 글 없이 이미지만 답하면 완료로 보지 못하고 타임아웃되던 문제를 고쳤습니다.
+- 공홈 답변에 첨부 출처 칩 글자("note.md +1")가 섞이지 않게 했습니다.
+- Chromium이 시작하자마자 종료되면 40초를 기다리지 않고 바로 실패를 알립니다.
+
 ## Unreleased - 안정성 수정
 
 - "Error handling is missing…"처럼 Error로 시작하는 정상 리뷰를 AI Studio 오류로 보고 버린 뒤 다시 보내던 문제를 고쳤습니다.
