@@ -3435,5 +3435,161 @@ class TestDedupeRequestId(BridgeTestCase):
         self.assertEqual(len(calls), 1)
 
 
+class ReliabilityTests(unittest.TestCase):
+    """No resend after a real send, one audit record per profile, bounded waits."""
+
+    def _review(self, fake, tmp, **kwargs):
+        profiles = {name: Path(tmp) / name / "profile" for name in ("default", "sub1")}
+        targets = [(name, path) for name, path in profiles.items()]
+        for path in profiles.values():
+            path.mkdir(parents=True)
+        with mock.patch.object(g, "_single_review", fake), \
+                mock.patch.object(g, "_resolve_profile_targets", lambda *a, **k: targets):
+            result = asyncio.run(g.run_review("review this", **kwargs))
+        audits = {}
+        for name, path in profiles.items():
+            log = path.parent / "audit.jsonl"
+            audits[name] = log.read_text(encoding="utf-8").count("\n") if log.exists() else 0
+        return result, audits
+
+    def test_both_with_one_sent_timeout_is_not_resent(self):
+        calls = []
+
+        async def fake(prompt, source="web", **kwargs):
+            calls.append(source)
+            if source == "aistudio":
+                return {"ok": True, "sent": True, "source": source, "reply": "fine"}
+            return {"ok": False, "sent": True, "source": source, "error": "timeout"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result, audits = self._review(fake, tmp, source="both")
+        self.assertEqual(calls, ["aistudio", "web"])
+        self.assertEqual(result["fallback_skipped_reason"], "sent_timeout_no_duplicate")
+        self.assertEqual(audits, {"default": 1, "sub1": 0})
+
+    def test_exception_before_send_falls_back_and_every_profile_is_audited(self):
+        calls = []
+
+        async def fake(prompt, source="web", profile_dir=None, **kwargs):
+            calls.append((profile_dir.parent.name, source))
+            if source == "aistudio" or profile_dir.parent.name == "default":
+                raise RuntimeError("could not open the Gemini tab")
+            return {"ok": True, "sent": True, "source": source, "reply": "fine"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result, audits = self._review(fake, tmp, source="auto")
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [("default", "aistudio"), ("default", "web"),
+                                 ("sub1", "aistudio"), ("sub1", "web")])
+        self.assertEqual(audits, {"default": 1, "sub1": 1})
+
+    def test_exception_after_send_is_not_resent(self):
+        calls = []
+
+        async def fake(prompt, source="web", progress=None, **kwargs):
+            calls.append(source)
+            progress["sent"] = True
+            raise RuntimeError("connection closed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result, audits = self._review(fake, tmp, source="auto")
+        self.assertEqual(calls, ["aistudio"])
+        self.assertEqual((result["error"], result["sent"]), ("bridge_failed", True))
+        self.assertEqual(result["fallback_skipped_reason"], "sent_no_duplicate")
+        self.assertEqual(audits, {"default": 1, "sub1": 0})
+
+    def test_review_that_starts_with_error_is_not_an_error(self):
+        for text in ("Error handling is missing in load(). " + "x" * 400,
+                     "Error handling is missing in load().", "Errors are swallowed here."):
+            self.assertIsNone(g._detect_aistudio_error(text), text)
+        for text in ("Error: quota exceeded", "Error", "Error 500", "An error occurred",
+                     "An internal error has occurred."):
+            self.assertIsNotNone(g._detect_aistudio_error(text), text)
+
+    def test_silent_page_does_not_block_forever(self):
+        class SilentWs:
+            async def send(self, data):
+                pass
+
+            async def recv(self):
+                await asyncio.Event().wait()
+
+        cdp = g.Cdp(SilentWs())
+        cdp.timeout = 0.05
+        with self.assertRaisesRegex(RuntimeError, "no answer from the page"):
+            asyncio.run(asyncio.wait_for(cdp.js("1"), 5))
+
+    def test_devtools_requests_ignore_http_proxy(self):
+        import http.server
+        import subprocess
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "DevToolsActivePort").write_text(f"{server.server_port}\n/x")
+                env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+                env.update(http_proxy="http://127.0.0.1:9", HTTP_PROXY="http://127.0.0.1:9")
+                out = subprocess.run(
+                    [sys.executable, "-c", "import sys, pathlib, gemini_web_bridge as g; "
+                     "print(g._live_port(pathlib.Path(sys.argv[1])))", tmp],
+                    cwd=HERE.parent, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.stdout.strip(), str(server.server_port), out.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_websocket_connections_skip_the_proxy(self):
+        with mock.patch.object(g.websockets, "connect") as connect:
+            g._ws_connect("ws://127.0.0.1:1/x")
+        self.assertIsNone(connect.call_args.kwargs["proxy"])
+
+    def test_login_close_reports_a_browser_that_stays_open(self):
+        async def no_close(port):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(g, "_live_port", lambda d: 1234), \
+                mock.patch.object(g, "_close_browser", no_close), \
+                mock.patch.object(g.time, "sleep", lambda s: None), \
+                mock.patch.object(g.time, "time", mock.Mock(side_effect=range(0, 1000, 5))):
+            result = g.login_close(profile_dir=Path(tmp))
+        self.assertEqual((result["ok"], result["error"]), (False, "close_timeout"))
+
+    def test_old_cached_replies_are_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, fresh = Path(tmp) / "old.json", Path(tmp) / "fresh.json"
+            old.write_text("{}")
+            fresh.write_text("{}")
+            past = time.time() - g.DEEP_RESEARCH_DEDUPE_WINDOW - 10
+            os.utime(old, (past, past))
+            g._prune_reply_cache(Path(tmp), 60)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["fresh.json"])
+
+    def test_secrets_with_punctuation_are_fully_masked(self):
+        for text, leak in (
+                ("DB_PASSWORD=longsecret1,tail2secret", "tail2secret"),
+                ("export DB_PASSWORD=abc#defghijkl", "defghijkl"),
+                ("see https://user:p@ssw0rd@host/x", "ssw0rd"),
+                ("postgres://admin:hunter2pass@db:5432/x", "hunter2pass"),
+                ('{"Authorization": "Bearer abcdef1234567890"}', "abcdef1234567890")):
+            masked, count, _types = g.mask_secrets(text)
+            self.assertEqual(count, 1, text)
+            self.assertNotIn(leak, masked)
+        for text in ("call(token=next(), other=1)", "http://localhost:3000/a@b",
+                     "DB_PASSWORD=short # changeme"):
+            self.assertEqual(g.mask_secrets(text)[0], text)
+
+
 if __name__ == "__main__":
     unittest.main()

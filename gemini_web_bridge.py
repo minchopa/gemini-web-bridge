@@ -503,11 +503,24 @@ def _browser_start_failed(exc=None, proc=None, no_sandbox: bool = False, **extra
     return {"ok": False, "error": "browser_start_failed", "detail": detail, **extra}
 
 
+# A page that stops answering must not hold the profile lock forever.
+CDP_CALL_TIMEOUT = 60.0
+CDP_IMAGE_TIMEOUT = 180.0
+
+
 class Cdp:
     def __init__(self, ws):
         self.ws, self._id = ws, 0
+        self.timeout = CDP_CALL_TIMEOUT
 
     async def call(self, method: str, **params):
+        try:
+            async with asyncio.timeout(self.timeout):
+                return await self._call(method, params)
+        except TimeoutError as exc:
+            raise RuntimeError(f"{method}: no answer from the page within {self.timeout:g}s") from exc
+
+    async def _call(self, method: str, params: dict):
         self._id += 1
         mid = self._id
         await self.ws.send(json.dumps({"id": mid, "method": method, "params": params}))
@@ -525,8 +538,17 @@ class Cdp:
         return res.get("result", {}).get("value")
 
 
+# DevTools is always on this machine: never send these requests through http_proxy.
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http(port: int, path: str):
-    return json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5))
+    with _LOCAL_OPENER.open(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+        return json.load(resp)
+
+
+def _ws_connect(url: str):
+    return websockets.connect(url, max_size=None, proxy=None)
 
 
 def _live_port(profile_dir: Path) -> int | None:
@@ -551,7 +573,7 @@ async def _wait_for_port(profile_dir: Path, seconds: float) -> int | None:
 async def _close_browser(port: int) -> None:
     try:
         ver = _http(port, "/json/version")
-        async with websockets.connect(ver["webSocketDebuggerUrl"], max_size=None) as ws:
+        async with _ws_connect(ver["webSocketDebuggerUrl"]) as ws:
             await ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
             try:
                 await asyncio.wait_for(ws.recv(), timeout=5)
@@ -624,7 +646,7 @@ def _kill_process_tree(proc, windows: bool | None = None) -> None:
 async def _close_target(port: int, target_id: str) -> None:
     try:
         ver = _http(port, "/json/version")
-        async with websockets.connect(ver["webSocketDebuggerUrl"], max_size=None) as ws:
+        async with _ws_connect(ver["webSocketDebuggerUrl"]) as ws:
             await Cdp(ws).call("Target.closeTarget", targetId=target_id)
     except Exception:
         pass
@@ -632,13 +654,13 @@ async def _close_target(port: int, target_id: str) -> None:
 
 @contextlib.asynccontextmanager
 async def _cdp_session(ws_url: str):
-    async with websockets.connect(ws_url, max_size=None) as ws:
+    async with _ws_connect(ws_url) as ws:
         yield Cdp(ws)
 
 
 async def _new_target(port: int, url: str) -> tuple[str, str]:
     ver = _http(port, "/json/version")
-    async with websockets.connect(ver["webSocketDebuggerUrl"], max_size=None) as ws:
+    async with _ws_connect(ver["webSocketDebuggerUrl"]) as ws:
         created = await Cdp(ws).call("Target.createTarget", url=url)
     target_id = created.get("targetId")
     deadline = time.time() + 10
@@ -1570,8 +1592,15 @@ _SECRET_PATTERNS = (
     ("JWT", re.compile(
         r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
 )
-_URL_CREDENTIALS_RE = re.compile(r"(?i)(\bhttps?://)([^\s/@:]+):([^\s/@]*)@")
-_BEARER_HEADER_RE = re.compile(r"(?i)(\bAuthorization\s*:\s*Bearer\s+)([^\s\"',;]+)")
+# Up to the last "@" before the path: an unescaped "@" can be part of the password.
+_URL_CREDENTIALS_RE = re.compile(
+    r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]*):([^\s/\"'<>]*)@")
+_BEARER_HEADER_RE = re.compile(
+    r"(?i)(\bAuthorization[\"']?\s*:\s*[\"']?Bearer\s+)([^\s\"',;]+)")
+# A whole .env line: the value runs to the next space, so "," ";" "#" inside it are masked too.
+_ENV_LINE_RE = re.compile(
+    r"(?im)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Z0-9_]*)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
 _ENV_ASSIGN_RE = re.compile(
     r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
     r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Za-z0-9_]*)(\s*=\s*)"
@@ -1655,8 +1684,9 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
     masked, count = _mask_with_callback(masked, _BEARER_HEADER_RE, _mask_bearer_header)
     note("BEARER_TOKEN", count)
 
-    masked, count = _mask_with_callback(masked, _ENV_ASSIGN_RE, _mask_env_assignment)
-    note("ENV_SECRET", count)
+    for regex in (_ENV_LINE_RE, _ENV_ASSIGN_RE):
+        masked, count = _mask_with_callback(masked, regex, _mask_env_assignment)
+        note("ENV_SECRET", count)
 
     return masked, total, masked_types
 
@@ -1790,6 +1820,20 @@ def _write_private_json(path: Path, data) -> None:
         except OSError:
             pass
         raise
+
+
+def _prune_reply_cache(cache_dir: Path, window: float) -> None:
+    """Delete replies too old for any dedupe window, so full reviews do not pile up on disk."""
+    cutoff = time.time() - max(window, STANDARD_DEDUPE_WINDOW, DEEP_RESEARCH_DEDUPE_WINDOW)
+    try:
+        for path in cache_dir.glob("*.json"):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 # Audit log states reported by _find_recent_success_audit.
@@ -2774,6 +2818,7 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
         if not isinstance(idx, int):
             idx = pos
         try:
+            cdp.timeout = CDP_IMAGE_TIMEOUT  # downloads the whole image inside the page
             res = await cdp.js(_image_fetch_js(idx)) or {}
         except Exception as exc:
             errors.append(f"image {idx}: fetch_failed ({str(exc)[:80]})")
@@ -2822,7 +2867,8 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
 
 
 async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
-                                state_timeout: float, system_instruction: str | None = None) -> dict:
+                                state_timeout: float, system_instruction: str | None = None,
+                                progress: dict | None = None) -> dict:
     state = await _wait_state(cdp, state_timeout, state_js=AI_STUDIO_STATE_JS)
     if state.get("login_required"):
         return {"ok": False, "error": "logged_out", "source": "aistudio",
@@ -2891,6 +2937,8 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "api_key_status": "no_api_key_selected",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": sent_state.get("url")}
+    if progress is not None:
+        progress["sent"] = True
 
     reply, reply_err, final_state = await _wait_reply(
         cdp, baseline_responses, wait, state_js=AI_STUDIO_STATE_JS)
@@ -2927,9 +2975,10 @@ def _detect_aistudio_error(reply: str | None) -> str | None:
     text = " ".join((reply or "").split()).strip()
     if not text:
         return None
-    if re.match(r"^error\b", text, re.IGNORECASE):
-        return text[:240]
     err_patterns = (
+        # Error-shaped openings only: a review may well start with "Error handling is missing".
+        r"^error\s*(?:[:!.(\[]|\d|$)",
+        r"^(?:an?\s+)?(?:\w+\s+)?error\s+(?:has\s+)?occurred",
         r"권한이 거부되었습니다",
         r"permission\s+denied",
         r"failed to generate content",
@@ -2961,12 +3010,22 @@ def _is_cacheable_result(result) -> bool:
     return True
 
 
-def _is_sent_timeout_result(result) -> bool:
-    if not isinstance(result, dict):
-        return False
-    if not result.get("sent"):
-        return False
-    return result.get("error") in ("timeout", "deep_research_plan_timeout")
+def _no_resend_reason(result) -> str | None:
+    """Why a failed result must not be sent again to another source or profile (None = it may).
+    source=both nests one result per source. An AI Studio error reply is a finished failure, so
+    falling back from it is intended."""
+    if not isinstance(result, dict) or result.get("ok"):
+        return None
+    if result.get("source") == "both":
+        return _no_resend_reason(result.get("aistudio")) or _no_resend_reason(result.get("web"))
+    error = result.get("error")
+    if error in ("no_images_found", "image_save_failed"):
+        return "image_request_sent_no_duplicate"
+    if not result.get("sent") or error == "aistudio_model_error":
+        return None
+    if error in ("timeout", "deep_research_plan_timeout"):
+        return "sent_timeout_no_duplicate"
+    return "sent_no_duplicate"
 
 
 def _aistudio_reply_error_payload(err_detail: str, conv_url, selected_model, model_fallback, thinking_level, model) -> dict:
@@ -3097,6 +3156,9 @@ def login_close(profile_dir: Path | None = None, profile: str | None = None) -> 
         deadline = time.time() + 8
         while time.time() < deadline and _live_port(profile_dir) is not None:
             time.sleep(0.2)
+        if _live_port(profile_dir) is not None:
+            return {"ok": False, "error": "close_timeout",
+                    "detail": "the login browser is still running; close its window by hand"}
         return {"ok": True, "closed": True}
     finally:
         lock.close()
@@ -3280,11 +3342,12 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
             result.update({"source": "auto", "used_source": "aistudio",
                            "fallback_triggered": False})
             return result
-        if _is_sent_timeout_result(primary):
+        no_resend = _no_resend_reason(primary)
+        if no_resend:
             result = dict(primary)
             result.update({"source": "auto", "used_source": "aistudio",
                            "fallback_triggered": False,
-                           "fallback_skipped_reason": "sent_timeout_no_duplicate"})
+                           "fallback_skipped_reason": no_resend})
             return result
         reason = _result_reason(primary)
         fallback = await single(
@@ -3368,9 +3431,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
 
     reason_for_fallback = None
     last_result = None
-    last_profile_dir = None
     for idx, (alias, pdir) in enumerate(targets):
-        last_profile_dir = pdir
         if save_images is None and not force and dedupe_window > 0:
             action, payload, history, cache_mtime = _dedupe_decision(
                 pdir, prompt_sha256, mode, source, system_sha256, model_key, dedupe_window)
@@ -3447,6 +3508,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     entry = {"ok": False, "reply_cache": REPLY_CACHE_SKIPPED,
                              "request_id": result["request_id"]}
                     reply_cache = REPLY_CACHE_SKIPPED
+                _prune_reply_cache(cache_file.parent, dedupe_window)
                 try:
                     _write_private_json(cache_file, entry)
                 except Exception:
@@ -3460,34 +3522,45 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     model=model, system_sha256=system_sha256, reply_cache=reply_cache)):
                 _add_record_warning(result, "audit_log_failed")
             return result
-        if _is_sent_timeout_result(result):
-            result["fallback_skipped_reason"] = "sent_timeout_no_duplicate"
-            last_result = result
-            break
-        if result.get("error") in ("no_images_found", "image_save_failed"):
-            result["fallback_skipped_reason"] = "image_request_sent_no_duplicate"
-            last_result = result
-            break
-        reason_for_fallback = _result_reason(result)
-        last_result = result
-    if last_result is None:
-        return {"ok": False, "error": "no_profile", **shield}
-    if last_profile_dir is not None:
-        if not _append_audit(last_profile_dir, _audit_record(
+        no_resend = _no_resend_reason(result)
+        if no_resend:
+            result["fallback_skipped_reason"] = no_resend
+        # Every profile that was tried gets its own record, not only the last one.
+        if not _append_audit(pdir, _audit_record(
                 prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                 source=source, mode=mode, profile=primary_profile,
-                result=last_result, secrets_masked=secrets_masked, deduped=False,
+                result=result, secrets_masked=secrets_masked, deduped=False,
                 model=model, system_sha256=system_sha256)):
-            _add_record_warning(last_result, "audit_log_failed")
+            _add_record_warning(result, "audit_log_failed")
+        last_result = result
+        if no_resend:
+            break
+        reason_for_fallback = _result_reason(result)
+    if last_result is None:
+        return {"ok": False, "error": "no_profile", **shield}
     return last_result
 
 
-async def _run_single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
+async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict:
+    """One send to one source. An unexpected exception becomes a normal failure, so fallback and
+    the audit log still work and a prompt that was already sent is reported as sent."""
+    progress: dict = {}
+    try:
+        return await _single_review(prompt, source=source, progress=progress, **kwargs)
+    except Exception as exc:
+        result = {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
+        if progress.get("sent"):
+            result["sent"] = True
+        return result
+
+
+async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
                               profile_dir: Path | None = None, source: str = "web",
                               system_instruction: str | None = None,
                               mode: str = "standard", save_images=None,
                               require_images: bool = False, temp_chat: bool = True,
-                              no_sandbox: bool = False) -> dict:
+                              no_sandbox: bool = False, progress: dict | None = None) -> dict:
+    progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty"}
@@ -3525,7 +3598,7 @@ async def _run_single_review(prompt: str, model: str = DEFAULT_MODEL, wait: floa
             async with _cdp_session(ws_url) as cdp:
                 return await _review_aistudio_page(
                     cdp, prompt, model, wait, LOAD_WAIT if launched else 25,
-                    system_instruction=system_instruction)
+                    system_instruction=system_instruction, progress=progress)
 
         # Context isolation: never reuse an existing tab; always create a new one at /app.
         ws_url, target_id = await _new_target(port, GEMINI_APP_URL)
@@ -3625,6 +3698,8 @@ async def _run_single_review(prompt: str, model: str = DEFAULT_MODEL, wait: floa
                 return {"ok": False, "error": sent_err, "detail": detail,
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         "url": sent_state.get("url"), **temp_meta}
+
+            progress["sent"] = True
 
             image_metas: list = []
             if mode == "deep-research":

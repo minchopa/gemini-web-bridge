@@ -32,7 +32,7 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 2. 실패하면 같은 프로필의 Gemini 웹(공홈)
 3. 그래도 실패하면 `sub1` 프로필에서 1~2를 다시
 
-이미 전송된 뒤의 타임아웃(`sent_timeout_no_duplicate`)이나 이미지 요청 실패처럼 다시 보내면 중복 전송이 되는 경우에는 폴백하지 않고 그대로 보고합니다. AI Studio에 유료 API 키가 선택되어 있으면 `paid_api_key_selected`로 전송을 막습니다.
+이미 전송된 뒤의 타임아웃(`sent_timeout_no_duplicate`)이나 그 밖의 실패(`sent_no_duplicate`), 이미지 요청 실패처럼 다시 보내면 중복 전송이 되는 경우에는 폴백하지 않고 그대로 보고합니다. AI Studio에 유료 API 키가 선택되어 있으면 `paid_api_key_selected`로 전송을 막습니다.
 
 ### 공홈 임시채팅 기본화
 
