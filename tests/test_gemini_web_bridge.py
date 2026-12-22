@@ -18,6 +18,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest import mock
 
@@ -1352,6 +1353,7 @@ AUDIT_FIELDS = {
     "timestamp", "prompt_sha256", "prompt_len", "system_instruction_sha256", "source", "used_source", "mode",
     "model", "profile", "used_profile", "selected_model", "ok", "error", "fallback_triggered",
     "secrets_masked", "conversation_url", "deduped", "request_id", "reply_cache",
+    "fallback_reason", "reply_len", "timings", "fallback_timings",
 }
 
 
@@ -4126,6 +4128,254 @@ class TestStopOnWindows(BridgeTestCase):
                     mock.patch.object(g.subprocess, "run") as run:
                 asyncio.run(g._stop_running_browser(profile, None, {"guid": "live", "pid": 4321}))
             self.assertEqual(run.call_count, killed)
+
+
+class _DomBuilder(HTMLParser):
+    """HTML to nested lists, for the tiny DOM below."""
+    VOID = {"br", "hr", "img", "input"}
+
+    def __init__(self, html):
+        super().__init__()
+        self.root = ["div", {}, []]
+        self.stack = [self.root]
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        node = [tag, {k: v or "" for k, v in attrs}, []]
+        self.stack[-1][2].append(node)
+        if tag not in self.VOID:
+            self.stack.append(node)
+
+    def handle_endtag(self, tag):
+        if tag not in self.VOID:
+            self.stack.pop()
+
+    def handle_data(self, data):
+        self.stack[-1][2].append(data)
+
+
+NODE_DOM = r"""
+const build = (n, parent) => {
+  if (typeof n === 'string') return {nodeType: 3, textContent: n, childNodes: []};
+  const cls = (n[1]['class'] || '').split(' ');
+  const el = {nodeType: 1, tagName: n[0].toUpperCase(), parent, classList: {contains: c => cls.includes(c)},
+    getAttribute: a => n[1][a] ?? null, getBoundingClientRect: () => ({width: 9, height: 9}),
+    closest: sel => { for (let e = el; e; e = e.parent)
+      if (sel.split(', ').includes(e.tagName.toLowerCase())) return e; return null; }};
+  el.childNodes = n[2].map(c => build(c, el));
+  Object.defineProperty(el, 'textContent', {get: () => el.childNodes.map(c => c.textContent).join('')});
+  Object.defineProperty(el, 'innerText', {get: () => el.textContent});
+  return el;
+};
+const all = (el, tag) => el.childNodes.flatMap(c => c.nodeType !== 1 ? []
+  : [...(c.tagName === tag ? [c] : []), ...all(c, tag)]);
+globalThis.getComputedStyle = () => ({visibility: 'visible', display: 'block', opacity: '1'});
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPageScripts(BridgeTestCase):
+    """The helpers that read the page, run in node on markup taken from the live sites."""
+
+    def node(self, html, expr):
+        tree = json.dumps(_DomBuilder(html).root)
+        script = (NODE_DOM + g.JS_HELPERS + f"const root = build({tree}, null);"
+                  "globalThis.document = {querySelectorAll: sel => all(root, sel.toUpperCase())};"
+                  f"console.log(JSON.stringify({expr}));")
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    FOOTER = ('<div class="actions-container"><button>edit</button></div>'
+              '<span class="turn-action-strip-feedback"><button>thumb_up</button></span>'
+              '<span class="turn-action-strip-meta"><span>6:13 PM</span><span>·</span><span>26.1s</span></span>')
+
+    def turn(self, body):
+        return self.node(f'<div class="turn-content"><ms-text-chunk>{body}</ms-text-chunk></div>{self.FOOTER}',
+                         "__turnMarkdown(root)")
+
+    def test_reply_keeps_its_line_breaks_and_loses_the_footer(self):
+        text = self.turn(
+            "<p><ms-cmark-node><span>판정: 통과</span></ms-cmark-node></p><h2><span>목록</span></h2>"
+            "<ul><ms-cmark-node><li><p>하나 <strong>굵게</strong></p></li><li><p>둘 <code>a|b</code></p>"
+            "<ol><li><p>안쪽</p></li></ol></li></ms-cmark-node></ul>"
+            "<ms-code-block><mat-expansion-panel-header><mat-panel-title><span class='material-symbols-outlined'>code"
+            "</span> Python</mat-panel-title><button>download</button></mat-expansion-panel-header>"
+            "<pre><code><span>def</span> f(x):\n    if x:\n\n\n        return 1\n</code></pre></ms-code-block>"
+            "<table><tr><td>가</td><td>나</td></tr><tr><td>1</td><td>x|y</td></tr></table><p>끝</p>")
+        self.assertEqual(text, "판정: 통과\n\n## 목록\n\n- 하나 **굵게**\n- 둘 `a|b`\n  1. 안쪽\n\n"
+                               "```python\ndef f(x):\n    if x:\n\n\n        return 1\n```\n\n"
+                               "| 가 | 나 |\n| --- | --- |\n| 1 | x\\|y |\n\n끝")
+
+    def test_a_turn_that_only_thinks_has_no_answer_text(self):
+        for body in ('<div class="initial-working-trace">Thinking…</div>',
+                     '<div class="turn-stream-status is-active"><span>Still running · 1m 50s</span></div>',
+                     '<div class="author-label">Model <span>PM 6:13</span></div><ms-agent-activity-steps>'
+                     '<button class="steps-header">Checking stop conditions</button></ms-agent-activity-steps>'):
+            with self.subTest(body=body[:30]):
+                self.assertEqual(self.turn(body), "")
+
+    def test_error_text_in_a_turn_is_kept(self):
+        self.assertEqual(self.turn("<div>An internal error has occurred.</div>"), "An internal error has occurred.")
+
+    def test_only_a_real_stop_button_means_generating(self):
+        cases = [("<ms-prompt-box><button>progress_activity Stop</button></ms-prompt-box>", True),
+                 ("<div><button aria-label='대답 생성 중지'></button></div>", True),
+                 ("<ms-chat-turn><button>Checking stop conditions</button></ms-chat-turn>", False),
+                 ("<model-response><button>Stop research</button></model-response>", True),
+                 ("<div><button aria-label='임시 채팅 사용 중지'></button></div>", False)]
+        for html, expected in cases:
+            with self.subTest(html=html):
+                self.assertIs(self.node(html, "__stopVisible()"), expected)
+
+
+class TestLongPrompts(BridgeTestCase):
+    """Typing 85,000 characters took over 20 s and 2.5 GB in AI Studio, which got Chromium killed."""
+
+    class Page:
+        def __init__(self, answer):
+            self.answer, self.scripts, self.calls = answer, [], []
+
+        async def js(self, expr):
+            self.scripts.append(expr)
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+        async def call(self, method, **params):
+            self.calls.append((method, params))
+
+    def test_prompt_is_pasted_and_typed_only_if_the_page_refuses(self):
+        text = "줄 1\n\t\"둘\" </script>\n" * 5000
+        page = self.Page(True)
+        asyncio.run(g._enter_prompt(page, text))
+        self.assertEqual(page.calls, [])
+        self.assertIn(json.dumps(text), page.scripts[0])
+        for answer in (False, None, RuntimeError("x")):
+            page = self.Page(answer)
+            asyncio.run(g._enter_prompt(page, text))
+            self.assertEqual(page.calls, [("Input.insertText", {"text": text})])
+
+    def test_send_waits_for_the_button_to_be_enabled(self):
+        page = self.Page(None)
+        answers = iter([False, False, True])
+
+        async def js(_expr):
+            return next(answers)
+        page.js = js
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            self.assertTrue(asyncio.run(g._click_send(page, "x")))
+            page = self.Page(False)
+            self.assertFalse(asyncio.run(g._click_send(page, "x")))
+
+    def test_browser_killed_while_typing_is_reported_as_the_memory_limit(self):
+        _tmp, profile = make_profile()
+        proc = FakeProc()
+        proc._gemini_browser = {"unit": "x.scope", "memory_limit": "applied", "memory_max_mb": 2500}
+        polls = []
+
+        def poll():  # the process is only seen to exit a moment after the connection dropped
+            polls.append(1)
+            return -9 if len(polls) > 3 else None
+        proc.poll = poll
+
+        @contextlib.asynccontextmanager
+        async def dropped(_url):
+            raise RuntimeError("no close frame received or sent")
+            yield
+
+        async def port(*_a, **_k):
+            return 9333
+
+        async def tab(*_a):
+            return "ws", "tab"
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_launch", port), \
+                mock.patch.object(g, "_register_browser"), \
+                mock.patch.object(g, "_new_target", tab), \
+                mock.patch.object(g, "_release_browser", _no_sleep), \
+                mock.patch.object(g, "_cdp_session", dropped), \
+                mock.patch.object(g, "_scope_hit_memory_limit", return_value=True):
+            result = asyncio.run(g._run_single_review("x", source="aistudio", profile_dir=profile))
+        self.assertEqual(result["error"], "browser_memory_limit")
+        self.assertIn("page", result["timings"])
+
+
+class TestReplyCompletion(BridgeTestCase):
+    def wait(self, states, wait=60.0, step=1.0):
+        """Run _wait_reply on a scripted page with a clock that moves one step per poll."""
+        now = [1000.0]
+
+        async def sleep(_s):
+            now[0] += step
+        cdp = FakeCdp(states=states)
+        with mock.patch.object(g.asyncio, "sleep", sleep), mock.patch.object(g.time, "time", lambda: now[0]):
+            text, error, last = asyncio.run(g._wait_reply(cdp, 0, wait))
+        return text, error, last, now[0] - 1000.0
+
+    @staticmethod
+    def page(text="", stop=False, done=False):
+        return fresh_state(response_count=1, last_response=text, stop_visible=stop, reply_finished=done)
+
+    def test_last_lines_drawn_after_the_stop_button_left_are_not_cut_off(self):
+        states = [self.page("앞", stop=True), self.page("앞부분", done=True), self.page("앞부분", done=True),
+                  self.page("앞부분과 끝", done=True)]
+        text, error, _, took = self.wait(states)
+        self.assertEqual((text, error, took), ("앞부분과 끝", None, 6.0))
+
+    def test_without_the_end_marker_it_waits_longer(self):
+        pause = [self.page("앞부분")] * 5
+        text, error, _, _ = self.wait([self.page("앞", stop=True), *pause, self.page("앞부분 끝")])
+        self.assertEqual((text, error), ("앞부분 끝", None))
+
+    def test_generation_that_ends_without_text_fails_early_and_may_fall_back(self):
+        text, error, _, took = self.wait([self.page(stop=True), self.page()], wait=400)
+        self.assertEqual((text, error), (None, "empty_reply"))
+        self.assertLess(took, 30)
+        self.assertIsNone(g._no_resend_reason({"ok": False, "sent": True, "error": error, "source": "aistudio"}))
+        self.assertEqual(g._no_resend_reason({"ok": False, "sent": True, "error": error, "source": "web"}),
+                         "sent_no_duplicate")
+
+    def test_nothing_generated_yet_is_not_an_empty_reply(self):
+        self.assertEqual(self.wait([self.page()], wait=50)[1], "timeout")
+
+    def test_timeout_reports_what_was_on_screen(self):
+        _, error, last, _ = self.wait([self.page("쓰는 중", stop=True)], wait=5)
+        self.assertEqual(error, "timeout")
+        self.assertEqual(g._partial_reply(last, 0), {"still_generating": True, "partial_reply": "쓰는 중"})
+        self.assertEqual(g._partial_reply({}, 0), {"still_generating": False})
+        self.assertFalse(g._is_cacheable_result({"ok": False, "error": error, "partial_reply": "쓰는 중"}))
+
+    def test_a_page_that_is_generating_gets_longer_to_show_the_prompt(self):
+        now = [0.0]
+
+        async def sleep(_s):
+            now[0] += 1.0
+
+        async def js(_expr):
+            return fresh_state(user_turns=int(now[0] > 30), stop_visible=stop)
+        for stop, expected in ((True, None), (False, "send_unconfirmed")):
+            now[0] = 0.0
+            with mock.patch.object(g.asyncio, "sleep", sleep), mock.patch.object(g.time, "time", lambda: now[0]):
+                self.assertEqual(asyncio.run(g._wait_sent(mock.Mock(js=js), "x", 0))[1], expected)
+
+
+class TestTimings(BridgeTestCase):
+    def test_time_after_the_last_finished_stage_belongs_to_the_next_one(self):
+        with mock.patch.object(g.time, "monotonic", return_value=30.0):
+            timings = g._stage_timings({"stages": [("browser", 1.0), ("page", 4.0), ("setup", 6.0)]}, 0.0)
+        self.assertEqual(timings, {"browser": 1.0, "page": 3.0, "setup": 2.0, "input": 24.0, "total": 30.0})
+
+    def test_audit_record_tells_why_it_fell_back(self):
+        record = g._audit_record(
+            prompt_sha256="0" * 64, prompt_len=1, source="auto", mode="standard", profile="default",
+            result={"ok": True, "reply": "답변", "fallback_triggered": True, "fallback_reason": "busy",
+                    "timings": {"total": 2.0}, "fallback_timings": {"total": 1.0}},
+            secrets_masked=0, deduped=False, model="m")
+        self.assertEqual((record["fallback_reason"], record["reply_len"], record["timings"], record["fallback_timings"]),
+                         ("busy", 2, {"total": 2.0}, {"total": 1.0}))
+        self.assertNotIn("답변", json.dumps(record, ensure_ascii=False))
 
 
 class ReliabilityTests(unittest.TestCase):

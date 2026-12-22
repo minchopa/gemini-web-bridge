@@ -1321,15 +1321,96 @@ const __collectModelOptions = () => {
   }
   return out;
 };
+// Only a button that stops generation counts. Buttons inside an AI Studio turn carry the model's own
+// words (a thought titled "Checking stop conditions"), and Gemini's temporary chat switch says "중지"
+// too. model-response is not excluded: Deep Research may keep its stop button there.
+const __notStopScope = 'ms-chat-turn, ms-run-settings, bard-sidenav, nav';
 const __stopVisible = () => {
   const re = /(stop|중지|멈춤|생성 중지|응답 중지|생각 중지)/i;
   for (const el of document.querySelectorAll('button')) {
-    if (!__visible(el)) continue;
+    if (!__visible(el) || el.closest(__notStopScope)) continue;
     const t = [el.getAttribute('aria-label') || '', el.getAttribute('mattooltip') || '', el.innerText || '']
       .join(' ').trim();
-    if (t && re.test(t)) return true;
+    if (t && re.test(t) && !/(임시|temporary)/i.test(t)) return true;
   }
   return false;
+};
+// An AI Studio turn as Markdown, read from the elements themselves: innerText of a detached copy has
+// no line breaks at all. Thoughts, buttons, the "Model 6:13 PM" label and the "6:13 PM · 26.1s"
+// footer (or "Still running · 1m 02s") are not part of the answer.
+const __turnJunkTags = new Set(['MS-THOUGHT-CHUNK', 'MS-THOUGHT', 'MS-AGENT-ACTIVITY-STEPS',
+  'MS-CHAT-TURN-OPTIONS', 'MAT-EXPANSION-PANEL-HEADER', 'MAT-MENU', 'MAT-ICON', 'BUTTON', 'SCRIPT', 'STYLE', 'SVG']);
+const __turnJunkClasses = ['thought-container', 'thinking-block', 'initial-working-trace', 'author-label',
+  'turn-action-strip-divider', 'turn-action-strip-feedback', 'turn-action-strip-meta', 'turn-stream-status', 'actions-container',
+  'material-symbols-outlined', 'katex-html'];
+const __turnMarkdown = (turn) => {
+  const tag = (n) => (n.tagName || '').toUpperCase();
+  const junk = (n) => __turnJunkTags.has(tag(n)) || __turnJunkClasses.some(c => n.classList.contains(c));
+  const find = (n, want) => {
+    if (want(n)) return n;
+    for (const c of n.childNodes) if (c.nodeType === 1) { const hit = find(c, want); if (hit) return hit; }
+    return null;
+  };
+  const collect = (n, want, out) => {
+    for (const c of n.childNodes) if (c.nodeType === 1) { if (want(c)) out.push(c); else collect(c, want, out); }
+    return out;
+  };
+  const kids = (n) => [...n.childNodes].map(walk).join('');
+  const block = (text) => { const t = text.replace(/^\n+|\s+$/g, ''); return t ? '\n\n' + t + '\n\n' : ''; };
+  const indent = (text, first, rest) => text.split('\n').map((l, i) => i ? (l ? rest + l : l) : first + l).join('\n');
+  const list = (n) => {
+    const ordered = tag(n) === 'OL';
+    let number = Number(n.getAttribute('start') || 1);
+    const items = collect(n, c => tag(c) === 'LI', []).map(li => {
+      const mark = ordered ? (number++) + '. ' : '- ';
+      const text = kids(li).trim().replace(/\n{2,}(?=\s*(?:[-]|\d+\.) )/g, '\n');
+      return indent(text, mark, ' '.repeat(mark.length));
+    });
+    return block(items.join('\n'));
+  };
+  const table = (n) => {
+    const rows = collect(n, c => tag(c) === 'TR', []).map(tr =>
+      collect(tr, c => /^T[DH]$/.test(tag(c)), []).map(c => kids(c).trim().replace(/\s*\n\s*/g, ' ').replace(/\|/g, '\\|')));
+    if (!rows.length) return '';
+    const line = (cells) => '| ' + cells.join(' | ') + ' |';
+    return block([line(rows[0]), line(rows[0].map(() => '---')), ...rows.slice(1).map(line)].join('\n'));
+  };
+  const code = (n) => {
+    const pre = find(n, c => tag(c) === 'PRE');
+    if (!pre) return kids(n);
+    const title = find(n, c => tag(c) === 'MAT-PANEL-TITLE');
+    const words = title ? collect(title, c => c.classList.contains('material-symbols-outlined'), []) : [];
+    let lang = title ? title.textContent : '';
+    for (const w of words) lang = lang.replace(w.textContent, '');
+    lang = lang.trim().toLowerCase();
+    const body = pre.textContent.replace(/\n$/, '');
+    const fence = body.includes('```') ? '````' : '```';
+    return block(fence + (/^[\w+#.-]+$/.test(lang) ? lang : '') + '\n' + body + '\n' + fence);
+  };
+  const walk = (n) => {
+    if (n.nodeType === 3) return n.textContent.replace(/\s+/g, ' ');
+    if (n.nodeType !== 1) return '';
+    const t = tag(n);
+    if (t === 'MS-CODE-BLOCK' || t === 'PRE') return code(n);  // before junk: its header names the language
+    if (junk(n)) return '';
+    if (n.classList.contains('very-large-text-container')) return block(n.textContent);
+    if (t === 'BR') return '\n';
+    if (t === 'HR') return block('---');
+    if (t === 'UL' || t === 'OL') return list(n);
+    if (t === 'TABLE') return table(n);
+    if (/^H[1-6]$/.test(t)) return block('#'.repeat(Number(t[1])) + ' ' + kids(n).trim());
+    if (t === 'BLOCKQUOTE') return block(indent(kids(n).trim().replace(/\n{3,}/g, '\n\n'), '> ', '> '));
+    if (t === 'ANNOTATION') return '$' + n.textContent.trim() + '$';
+    if (t === 'SEMANTICS') { const a = find(n, c => tag(c) === 'ANNOTATION'); if (a) return walk(a); }
+    if (t === 'CODE') return '`' + n.textContent + '`';
+    if (t === 'STRONG' || t === 'B') { const x = kids(n); return x.trim() ? '**' + x.trim() + '**' : x; }
+    if (t === 'P' || t === 'DIV' || t === 'SECTION') return block(kids(n));
+    return kids(n);
+  };
+  // Tidy blank lines and stray spaces outside code fences only.
+  return walk(turn).split(/(^ *(`{3,})[^\n]*\n[\s\S]*?\n *\2(?=\n|$))/m).map((part, i) =>
+    i % 3 === 2 ? '' : i % 3 === 1 ? part : part.replace(/[ \t]+\n/g, '\n').replace(/\n +(?=\n)/g, '\n').replace(/\n{3,}/g, '\n\n')
+  ).join('').trim();
 };
 // Gemini web prepends a visually hidden heading ("Gemini의 응답" / "Gemini said") to every
 // model-response for screen readers; innerText includes it, so drop it from the start.
@@ -1442,6 +1523,7 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
     user_texts: userTexts.slice(-3),
     response_count: allResponses.length,
     last_response: allResponses.length ? allResponses[allResponses.length - 1] : '',
+    reply_finished: !!(responseEls.length && responseEls[responseEls.length - 1].querySelector('message-actions')),
     deep_research_report: drReport,
     deep_research_panel: !!drPanel,
     stop_visible: __stopVisible(),
@@ -1571,7 +1653,8 @@ AI_STUDIO_STATE_JS = "(() => {" + JS_HELPERS + r"""
   const userTurns = allTurns.filter(el => roleOf(el) === 'user');
   const modelTurns = allTurns.filter(el => roleOf(el) === 'model');
   const userTexts = userTurns.map(textOfTurn).filter(Boolean);
-  const modelTexts = modelTurns.map(textOfTurn).filter(Boolean);
+  const modelTexts = modelTurns.map(__turnMarkdown).filter(Boolean);
+  const lastTurn = modelTurns[modelTurns.length - 1];
 
   const mb = document.querySelector('button.model-selector-card');
   const model = mb ? textOf(mb).slice(0, 200) : '';
@@ -1609,6 +1692,7 @@ AI_STUDIO_STATE_JS = "(() => {" + JS_HELPERS + r"""
     user_texts: userTexts.slice(-3),
     response_count: modelTurns.length,
     last_response: modelTexts.length ? modelTexts[modelTexts.length - 1] : '',
+    reply_finished: !!(lastTurn && lastTurn.querySelector('.turn-action-strip-feedback, .response-feedback-button')),
     stop_visible: __stopVisible() || stopByBtn || loading,
     model,
     thinking_level: thinking,
@@ -2816,6 +2900,9 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "attachment_count": len(attachments),
         "attachments": [a.summary() for a in attachments],
     }
+    both = {name: result[name] for name in ("aistudio", "web") if isinstance(result.get(name), dict)}
+    timings = {name: part.get("timings") for name, part in both.items()} or result.get("timings")
+    replies = [part.get("reply") for part in both.values()] or [result.get("reply")]
     return {
         **attached,
         "timestamp": timestamp or _iso_now(),
@@ -2832,6 +2919,10 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "ok": bool(result.get("ok")),
         "error": result.get("error"),
         "fallback_triggered": bool(result.get("fallback_triggered")),
+        "fallback_reason": result.get("fallback_reason"),
+        "reply_len": sum(len(text) for text in replies if isinstance(text, str)),
+        "timings": None if deduped else timings,
+        "fallback_timings": None if deduped else result.get("fallback_timings"),
         "secrets_masked": int(secrets_masked or 0),
         "conversation_url": result.get("conversation_url"),
         "deduped": bool(deduped),
@@ -3471,6 +3562,54 @@ async def _wait_attached(cdp: Cdp, names) -> dict | None:
         await asyncio.sleep(0.5)
 
 
+# Put text into the focused prompt box in one step. Input.insertText types it line by line: 85,000
+# characters took AI Studio over 20 s and more than 2.5 GB, which got the browser killed. Returns
+# whether the box now holds exactly that text (white space aside).
+_PASTE_JS = r"""((text) => {
+  const el = document.activeElement;
+  if (!el || el === document.body) return false;
+  const plain = (s) => (s || '').replace(/\s+/g, '');
+  let read;
+  if (el.tagName === 'TEXTAREA') {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text);
+    el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'}));
+    read = () => el.value;
+  } else if (el.isContentEditable) {
+    getSelection().selectAllChildren(el);
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+    read = () => el.textContent;
+  } else {
+    return false;
+  }
+  return new Promise(done => setTimeout(() => done(plain(read()) === plain(text)), 50));
+})"""
+
+
+async def _enter_prompt(cdp: Cdp, text: str) -> None:
+    """Fill the focused prompt box; type the text the slow way if the page did not take it."""
+    try:
+        if await cdp.js(f"{_PASTE_JS}({json.dumps(text)})") is True:
+            return
+        await cdp.js("document.execCommand('selectAll')")  # replace whatever did arrive
+    except Exception:
+        pass
+    await cdp.call("Input.insertText", text=text)
+
+
+async def _click_send(cdp: Cdp, script: str) -> bool:
+    """Click the send button, waiting a few seconds for the page to enable it."""
+    for _ in range(20):
+        try:
+            if await cdp.js(script):
+                return True
+        except Exception:
+            return False
+        await asyncio.sleep(0.25)
+    return False
+
+
 async def _press_enter(cdp: Cdp) -> None:
     for kind in ("keyDown", "keyUp"):
         await cdp.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter",
@@ -3485,12 +3624,17 @@ async def _press_ctrl_enter(cdp: Cdp) -> None:
                        **({"text": "\r"} if kind == "keyDown" else {}))
 
 
+SENT_GRACE_S = 45.0
+
+
 async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: float = 15.0,
                      state_js: str = STATE_JS):
     deadline = time.time() + timeout
     snippet = " ".join(prompt.split())[:40]
     last: dict = {}
-    while time.time() < deadline:
+    # A page that is already generating did take the prompt; give it longer to show it, because
+    # giving up here makes the caller send the prompt somewhere else as well.
+    while time.time() < deadline + (SENT_GRACE_S if last.get("stop_visible") else 0):
         try:
             last = await cdp.js(state_js) or {}
         except Exception:
@@ -3507,36 +3651,74 @@ async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: flo
     return last, "send_unconfirmed"
 
 
+# A finished reply is one that stopped changing. The last lines can appear up to a second after the
+# stop button went away, so "not generating" alone is not enough. With the page's own end-of-reply
+# controls on screen a shorter quiet time will do.
+REPLY_POLL_S = 1.0
+QUIET_POLLS_FINISHED = 3
+QUIET_POLLS_UNMARKED = 6
+EMPTY_REPLY_S = 20.0
+
+
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
                       state_js: str = STATE_JS):
-    poll_s = POLL_S if poll_s is None else poll_s
+    poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
     deadline = time.time() + wait
     prev_text: str | None = None
     stable = 0
+    generated = False
+    idle_since: float | None = None
     last: dict = {}
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
         try:
-            last = await cdp.js(state_js) or {}
+            state = await cdp.js(state_js) or {}
         except Exception:
-            last = {}
+            state = {}
+        if not state:  # the page did not answer; keep what is known
+            prev_text, stable, idle_since = None, 0, None
+            continue
+        last = state
         if last.get("login_required"):
             return None, "logged_out", last
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
+        generated = generated or stop
         if text and not stop:
             if text == prev_text:
                 stable += 1
             else:
                 prev_text = text
                 stable = 1
-            if stable >= STABLE_POLLS:
+            if stable >= (QUIET_POLLS_FINISHED if last.get("reply_finished") else QUIET_POLLS_UNMARKED):
                 return text, None, last
         else:
             prev_text = None
             stable = 0
+        if text or stop or not generated:
+            idle_since = None
+        elif idle_since is None:
+            idle_since = time.time()
+        elif time.time() - idle_since >= EMPTY_REPLY_S:
+            return None, "empty_reply", last
     return None, "timeout", last
+
+
+def _no_reply_detail(error: str, wait: float) -> str:
+    if error == "empty_reply":
+        return "generation ended without any answer text"
+    return f"no stable reply within {wait:g}s"
+
+
+def _partial_reply(state: dict, baseline_responses: int) -> dict:
+    """What was on screen when the wait ran out. Never a complete answer; it may be cut off."""
+    fields = {"still_generating": bool(state.get("stop_visible"))}
+    if int(state.get("response_count") or 0) > baseline_responses:
+        text = strip_web_response_label(state.get("last_response") or "")
+        if text:
+            fields["partial_reply"] = text
+    return fields
 
 
 def _detect_image_format(data: bytes) -> tuple[str, str] | None:
@@ -3777,6 +3959,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
             return {"ok": False, "error": "page_not_ready", "source": "aistudio",
                     "detail": "AI Studio input box did not appear", "url": state.get("url")}
 
+    _stage_done(progress, "page")
     api_key = await _check_ai_studio_api_key(cdp)
     if not is_no_api_key_selected(api_key):
         return {"ok": False, "error": "paid_api_key_selected", "source": "aistudio",
@@ -3804,8 +3987,10 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         return {"ok": False, "error": "input_missing", "source": "aistudio",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level}
-    await cdp.call("Input.insertText", text=prompt)
+    _stage_done(progress, "setup")
+    await _enter_prompt(cdp, prompt)
     await asyncio.sleep(0.5)
+    _stage_done(progress, "input")
 
     api_key = await _check_ai_studio_api_key(cdp)
     if not is_no_api_key_selected(api_key):
@@ -3815,11 +4000,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": state.get("url")}
 
-    try:
-        clicked_send = await cdp.js(AI_STUDIO_SEND_JS)
-    except Exception:
-        clicked_send = False
-    if not clicked_send:
+    if not await _click_send(cdp, AI_STUDIO_SEND_JS):
         await _press_ctrl_enter(cdp)
 
     before_user_turns = int(state.get("user_turns") or 0)
@@ -3834,17 +4015,20 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "thinking_level": thinking_level, "url": sent_state.get("url")}
     if progress is not None:
         progress["sent"] = True
+    _stage_done(progress, "send")
 
     reply, reply_err, final_state = await _wait_reply(
         cdp, baseline_responses, wait, state_js=AI_STUDIO_STATE_JS)
+    if not reply_err:
+        _stage_done(progress, "reply")
     conv_url = final_state.get("url") or sent_state.get("url")
     if reply_err:
         if reply_err == "logged_out":
             detail = "session expired or login required during the reply"
         else:
-            detail = f"no stable reply within {wait:g}s"
+            detail = _no_reply_detail(reply_err, wait)
         return {"ok": False, "error": reply_err, "source": "aistudio", "detail": detail,
-                "sent": True, "conversation_url": conv_url,
+                "sent": True, **_partial_reply(final_state, baseline_responses), "conversation_url": conv_url,
                 "api_key_status": "no_api_key_selected",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "requested_model": model}
@@ -3920,6 +4104,8 @@ def _no_resend_reason(result) -> str | None:
         return "interrupted"
     if not result.get("sent") or error == "aistudio_model_error":
         return None
+    if error == "empty_reply" and result.get("source") == "aistudio":
+        return None  # finished, with nothing to show for it
     if error in ("timeout", "deep_research_plan_timeout"):
         return "sent_timeout_no_duplicate"
     return "sent_no_duplicate"
@@ -4270,6 +4456,10 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         result = dict(fallback)
         result.update({"source": "auto", "used_source": "web",
                        "fallback_triggered": True, "fallback_reason": reason})
+        if primary.get("detail"):
+            result["fallback_detail"] = str(primary["detail"])[:300]
+        if primary.get("timings"):
+            result["fallback_timings"] = primary["timings"]
         return result
     return await single(
         source, system_instruction=system_instruction, mode=mode,
@@ -4394,6 +4584,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     result["profile_fallback_triggered"] = False
                     result.pop("profile_fallback_reason", None)
                 result["deduped"] = True
+                result.pop("timings", None)  # of the original call
+                result.pop("fallback_timings", None)
                 result["original_timestamp"] = history.get("timestamp")
                 result.update(shield)
                 if not _append_audit(pdir, _audit_record(
@@ -4475,12 +4667,35 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
 
 BROWSER_WATCH_S = 1.0
 
+STAGES = ("browser", "page", "setup", "input", "send", "reply", "close")
+
+
+def _stage_done(progress: dict | None, stage: str) -> None:
+    if progress is not None:
+        progress.setdefault("stages", []).append((stage, time.monotonic()))
+
+
+def _stage_timings(progress: dict, started: float) -> dict:
+    """Seconds spent per stage. In a failed call the time after the last finished stage belongs to
+    the one that failed."""
+    timings: dict = {}
+    previous = started
+    marks = progress.get("stages") or []
+    last = marks[-1][0] if marks else None
+    marks = [*marks, (STAGES[STAGES.index(last) + 1] if last else STAGES[0], time.monotonic())]
+    for stage, at in marks:
+        timings[stage] = round(at - previous, 1)
+        previous = at
+    timings["total"] = round(previous - started, 1)
+    return timings
+
 
 async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict:
     """One send to one source. An unexpected exception becomes a normal failure, so fallback and
     the audit log still work and a prompt that was already sent is reported as sent. If the
     browser disappears (memory limit, crash) the call ends now instead of waiting for a reply."""
     progress: dict = {}
+    started = time.monotonic()
 
     async def guarded() -> dict:
         try:
@@ -4524,6 +4739,7 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
         return result
     if progress.get("sent") and not result.get("ok"):
         result["sent"] = True
+    result["timings"] = _stage_timings(progress, started)
     if info.get("memory_limit"):
         result["browser_memory_limit"] = info["memory_limit"]
         result["browser_memory_max_mb"] = info.get("memory_max_mb")
@@ -4577,6 +4793,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             if state is not None and state.get("pid"):
                 progress["browser"] = _RunningBrowser(state["pid"], state.get("start_time"), state)
                 progress["browser_info"] = state
+        _stage_done(progress, "browser")
 
         if source == "aistudio":
             # Context isolation: every AI Studio review opens a brand-new new_chat tab.
@@ -4609,6 +4826,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     return {"ok": False, "error": "page_not_ready",
                             "detail": "Gemini input box did not appear", "url": state.get("url")}
 
+            _stage_done(progress, "page")
             state, chat_err = await ensure_empty_new_chat(cdp, state)
             if chat_err:
                 detail = ("session expired or login required" if chat_err == "logged_out"
@@ -4674,13 +4892,11 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return {"ok": False, "error": "input_missing",
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         **temp_meta}
-            await cdp.call("Input.insertText", text=prompt)
+            _stage_done(progress, "setup")
+            await _enter_prompt(cdp, prompt)
             await asyncio.sleep(0.5)
-            try:
-                clicked_send = await cdp.js(CLICK_SEND_JS)
-            except Exception:
-                clicked_send = False
-            if not clicked_send:
+            _stage_done(progress, "input")
+            if not await _click_send(cdp, CLICK_SEND_JS):
                 await _press_enter(cdp)
 
             before_user_turns = int(state.get("user_turns") or 0)
@@ -4694,6 +4910,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         "url": sent_state.get("url"), **temp_meta}
 
             progress["sent"] = True
+            _stage_done(progress, "send")
 
             image_metas: list = []
             if mode == "deep-research":
@@ -4704,6 +4921,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     cdp, baseline_responses, wait)
             else:
                 reply, reply_err, final_state = await _wait_reply(cdp, baseline_responses, wait)
+            if not reply_err:
+                _stage_done(progress, "reply")
             if isinstance(reply, str):
                 reply = strip_web_response_label(reply)
             conv_url = final_state.get("url") or sent_state.get("url")
@@ -4717,9 +4936,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 elif reply_err == "deep_research_plan_timeout":
                     detail = f"Deep Research plan did not offer a Start research button within {wait:g}s"
                 else:
-                    detail = f"no stable reply within {wait:g}s"
+                    detail = _no_reply_detail(reply_err, wait)
                 return {"ok": False, "error": reply_err, "detail": detail,
-                        "sent": True, "source": "web", "mode": mode,
+                        "sent": True, **_partial_reply(final_state, baseline_responses), "source": "web", "mode": mode,
                         "conversation_url": conv_url,
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         "requested_model": model, **temp_meta}
@@ -4753,6 +4972,13 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                                         else f"no generated image was produced within {wait:g}s")
             return result
     finally:
+        if isinstance(sys.exc_info()[1], Exception):
+            # The connection drops a moment before a killed browser counts as exited; without this
+            # the memory limit is reported as a nameless bridge_failed.
+            for _ in range(20):
+                if progress.get("browser") is None or _proc_exited(progress["browser"]):
+                    break
+                await asyncio.sleep(0.1)
         try:
             # Read before closing it: did the browser go away on its own?
             progress["browser_exited"] = _proc_exited(progress.pop("browser", None))
