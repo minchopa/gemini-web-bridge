@@ -2917,9 +2917,9 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "used_profile": result.get("used_profile") or result.get("profile") or profile,
         "selected_model": result.get("selected_model"),
         "ok": bool(result.get("ok")),
-        "error": result.get("error"),
+        "error": _safe_error_code(result.get("error")),
         "fallback_triggered": bool(result.get("fallback_triggered")),
-        "fallback_reason": result.get("fallback_reason"),
+        "fallback_reason": _safe_error_code(result.get("fallback_reason")),
         "reply_len": sum(len(text) for text in replies if isinstance(text, str)),
         "timings": None if deduped else timings,
         "fallback_timings": None if deduped else result.get("fallback_timings"),
@@ -3562,40 +3562,73 @@ async def _wait_attached(cdp: Cdp, names) -> dict | None:
         await asyncio.sleep(0.5)
 
 
-# Put text into the focused prompt box in one step. Input.insertText types it line by line: 85,000
-# characters took AI Studio over 20 s and more than 2.5 GB, which got the browser killed. Returns
-# whether the box now holds exactly that text (white space aside).
-_PASTE_JS = r"""((text) => {
-  const el = document.activeElement;
-  if (!el || el === document.body) return false;
-  const plain = (s) => (s || '').replace(/\s+/g, '');
-  let read;
-  if (el.tagName === 'TEXTAREA') {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, text);
+# Work on the prompt box, looked up again for every step. "paste" puts the text in at once:
+# Input.insertText types it line by line, and 85,000 characters took AI Studio over 20 s and more than
+# 2.5 GB, which got the browser killed. "paste" and "check" tell whether the box holds exactly that
+# text; only the kind of line break may differ. "clear" tells whether the box is empty afterwards.
+_PROMPT_BOX_JS = r"""
+const __promptBox = async (action, aiStudio, text) => {
+  const visible = (sel) => [...document.querySelectorAll(sel)].find(__visible);
+  const el = aiStudio
+    ? visible('textarea[aria-label="Enter a prompt"]') || visible('textarea[aria-label]') : __findInput();
+  if (!el) return false;
+  const area = el.tagName === 'TEXTAREA';
+  if (!area && !el.isContentEditable) return false;
+  const lines = (s) => s.replace(/\r\n?/g, '\n');
+  // Gemini's editor keeps one <p> per line.
+  const read = () => area ? el.value
+    : el.children.length && [...el.childNodes].every(n => n.tagName === 'P')
+      ? [...el.children].map(p => p.textContent).join('\n') : el.innerText;
+  const set = (value) => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, value);
     el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'}));
-    read = () => el.value;
-  } else if (el.isContentEditable) {
-    getSelection().selectAllChildren(el);
-    const data = new DataTransfer();
-    data.setData('text/plain', text);
-    el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
-    read = () => el.textContent;
-  } else {
-    return false;
+  };
+  if (action !== 'check') {
+    el.focus();
+    if (area) {
+      set(action === 'paste' ? text : '');
+    } else {
+      getSelection().selectAllChildren(el);
+      document.execCommand('delete');
+      if (action === 'paste') {
+        // Not a paste event: the editor turns pasted "- x" and "1. x" lines into lists and drops the
+        // marks and the last line break. It takes over paragraphs that appear in its box as they are.
+        el.replaceChildren(...lines(text).split('\n').map(line => {
+          const p = document.createElement('p');
+          p.append(line || document.createElement('br'));
+          return p;
+        }));
+        el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'}));
+      }
+    }
+    await new Promise(done => setTimeout(done, 50));
   }
-  return new Promise(done => setTimeout(() => done(plain(read()) === plain(text)), 50));
-})"""
+  return lines(read()) === (action === 'clear' ? '' : lines(text));
+};
+"""
 
 
-async def _enter_prompt(cdp: Cdp, text: str) -> None:
-    """Fill the focused prompt box; type the text the slow way if the page did not take it."""
+async def _prompt_box(cdp: Cdp, action: str, ai_studio: bool, text: str = "") -> bool:
+    call = f"return __promptBox({json.dumps(action)}, {json.dumps(ai_studio)}, {json.dumps(text)});"
     try:
-        if await cdp.js(f"{_PASTE_JS}({json.dumps(text)})") is True:
-            return
-        await cdp.js("document.execCommand('selectAll')")  # replace whatever did arrive
+        return await cdp.js("(() => {" + JS_HELPERS + _PROMPT_BOX_JS + call + "})()") is True
     except Exception:
-        pass
+        return False
+
+
+async def _enter_prompt(cdp: Cdp, text: str, ai_studio: bool) -> bool:
+    """Fill the prompt box; type the text the slow way if the page did not take it exactly. A failed
+    first try may still have left text behind, so typing starts only from a box seen to be empty."""
+    if await _prompt_box(cdp, "paste", ai_studio, text):
+        return True
+    if not await _prompt_box(cdp, "clear", ai_studio):
+        return False
     await cdp.call("Input.insertText", text=text)
+    return await _prompt_box(cdp, "check", ai_studio, text)
+
+
+INPUT_MISMATCH = {"ok": False, "error": "input_mismatch",
+                  "detail": "the prompt box does not hold exactly the prompt; nothing was sent"}
 
 
 async def _click_send(cdp: Cdp, script: str) -> bool:
@@ -3657,7 +3690,7 @@ async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: flo
 REPLY_POLL_S = 1.0
 QUIET_POLLS_FINISHED = 3
 QUIET_POLLS_UNMARKED = 6
-EMPTY_REPLY_S = 20.0
+EMPTY_REPLY_S = 5.0
 
 
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
@@ -3666,8 +3699,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     deadline = time.time() + wait
     prev_text: str | None = None
     stable = 0
-    generated = False
-    idle_since: float | None = None
+    ended_since: float | None = None
     last: dict = {}
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
@@ -3676,7 +3708,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         except Exception:
             state = {}
         if not state:  # the page did not answer; keep what is known
-            prev_text, stable, idle_since = None, 0, None
+            prev_text, stable, ended_since = None, 0, None
             continue
         last = state
         if last.get("login_required"):
@@ -3684,7 +3716,6 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
-        generated = generated or stop
         if text and not stop:
             if text == prev_text:
                 stable += 1
@@ -3696,11 +3727,13 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         else:
             prev_text = None
             stable = 0
-        if text or stop or not generated:
-            idle_since = None
-        elif idle_since is None:
-            idle_since = time.time()
-        elif time.time() - idle_since >= EMPTY_REPLY_S:
+        # No text and no stop button does not prove the end: the answer may still come. Only the
+        # page's own end-of-reply controls do.
+        if text or stop or count <= baseline_responses or not last.get("reply_finished"):
+            ended_since = None
+        elif ended_since is None:
+            ended_since = time.time()
+        elif time.time() - ended_since >= EMPTY_REPLY_S:
             return None, "empty_reply", last
     return None, "timeout", last
 
@@ -3713,7 +3746,8 @@ def _no_reply_detail(error: str, wait: float) -> str:
 
 def _partial_reply(state: dict, baseline_responses: int) -> dict:
     """What was on screen when the wait ran out. Never a complete answer; it may be cut off."""
-    fields = {"still_generating": bool(state.get("stop_visible"))}
+    fields = {"still_generating": bool(state.get("stop_visible")),
+              "reply_ended": bool(state.get("reply_finished")) and not state.get("stop_visible")}
     if int(state.get("response_count") or 0) > baseline_responses:
         text = strip_web_response_label(state.get("last_response") or "")
         if text:
@@ -3988,7 +4022,10 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level}
     _stage_done(progress, "setup")
-    await _enter_prompt(cdp, prompt)
+    mismatch = {**INPUT_MISMATCH, "source": "aistudio", "selected_model": selected_model,
+                "model_fallback": bool(model_fallback), "thinking_level": thinking_level}
+    if not await _enter_prompt(cdp, prompt, True):
+        return mismatch
     await asyncio.sleep(0.5)
     _stage_done(progress, "input")
 
@@ -4000,6 +4037,8 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": state.get("url")}
 
+    if not await _prompt_box(cdp, "check", True, prompt):  # the page may have changed it since
+        return mismatch
     if not await _click_send(cdp, AI_STUDIO_SEND_JS):
         await _press_ctrl_enter(cdp)
 
@@ -4104,8 +4143,8 @@ def _no_resend_reason(result) -> str | None:
         return "interrupted"
     if not result.get("sent") or error == "aistudio_model_error":
         return None
-    if error == "empty_reply" and result.get("source") == "aistudio":
-        return None  # finished, with nothing to show for it
+    if error == "empty_reply" and result.get("source") == "aistudio" and result.get("reply_ended") is True:
+        return None  # the page showed the end of the reply, with nothing in it
     if error in ("timeout", "deep_research_plan_timeout"):
         return "sent_timeout_no_duplicate"
     return "sent_no_duplicate"
@@ -4295,7 +4334,7 @@ async def _run_status_source_chain(profile_dir: Path | None, source: str,
                            "fallback_triggered": False})
             return result
         if primary.get("error"):
-            reason = str(primary["error"])
+            reason = _safe_error_code(primary["error"])
         elif not primary.get("logged_in"):
             reason = "not_logged_in"
         else:
@@ -4399,14 +4438,33 @@ async def _existing_or_new_page(port: int, prefix: str, url: str) -> tuple[str, 
     return await _new_target(port, url)
 
 
+# Every error code this bridge returns. Reasons kept in a later success or in the audit log are taken
+# from this list only: a detail can hold the model's words, a local path or a secret.
+ERROR_CODES = frozenset("""
+aistudio_model_error attachment_consent_required attachment_empty attachment_input_missing
+attachment_invalid_name attachment_not_a_file attachment_not_found attachment_not_text attachment_rejected
+attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
+attachment_upload_timeout bridge_failed browser_already_running browser_crashed browser_memory_limit
+browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
+deep_research_unavailable doctor_failed empty_reply image_save_failed input_mismatch input_missing interrupted
+invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
+logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected
+send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
+""".split())
+UNKNOWN_ERROR = "unknown_error"
+
+
+def _safe_error_code(value) -> str | None:
+    if not value:
+        return None
+    return value if isinstance(value, str) and value in ERROR_CODES else UNKNOWN_ERROR
+
+
 def _result_reason(result) -> str:
-    if not isinstance(result, dict):
-        return "failed"
-    if result.get("error"):
-        return str(result["error"])
-    if result.get("ok"):
+    """Why a call failed, as a fixed code. Never the detail."""
+    if isinstance(result, dict) and result.get("ok") and not result.get("error"):
         return ""
-    return str(result.get("detail") or "failed")
+    return _safe_error_code(result.get("error") if isinstance(result, dict) else None) or UNKNOWN_ERROR
 
 
 async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: Path | None,
@@ -4456,8 +4514,6 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         result = dict(fallback)
         result.update({"source": "auto", "used_source": "web",
                        "fallback_triggered": True, "fallback_reason": reason})
-        if primary.get("detail"):
-            result["fallback_detail"] = str(primary["detail"])[:300]
         if primary.get("timings"):
             result["fallback_timings"] = primary["timings"]
         return result
@@ -4586,6 +4642,9 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 result["deduped"] = True
                 result.pop("timings", None)  # of the original call
                 result.pop("fallback_timings", None)
+                result.pop("fallback_detail", None)  # written by an earlier version
+                if result.get("fallback_reason"):
+                    result["fallback_reason"] = _safe_error_code(result["fallback_reason"])
                 result["original_timestamp"] = history.get("timestamp")
                 result.update(shield)
                 if not _append_audit(pdir, _audit_record(
@@ -4893,8 +4952,11 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         **temp_meta}
             _stage_done(progress, "setup")
-            await _enter_prompt(cdp, prompt)
+            entered = await _enter_prompt(cdp, prompt, False)
             await asyncio.sleep(0.5)
+            if not entered or not await _prompt_box(cdp, "check", False, prompt):
+                return {**INPUT_MISMATCH, "source": "web", "mode": mode, "selected_model": selected_model,
+                        "model_fallback": model_fallback, **temp_meta}
             _stage_done(progress, "input")
             if not await _click_send(cdp, CLICK_SEND_JS):
                 await _press_enter(cdp)

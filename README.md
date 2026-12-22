@@ -191,9 +191,9 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | --- | --- |
 | `ok`, `complete` | 성공 여부와 답변 완료 여부 |
 | `reply` | 답변 본문 |
-| `partial_reply`, `still_generating` | 시간 초과 때 화면에 있던 글과 아직 생성 중이었는지. 완성된 답이 아니며 잘렸을 수 있음 |
+| `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
 | `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
-| `used_source`, `fallback_triggered`, `fallback_reason`, `fallback_detail` | 실제 쓴 백엔드와 폴백 여부, 사유 |
+| `used_source`, `fallback_triggered`, `fallback_reason` | 실제 쓴 백엔드와 폴백 여부, 사유 코드(원문 오류는 넣지 않음) |
 | `used_profile`, `profile_fallback_triggered` | 실제 쓴 계정 프로필 |
 | `selected_model`, `model_fallback`, `thinking_level` | 실제 고른 모델 |
 | `temporary_chat`, `temporary_chat_fallback_reason` | 공홈 임시채팅 사용 여부와 사유 |
@@ -204,7 +204,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `secrets_masked`, `masked_types` | Secret Shield가 가린 개수와 종류 |
 | `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
 | `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(본문 없이 생성이 끝남), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
+| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(본문 없이 생성이 끝남), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
 
 ## 테스트
 

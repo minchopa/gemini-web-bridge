@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -71,13 +72,25 @@ class FakeCdp:
         self.calls = calls if calls is not None else []
         self.js_exprs = []
         self._state_index = 0
+        self.box = ""
 
     async def call(self, method, **params):
         self.calls.append((method, params))
+        if method == "Input.insertText":
+            self.box += params["text"]
         return {}
+
+    def prompt_box(self, action, text):
+        """A box that refuses "paste", so the prompt is typed."""
+        if action == "clear":
+            self.box = ""
+        return action == "clear" or (action == "check" and self.box == text)
 
     async def js(self, expr):
         self.js_exprs.append(expr)
+        if g._PROMPT_BOX_JS in expr:
+            action, _ai_studio, text = json.loads("[" + expr.rpartition("return __promptBox(")[2].removesuffix(");})()") + "]")
+            return self.prompt_box(action, text)
         if expr == g.STATE_JS:
             if not self.states:
                 return {}
@@ -1118,7 +1131,7 @@ class TestAutoFallbackAndProfiles(BridgeTestCase):
         async def fake_single(prompt, **kwargs):
             calls.append(kwargs.get("profile_dir"))
             if len(calls) == 1:
-                return {"ok": False, "error": "quota_exceeded"}
+                return {"ok": False, "error": "page_not_ready"}
             return {"ok": True, "source": "web", "reply": "ok"}
 
         with mock.patch.object(g, "_run_single_review", fake_single):
@@ -1129,7 +1142,7 @@ class TestAutoFallbackAndProfiles(BridgeTestCase):
         self.assertEqual(result["profile"], "sub2")
         self.assertEqual(result["used_profile"], "sub2")
         self.assertTrue(result["profile_fallback_triggered"])
-        self.assertEqual(result["profile_fallback_reason"], "quota_exceeded")
+        self.assertEqual(result["profile_fallback_reason"], "page_not_ready")
         self.assertEqual(calls, [g.profile_dir_for("sub1"), g.profile_dir_for("sub2")])
 
     def test_profile_fallback_dedupes_and_reports_last_failure(self):
@@ -4234,27 +4247,10 @@ class TestLongPrompts(BridgeTestCase):
 
     class Page:
         def __init__(self, answer):
-            self.answer, self.scripts, self.calls = answer, [], []
+            self.answer = answer
 
-        async def js(self, expr):
-            self.scripts.append(expr)
-            if isinstance(self.answer, Exception):
-                raise self.answer
+        async def js(self, _expr):
             return self.answer
-
-        async def call(self, method, **params):
-            self.calls.append((method, params))
-
-    def test_prompt_is_pasted_and_typed_only_if_the_page_refuses(self):
-        text = "줄 1\n\t\"둘\" </script>\n" * 5000
-        page = self.Page(True)
-        asyncio.run(g._enter_prompt(page, text))
-        self.assertEqual(page.calls, [])
-        self.assertIn(json.dumps(text), page.scripts[0])
-        for answer in (False, None, RuntimeError("x")):
-            page = self.Page(answer)
-            asyncio.run(g._enter_prompt(page, text))
-            self.assertEqual(page.calls, [("Input.insertText", {"text": text})])
 
     def test_send_waits_for_the_button_to_be_enabled(self):
         page = self.Page(None)
@@ -4302,6 +4298,114 @@ class TestLongPrompts(BridgeTestCase):
         self.assertIn("page", result["timings"])
 
 
+PROMPT_BOX_PAGE = r"""
+// One prompt box with a selection, kept alive between scripts. `quirk` is what the page does wrong.
+const [quirk, kind] = process.argv.slice(1);
+globalThis.HTMLTextAreaElement = class {
+  get value() { return box.text; }
+  set value(v) { box.take(v); }
+};
+globalThis.InputEvent = class {};
+globalThis.getComputedStyle = () => ({visibility: 'visible', display: 'block', opacity: '1'});
+const box = Object.assign(new HTMLTextAreaElement(), {
+  tagName: kind === 'area' ? 'TEXTAREA' : 'DIV', isContentEditable: kind !== 'area', text: '', all: false, throwNext: quirk === 'throw',
+  take(v) {
+    this.text = quirk === 'squeeze' ? v.replace(/ /g, '') : v;
+    if (v && this.throwNext) { this.throwNext = false; throw new Error('page went away'); }
+  },
+  type(t) { if (quirk === 'squeeze') t = t.replace(/ /g, ''); this.text = this.all ? t : this.text + t; this.all = false; },
+  focus() {}, dispatchEvent() {}, getBoundingClientRect: () => ({width: 9, height: 9}),
+  replaceChildren(...ps) { this.take(ps.map(p => p.textContent).join('\n')); },
+});
+const para = (t) => ({tagName: 'P', textContent: t, append(x) { this.textContent = typeof x === 'string' ? x : ''; }});
+Object.defineProperty(box, 'children', {get: () => box.text.split('\n').map(para)});
+Object.defineProperty(box, 'childNodes', {get: () => box.children});
+globalThis.getSelection = () => ({selectAllChildren() { box.all = true; }});
+globalThis.document = {
+  querySelectorAll: sel => (kind === 'area') === sel.startsWith('textarea') ? [box] : [],
+  createElement: () => para(''),
+  execCommand(c) { if (c === 'delete' && box.all && quirk !== 'stuck') box.text = ''; box.all = false; },
+};
+require('readline').createInterface({input: process.stdin}).on('line', async (line) => {
+  const [op, arg] = JSON.parse(line);
+  let out = null;
+  try { out = op === 'js' ? await (0, eval)(arg) : op === 'type' ? box.type(arg) : box.text; }
+  catch (e) { out = {error: String(e)}; }
+  console.log(JSON.stringify(out ?? null));
+});
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node not installed")
+class TestPromptBox(BridgeTestCase):
+    """What reaches the prompt box must be the prompt, character for character."""
+
+    def enter(self, text, quirk="", ai=True):
+        proc = subprocess.Popen(["node", "-e", PROMPT_BOX_PAGE, "--", quirk, "area" if ai else "div"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+
+        def ask(op, arg=""):
+            proc.stdin.write(json.dumps([op, arg]) + "\n")
+            proc.stdin.flush()
+            answer = json.loads(proc.stdout.readline())
+            if isinstance(answer, dict):
+                raise RuntimeError(answer["error"])
+            return answer
+
+        class Page:
+            typed = 0
+
+            async def js(self, expr):
+                return ask("js", expr)
+
+            async def call(self, method, **params):
+                assert method == "Input.insertText"
+                Page.typed += 1
+                ask("type", params["text"])
+        try:
+            return asyncio.run(g._enter_prompt(Page(), text, ai)), ask("read"), Page.typed
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+
+    def test_exact_text_is_accepted_without_typing(self):
+        text = "a b  c\n\n\tx\n- 항목\n1. 하나\n"
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.enter(text, ai=ai), (True, text, 0))
+                self.assertTrue(self.enter("a\r\nb\rc", ai=ai)[0])  # only line breaks may differ
+
+    def test_lost_spaces_are_refused(self):
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.enter("a b", "squeeze", ai), (False, "ab", 1))
+
+    def test_text_left_by_a_failed_try_is_not_doubled(self):
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.enter("ab", "throw", ai), (True, "ab", 1))
+
+    def test_a_box_that_changed_before_sending_stops_the_send(self):
+        async def box(_cdp, action, *_args):
+            return action == "paste"
+        for flow in (TestAiStudioReviewFlow("success_states"), TestReviewFlow("success_states")):
+            replies = flow.success_replies() if hasattr(flow, "success_replies") else {
+                g.MODEL_OPEN_JS: True, g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+                g.model_click_js(0): True, g.FOCUS_INPUT_JS: True}
+            with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_prompt_box", box):
+                result, cdp = flow.run_flow(flow.success_states(), replies=replies)[:2]
+            self.assertEqual((result["error"], result.get("sent")), ("input_mismatch", None))
+            self.assertFalse({g.AI_STUDIO_SEND_JS, g.CLICK_SEND_JS} & set(cdp.js_exprs))
+            self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
+
+    def test_nothing_is_typed_into_a_box_that_cannot_be_emptied(self):
+        page = FakeCdp()
+        page.prompt_box = lambda action, text: False
+        self.assertFalse(asyncio.run(g._enter_prompt(page, "ab", False)))
+        self.assertEqual(page.calls, [])
+
+
 class TestReplyCompletion(BridgeTestCase):
     def wait(self, states, wait=60.0, step=1.0):
         """Run _wait_reply on a scripted page with a clock that moves one step per poll."""
@@ -4329,22 +4433,41 @@ class TestReplyCompletion(BridgeTestCase):
         text, error, _, _ = self.wait([self.page("앞", stop=True), *pause, self.page("앞부분 끝")])
         self.assertEqual((text, error), ("앞부분 끝", None))
 
-    def test_generation_that_ends_without_text_fails_early_and_may_fall_back(self):
-        text, error, _, took = self.wait([self.page(stop=True), self.page()], wait=400)
+    def test_only_a_shown_end_makes_an_empty_reply_that_may_fall_back(self):
+        text, error, last, took = self.wait([self.page(stop=True), self.page(done=True)], wait=400)
         self.assertEqual((text, error), (None, "empty_reply"))
-        self.assertLess(took, 30)
-        self.assertIsNone(g._no_resend_reason({"ok": False, "sent": True, "error": error, "source": "aistudio"}))
-        self.assertEqual(g._no_resend_reason({"ok": False, "sent": True, "error": error, "source": "web"}),
+        self.assertLess(took, 15)
+        failed = {"ok": False, "sent": True, "error": error, **g._partial_reply(last, 0)}
+        self.assertIsNone(g._no_resend_reason({**failed, "source": "aistudio"}))
+        self.assertEqual(g._no_resend_reason({**failed, "source": "web"}), "sent_no_duplicate")
+        self.assertEqual(g._no_resend_reason({**failed, "source": "aistudio", "reply_ended": False}),
                          "sent_no_duplicate")
 
-    def test_nothing_generated_yet_is_not_an_empty_reply(self):
-        self.assertEqual(self.wait([self.page()], wait=50)[1], "timeout")
+    def test_silence_without_a_shown_end_keeps_waiting_for_the_answer(self):
+        silent = [self.page(stop=True), *[self.page()] * 40]
+        text, error, last, took = self.wait([*silent, self.page("늦은 답", done=True)], wait=400)
+        self.assertEqual((text, error), ("늦은 답", None))
+        self.assertGreater(took, 40)
+        _, error, last, _ = self.wait(silent, wait=60)
+        self.assertEqual((error, g._partial_reply(last, 0)["reply_ended"]), ("timeout", False))
+
+    def test_unconfirmed_end_is_not_sent_again_and_stays_sent(self):
+        calls = []
+        for error in ("timeout", "empty_reply"):
+            async def single(_prompt, source="web", **_kw):
+                calls.append(source)
+                return {"ok": False, "error": error, "sent": True, "source": source, "reply_ended": False}
+            calls.clear()
+            with self.subTest(error=error), mock.patch.object(g, "_run_single_review", single):
+                result = asyncio.run(g._run_source_chain("x", "m", 1, None, "auto", None, "standard"))
+                self.assertEqual(calls, ["aistudio"])
+                self.assertEqual((result["sent"], result["fallback_triggered"]), (True, False))
 
     def test_timeout_reports_what_was_on_screen(self):
         _, error, last, _ = self.wait([self.page("쓰는 중", stop=True)], wait=5)
         self.assertEqual(error, "timeout")
-        self.assertEqual(g._partial_reply(last, 0), {"still_generating": True, "partial_reply": "쓰는 중"})
-        self.assertEqual(g._partial_reply({}, 0), {"still_generating": False})
+        self.assertEqual(g._partial_reply(last, 0), {"still_generating": True, "reply_ended": False, "partial_reply": "쓰는 중"})
+        self.assertEqual(g._partial_reply({}, 0), {"still_generating": False, "reply_ended": False})
         self.assertFalse(g._is_cacheable_result({"ok": False, "error": error, "partial_reply": "쓰는 중"}))
 
     def test_a_page_that_is_generating_gets_longer_to_show_the_prompt(self):
@@ -4359,6 +4482,48 @@ class TestReplyCompletion(BridgeTestCase):
             now[0] = 0.0
             with mock.patch.object(g.asyncio, "sleep", sleep), mock.patch.object(g.time, "time", lambda: now[0]):
                 self.assertEqual(asyncio.run(g._wait_sent(mock.Mock(js=js), "x", 0))[1], expected)
+
+
+class TestFailureReasons(BridgeTestCase):
+    LEAK = "/home/someone/private token=abc 모델이 쓴 글"
+
+    def test_a_fallback_never_copies_the_first_failure_text(self):
+        for first in ({"error": "aistudio_model_error", "sent": True}, {"error": "bridge_failed"}, {},
+                      {"error": self.LEAK}):
+            async def single(_prompt, source="web", **_kw):
+                if source == "aistudio":
+                    return {"ok": False, "detail": self.LEAK, "source": source, **first}
+                return {"ok": True, "reply": "답", "source": source}
+            with self.subTest(first=first), mock.patch.object(g, "_run_single_review", single):
+                result = asyncio.run(g._run_source_chain("x", "m", 1, None, "auto", None, "standard"))
+            self.assertTrue(result["ok"])
+            code = first.get("error")
+            self.assertEqual(result["fallback_reason"], code if code in g.ERROR_CODES else "unknown_error")
+            self.assertNotIn("someone", json.dumps(result))
+
+    def test_status_fallback_takes_codes_only(self):
+        for error, expected in ((self.LEAK, "unknown_error"), ("busy", "busy")):
+            async def single(_profile_dir, source="web", **_kw):
+                return ({"ok": False, "error": error, "detail": self.LEAK} if source == "aistudio"
+                        else {"ok": True, "logged_in": True, "ready": True})
+            with self.subTest(error=error), mock.patch.object(g, "_run_status_single", single):
+                result = asyncio.run(g.run_status(source="auto"))
+            self.assertEqual(result["fallback_reason"], expected)
+            self.assertNotIn("someone", json.dumps(result))
+
+    def test_the_audit_log_takes_codes_only(self):
+        record = g._audit_record(
+            prompt_sha256="0" * 64, prompt_len=1, source="auto", mode="standard", profile="default",
+            result={"ok": False, "error": self.LEAK, "fallback_reason": self.LEAK, "detail": self.LEAK},
+            secrets_masked=0, deduped=False, model="m")
+        self.assertEqual((record["error"], record["fallback_reason"]), ("unknown_error", "unknown_error"))
+        self.assertNotIn("someone", json.dumps(record))
+
+    def test_every_code_in_the_source_is_listed(self):
+        source = Path(g.__file__).read_text(encoding="utf-8")
+        used = set(re.findall(r'"error": "([a-z_]+)"', source)) | set(re.findall(r'AttachmentError\("([a-z_]+)"', source))
+        self.assertGreater(len(used), 30)
+        self.assertEqual(used - g.ERROR_CODES, set())
 
 
 class TestTimings(BridgeTestCase):
