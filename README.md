@@ -204,6 +204,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `secrets_masked`, `masked_types` | Secret Shield가 가린 개수와 종류 |
 | `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
 | `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
+| `send_unclear` | 전송 버튼이 눌렸는지 알 수 없음. 보냈을 수 있으므로 다른 백엔드나 프로필로 다시 보내지 않음 |
 | `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(본문 없이 생성이 끝남), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
 
 ## 테스트

@@ -84,12 +84,20 @@ class FakeCdp:
         """A box that refuses "paste", so the prompt is typed."""
         if action == "clear":
             self.box = ""
-        return action == "clear" or (action == "check" and self.box == text)
+        return action == "clear" or (action in ("check", "key") and self.box == text)
 
     async def js(self, expr):
         self.js_exprs.append(expr)
         if g._PROMPT_BOX_JS in expr:
-            action, _ai_studio, text = json.loads("[" + expr.rpartition("return __promptBox(")[2].removesuffix(");})()") + "]")
+            action, ai_studio, text = json.loads("[" + expr.rpartition("return __promptBox(")[2].removesuffix(");})()") + "]")
+            if action == "send":
+                if self.box != text:
+                    return False
+                script = g.AI_STUDIO_SEND_JS if ai_studio else g.CLICK_SEND_JS
+                self.js_exprs.append(script)
+                answer = self.replies.get(script)
+                answer = answer() if callable(answer) else answer
+                return answer if isinstance(answer, dict) else "clicked" if answer else "disabled"
             return self.prompt_box(action, text)
         if expr == g.STATE_JS:
             if not self.states:
@@ -4245,25 +4253,6 @@ class TestPageScripts(BridgeTestCase):
 class TestLongPrompts(BridgeTestCase):
     """Typing 85,000 characters took over 20 s and 2.5 GB in AI Studio, which got Chromium killed."""
 
-    class Page:
-        def __init__(self, answer):
-            self.answer = answer
-
-        async def js(self, _expr):
-            return self.answer
-
-    def test_send_waits_for_the_button_to_be_enabled(self):
-        page = self.Page(None)
-        answers = iter([False, False, True])
-
-        async def js(_expr):
-            return next(answers)
-        page.js = js
-        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
-            self.assertTrue(asyncio.run(g._click_send(page, "x")))
-            page = self.Page(False)
-            self.assertFalse(asyncio.run(g._click_send(page, "x")))
-
     def test_browser_killed_while_typing_is_reported_as_the_memory_limit(self):
         _tmp, profile = make_profile()
         proc = FakeProc()
@@ -4317,19 +4306,24 @@ const box = Object.assign(new HTMLTextAreaElement(), {
   focus() {}, dispatchEvent() {}, getBoundingClientRect: () => ({width: 9, height: 9}),
   replaceChildren(...ps) { this.take(ps.map(p => p.textContent).join('\n')); },
 });
+const button = {disabled: true, clicks: [], innerText: 'Run', getAttribute: () => null,
+  getBoundingClientRect: () => ({width: 9, height: 9}),
+  click() { this.clicks.push(box.text); if (quirk === 'clickthrow') throw new Error('page went away'); }};
 const para = (t) => ({tagName: 'P', textContent: t, append(x) { this.textContent = typeof x === 'string' ? x : ''; }});
 Object.defineProperty(box, 'children', {get: () => box.text.split('\n').map(para)});
 Object.defineProperty(box, 'childNodes', {get: () => box.children});
 globalThis.getSelection = () => ({selectAllChildren() { box.all = true; }});
 globalThis.document = {
-  querySelectorAll: sel => (kind === 'area') === sel.startsWith('textarea') ? [box] : [],
+  querySelector: () => button,
+  querySelectorAll: sel => sel.includes('button') ? [button] : (kind === 'area') === sel.startsWith('textarea') ? [box] : [],
   createElement: () => para(''),
   execCommand(c) { if (c === 'delete' && box.all && quirk !== 'stuck') box.text = ''; box.all = false; },
 };
 require('readline').createInterface({input: process.stdin}).on('line', async (line) => {
   const [op, arg] = JSON.parse(line);
   let out = null;
-  try { out = op === 'js' ? await (0, eval)(arg) : op === 'type' ? box.type(arg) : box.text; }
+  try { out = op === 'js' ? await (0, eval)(arg) : op === 'type' ? box.type(arg)
+    : op === 'enable' ? (button.disabled = false) : op === 'clicks' ? button.clicks : box.text; }
   catch (e) { out = {error: String(e)}; }
   console.log(JSON.stringify(out ?? null));
 });
@@ -4340,34 +4334,84 @@ require('readline').createInterface({input: process.stdin}).on('line', async (li
 class TestPromptBox(BridgeTestCase):
     """What reaches the prompt box must be the prompt, character for character."""
 
-    def enter(self, text, quirk="", ai=True):
+    @contextlib.contextmanager
+    def page(self, quirk="", ai=True):
         proc = subprocess.Popen(["node", "-e", PROMPT_BOX_PAGE, "--", quirk, "area" if ai else "div"],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
 
-        def ask(op, arg=""):
-            proc.stdin.write(json.dumps([op, arg]) + "\n")
-            proc.stdin.flush()
-            answer = json.loads(proc.stdout.readline())
-            if isinstance(answer, dict):
-                raise RuntimeError(answer["error"])
-            return answer
-
         class Page:
             typed = 0
+            keys = 0
+
+            @staticmethod
+            def ask(op, arg=""):
+                proc.stdin.write(json.dumps([op, arg]) + "\n")
+                proc.stdin.flush()
+                answer = json.loads(proc.stdout.readline())
+                if isinstance(answer, dict):
+                    raise RuntimeError(answer["error"])
+                return answer
 
             async def js(self, expr):
-                return ask("js", expr)
+                return self.ask("js", expr)
 
             async def call(self, method, **params):
-                assert method == "Input.insertText"
-                Page.typed += 1
-                ask("type", params["text"])
+                if method == "Input.insertText":
+                    self.typed += 1
+                    self.ask("type", params["text"])
+                else:
+                    self.keys += params["type"] == "keyDown"
         try:
-            return asyncio.run(g._enter_prompt(Page(), text, ai)), ask("read"), Page.typed
+            yield Page()
         finally:
             proc.stdin.close()
             proc.wait(timeout=10)
             proc.stdout.close()
+
+    def enter(self, text, quirk="", ai=True):
+        with self.page(quirk, ai) as page:
+            return asyncio.run(g._enter_prompt(page, text, ai)), page.ask("read"), page.typed
+
+    def send(self, between=None, quirk="", ai=True, enabled=False):
+        """Enter "ab" and send it; `between(page, n)` runs after the n-th try found no enabled button."""
+        with self.page(quirk, ai) as page:
+            tries = []
+
+            async def sleep(_s):
+                tries.append(1)
+                if between:
+                    between(page, len(tries))
+            self.assertTrue(asyncio.run(g._enter_prompt(page, "ab", ai)))
+            if enabled:
+                page.ask("enable")
+            with mock.patch.object(g.asyncio, "sleep", sleep):
+                outcome = asyncio.run(g._send_prompt(page, "ab", ai))
+            return outcome, page.ask("clicks"), page.keys
+
+    def test_send_waits_for_the_button_and_clicks_once(self):
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.send(lambda page, n: n == 2 and page.ask("enable"), ai=ai), ("done", ["ab"], 0))
+
+    def test_text_changed_while_waiting_for_the_button_is_not_sent(self):
+        def change(page, _n):
+            page.ask("type", "!")
+            page.ask("enable")
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.send(change, ai=ai), ("mismatch", [], 0))
+
+    def test_keyboard_is_used_only_after_another_check(self):
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.send(ai=ai), ("done", [], 1))
+                self.assertEqual(self.send(lambda page, n: n == 20 and page.ask("type", "!"), ai=ai),
+                                 ("mismatch", [], 0))
+
+    def test_a_click_that_failed_midway_is_never_repeated(self):
+        for ai in (True, False):
+            with self.subTest(ai=ai):
+                self.assertEqual(self.send(quirk="clickthrow", ai=ai, enabled=True), ("unclear", ["ab"], 0))
 
     def test_exact_text_is_accepted_without_typing(self):
         text = "a b  c\n\n\tx\n- 항목\n1. 하나\n"
@@ -4386,24 +4430,76 @@ class TestPromptBox(BridgeTestCase):
             with self.subTest(ai=ai):
                 self.assertEqual(self.enter("ab", "throw", ai), (True, "ab", 1))
 
-    def test_a_box_that_changed_before_sending_stops_the_send(self):
-        async def box(_cdp, action, *_args):
-            return action == "paste"
-        for flow in (TestAiStudioReviewFlow("success_states"), TestReviewFlow("success_states")):
+
+class TestSendOnce(BridgeTestCase):
+    """Whole calls on both sites: only the exact prompt is sent, and only once."""
+
+    def flows(self):
+        for flow, script in ((TestAiStudioReviewFlow("success_states"), g.AI_STUDIO_SEND_JS),
+                             (TestReviewFlow("success_states"), g.CLICK_SEND_JS)):
             replies = flow.success_replies() if hasattr(flow, "success_replies") else {
                 g.MODEL_OPEN_JS: True, g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
                 g.model_click_js(0): True, g.FOCUS_INPUT_JS: True}
-            with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_prompt_box", box):
+            yield flow, script, replies
+
+    def test_a_changed_box_ends_the_call_unsent(self):
+        for flow, script, replies in self.flows():
+            async def enter(cdp, text, _ai):
+                cdp.box = text + "!"
+                return True
+            with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_enter_prompt", enter):
                 result, cdp = flow.run_flow(flow.success_states(), replies=replies)[:2]
             self.assertEqual((result["error"], result.get("sent")), ("input_mismatch", None))
-            self.assertFalse({g.AI_STUDIO_SEND_JS, g.CLICK_SEND_JS} & set(cdp.js_exprs))
+            self.assertNotIn(script, cdp.js_exprs)
             self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
+
+    def test_an_unclear_click_is_neither_repeated_nor_sent_elsewhere(self):
+        def boom():
+            raise RuntimeError("no answer from the page")
+        for flow, script, replies in self.flows():
+            for answer in (boom, {"what": 1}):
+                with self.subTest(flow=type(flow).__name__, answer=answer):
+                    now = [1000.0]
+
+                    def clock():
+                        now[0] += 0.5
+                        return now[0]
+                    with mock.patch.object(g.time, "time", clock):
+                        result, cdp = flow.run_flow(flow.success_states()[:1], replies={**replies, script: answer})[:2]
+                    self.assertEqual((result["error"], result["send_unclear"]), ("send_unconfirmed", True))
+                    self.assertEqual(result["fallback_skipped_reason"], "send_unclear_no_duplicate")
+                    self.assertEqual(cdp.js_exprs.count(script), 1)
+                    self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
+                    sent = flow.run_flow(flow.success_states(), replies={**replies, script: answer})[0]
+                    self.assertTrue(sent["ok"])  # the page shows it was sent after all
 
     def test_nothing_is_typed_into_a_box_that_cannot_be_emptied(self):
         page = FakeCdp()
         page.prompt_box = lambda action, text: False
         self.assertFalse(asyncio.run(g._enter_prompt(page, "ab", False)))
         self.assertEqual(page.calls, [])
+
+    def test_text_changed_between_two_tries_ends_the_call_unsent(self):
+        for flow, script, replies in self.flows():
+            pages = []
+
+            async def enter(cdp, text, _ai):
+                pages.append(cdp)
+                cdp.box = text
+                return True
+
+            def disabled_then_changed():
+                pages[0].box += "!"
+                return False
+            with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_enter_prompt", enter):
+                result, cdp = flow.run_flow(flow.success_states(), replies={**replies, script: disabled_then_changed})[:2]
+            self.assertEqual((result["error"], result.get("sent")), ("input_mismatch", None))
+            self.assertEqual(cdp.js_exprs.count(script), 1)
+            self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
+
+    def test_only_the_comparing_script_clicks_send(self):
+        for script in (g.AI_STUDIO_SEND_JS, g.CLICK_SEND_JS):
+            self.assertNotIn(".click(", script)
 
 
 class TestReplyCompletion(BridgeTestCase):

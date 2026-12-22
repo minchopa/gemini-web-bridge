@@ -1807,15 +1807,16 @@ AI_STUDIO_FOCUS_JS = "(() => {" + JS_HELPERS + r"""
   return true;
 })()"""
 
-AI_STUDIO_SEND_JS = "(() => {" + JS_HELPERS + r"""
+# Finds the enabled send button; the click itself is in _PROMPT_BOX_JS, next to the check of the text.
+AI_STUDIO_SEND_JS = r"""const __sendButton = () => {
   // Newer layouts dropped that class: match the prompt box's own button by its text.
   const btn = document.querySelector('button.ctrl-enter-submits')
     || [...document.querySelectorAll('ms-prompt-box button, button.ms-button-primary')].find(
       b => __visible(b) && /^(run|실행)(\s|$)/i.test((b.innerText || '').trim()));
-  if (!btn || !__visible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
-  btn.click();
-  return true;
-})()"""
+  if (!btn || !__visible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return null;
+  return btn;
+};
+"""
 
 AI_SYSTEM_OPEN_JS = "(() => {" + JS_HELPERS + r"""
   const re = /(system instructions?|system prompt|시스템 지침|시스템 명령|시스템 프롬프트)/i;
@@ -3059,7 +3060,7 @@ def _strip_thinking_tokens(requested: str) -> str:
     return " ".join(tokens).strip()
 
 
-CLICK_SEND_JS = "(() => {" + JS_HELPERS + r"""
+CLICK_SEND_JS = r"""const __sendButton = () => {
   const selectors = [
     'button.send-button',
     'button[aria-label*="메시지 보내기"]',
@@ -3071,12 +3072,12 @@ CLICK_SEND_JS = "(() => {" + JS_HELPERS + r"""
   for (const sel of selectors) {
     for (const el of document.querySelectorAll(sel)) {
       if (!__visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      el.click();
-      return true;
+      return el;
     }
   }
-  return false;
-})()"""
+  return null;
+};
+"""
 
 
 async def _wait_for_model_button(cdp: Cdp, timeout: float = 5.0) -> str | None:
@@ -3566,6 +3567,7 @@ async def _wait_attached(cdp: Cdp, names) -> dict | None:
 # Input.insertText types it line by line, and 85,000 characters took AI Studio over 20 s and more than
 # 2.5 GB, which got the browser killed. "paste" and "check" tell whether the box holds exactly that
 # text; only the kind of line break may differ. "clear" tells whether the box is empty afterwards.
+# "send" compares and clicks without letting the page run in between; "key" focuses, then compares.
 _PROMPT_BOX_JS = r"""
 const __promptBox = async (action, aiStudio, text) => {
   const visible = (sel) => [...document.querySelectorAll(sel)].find(__visible);
@@ -3583,6 +3585,18 @@ const __promptBox = async (action, aiStudio, text) => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, value);
     el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertFromPaste'}));
   };
+  const exact = () => lines(read()) === lines(text);
+  if (action === 'send') {
+    if (!exact()) return false;
+    const button = __sendButton();
+    if (!button) return 'disabled';
+    button.click();
+    return 'clicked';
+  }
+  if (action === 'key') {
+    el.focus();
+    return exact();
+  }
   if (action !== 'check') {
     el.focus();
     if (area) {
@@ -3603,15 +3617,20 @@ const __promptBox = async (action, aiStudio, text) => {
     }
     await new Promise(done => setTimeout(done, 50));
   }
-  return lines(read()) === (action === 'clear' ? '' : lines(text));
+  return action === 'clear' ? read() === '' : exact();
 };
 """
 
 
-async def _prompt_box(cdp: Cdp, action: str, ai_studio: bool, text: str = "") -> bool:
+def _prompt_box_js(action: str, ai_studio: bool, text: str = "") -> str:
+    send = "" if action != "send" else AI_STUDIO_SEND_JS if ai_studio else CLICK_SEND_JS
     call = f"return __promptBox({json.dumps(action)}, {json.dumps(ai_studio)}, {json.dumps(text)});"
+    return "(() => {" + JS_HELPERS + send + _PROMPT_BOX_JS + call + "})()"
+
+
+async def _prompt_box(cdp: Cdp, action: str, ai_studio: bool, text: str = "") -> bool:
     try:
-        return await cdp.js("(() => {" + JS_HELPERS + _PROMPT_BOX_JS + call + "})()") is True
+        return await cdp.js(_prompt_box_js(action, ai_studio, text)) is True
     except Exception:
         return False
 
@@ -3631,16 +3650,33 @@ INPUT_MISMATCH = {"ok": False, "error": "input_mismatch",
                   "detail": "the prompt box does not hold exactly the prompt; nothing was sent"}
 
 
-async def _click_send(cdp: Cdp, script: str) -> bool:
-    """Click the send button, waiting a few seconds for the page to enable it."""
+SEND_DONE, SEND_MISMATCH, SEND_UNCLEAR = "done", "mismatch", "unclear"
+
+
+async def _send_prompt(cdp: Cdp, prompt: str, ai_studio: bool) -> str:
+    """Click the send button, waiting a few seconds for the page to enable it; every try compares the
+    prompt box with the prompt again in the same script as the click. The keyboard is used only when
+    the button certainly was not clicked. "unclear": it may have been sent, so never send it again."""
+    script = _prompt_box_js("send", ai_studio, prompt)
     for _ in range(20):
         try:
-            if await cdp.js(script):
-                return True
+            outcome = await cdp.js(script)
         except Exception:
-            return False
+            return SEND_UNCLEAR
+        if outcome == "clicked":
+            return SEND_DONE
+        if outcome is False:
+            return SEND_MISMATCH
+        if outcome != "disabled":
+            return SEND_UNCLEAR
         await asyncio.sleep(0.25)
-    return False
+    if not await _prompt_box(cdp, "key", ai_studio, prompt):
+        return SEND_MISMATCH
+    try:
+        await (_press_ctrl_enter if ai_studio else _press_enter)(cdp)
+    except Exception:
+        return SEND_UNCLEAR
+    return SEND_DONE
 
 
 async def _press_enter(cdp: Cdp) -> None:
@@ -4037,10 +4073,11 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": state.get("url")}
 
-    if not await _prompt_box(cdp, "check", True, prompt):  # the page may have changed it since
+    outcome = await _send_prompt(cdp, prompt, True)
+    if outcome == SEND_MISMATCH:
         return mismatch
-    if not await _click_send(cdp, AI_STUDIO_SEND_JS):
-        await _press_ctrl_enter(cdp)
+    if outcome == SEND_UNCLEAR and progress is not None:
+        progress["send_unclear"] = True
 
     before_user_turns = int(state.get("user_turns") or 0)
     baseline_responses = int(state.get("response_count") or 0)
@@ -4141,6 +4178,8 @@ def _no_resend_reason(result) -> str | None:
         return "image_request_sent_no_duplicate"
     if error == "interrupted":
         return "interrupted"
+    if result.get("send_unclear"):
+        return "send_unclear_no_duplicate"
     if not result.get("sent") or error == "aistudio_model_error":
         return None
     if error == "empty_reply" and result.get("source") == "aistudio" and result.get("reply_ended") is True:
@@ -4798,6 +4837,8 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
         return result
     if progress.get("sent") and not result.get("ok"):
         result["sent"] = True
+    elif progress.get("send_unclear") and not result.get("ok"):
+        result["send_unclear"] = True
     result["timings"] = _stage_timings(progress, started)
     if info.get("memory_limit"):
         result["browser_memory_limit"] = info["memory_limit"]
@@ -4952,14 +4993,17 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         **temp_meta}
             _stage_done(progress, "setup")
-            entered = await _enter_prompt(cdp, prompt, False)
-            await asyncio.sleep(0.5)
-            if not entered or not await _prompt_box(cdp, "check", False, prompt):
-                return {**INPUT_MISMATCH, "source": "web", "mode": mode, "selected_model": selected_model,
+            mismatch = {**INPUT_MISMATCH, "source": "web", "mode": mode, "selected_model": selected_model,
                         "model_fallback": model_fallback, **temp_meta}
+            if not await _enter_prompt(cdp, prompt, False):
+                return mismatch
+            await asyncio.sleep(0.5)
             _stage_done(progress, "input")
-            if not await _click_send(cdp, CLICK_SEND_JS):
-                await _press_enter(cdp)
+            outcome = await _send_prompt(cdp, prompt, False)
+            if outcome == SEND_MISMATCH:
+                return mismatch
+            if outcome == SEND_UNCLEAR:
+                progress["send_unclear"] = True
 
             before_user_turns = int(state.get("user_turns") or 0)
             baseline_responses = int(state.get("response_count") or 0)
