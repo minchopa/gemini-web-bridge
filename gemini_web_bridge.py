@@ -2273,9 +2273,9 @@ def _read_text_file(path: str, what: str) -> str:
 
 
 _REDACTED_MARK = "[REDACTED:"
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _SECRET_PATTERNS = (
-    ("PEM_PRIVATE_KEY", re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
     ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{6,}\b")),
     ("OPENAI_KEY", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{6,}\b")),
     ("GITHUB_TOKEN", re.compile(
@@ -2294,11 +2294,11 @@ _BEARER_HEADER_RE = re.compile(
     r"(?i)(\bAuthorization[\"']?\s*:\s*[\"']?Bearer\s+)([^\s\"',;]+)")
 # A whole .env line: the value runs to the next space, so "," ";" "#" inside it are masked too.
 _ENV_LINE_RE = re.compile(
-    r"(?im)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Z0-9_]*)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
+    r"(?im)^([ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY))[A-Z0-9_]++)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
 _ENV_ASSIGN_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Za-z0-9_]*)(\s*=\s*)"
+    r"(?i)\b((?=[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY))[A-Za-z0-9_]++)(\s*=\s*)"
     r"(\"[^\n\"]*\"|'[^\n']*'|[^\s\"'#;,]+)")
 
 
@@ -2329,6 +2329,27 @@ def _mask_bearer_header(match) -> str | None:
     if _REDACTED_MARK in token:
         return None
     return f"{match.group(1)}{_redacted('BEARER_TOKEN')}"
+
+
+def _mask_pem_private_keys(text: str) -> tuple[str, int]:
+    parts: list[str] = []
+    count = 0
+    pos = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            break
+        end = _PEM_END_RE.search(text, begin.end())
+        if end is None:
+            break
+        parts.append(text[pos:begin.start()])
+        parts.append(_redacted("PEM_PRIVATE_KEY"))
+        count += 1
+        pos = end.end()
+    if not count:
+        return text, 0
+    parts.append(text[pos:])
+    return "".join(parts), count
 
 
 def _mask_env_assignment(match) -> str | None:
@@ -2371,6 +2392,9 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
 
     masked, count = _mask_with_callback(masked, _URL_CREDENTIALS_RE, _mask_url_credentials)
     note("URL_CREDENTIALS", count)
+
+    masked, count = _mask_pem_private_keys(masked)
+    note("PEM_PRIVATE_KEY", count)
 
     for kind, regex in _SECRET_PATTERNS:
         masked, count = _mask_simple_pattern(masked, regex, kind)
