@@ -1328,8 +1328,10 @@ const __collectModelOptions = () => {
 };
 // Only a button that stops generation counts. Buttons inside an AI Studio turn carry the model's own
 // words (a thought titled "Checking stop conditions"), and Gemini's temporary chat switch says "중지"
-// too. model-response is not excluded: Deep Research may keep its stop button there.
-const __notStopScope = 'ms-chat-turn, ms-run-settings, bard-sidenav, nav';
+// too. The scrollbar of a long AI Studio chat has a button named after the first words of the prompt:
+// "# stop..." there kept a finished answer "generating" until the timeout.
+// model-response is not excluded: Deep Research may keep its stop button there.
+const __notStopScope = 'ms-chat-turn, ms-items-scrollbar, ms-run-settings, bard-sidenav, nav';
 const __stopVisible = () => {
   const re = /(stop|중지|멈춤|생성 중지|응답 중지|생각 중지)/i;
   for (const el of document.querySelectorAll('button')) {
@@ -3820,6 +3822,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     deadline = time.time() + wait
     prev_text: str | None = None
     stable = 0
+    marked_text, marked = "", 0
     ended_since: float | None = None
     last: dict = {}
     while time.time() < deadline:
@@ -3829,7 +3832,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         except Exception:
             state = {}
         if not state:  # the page did not answer; keep what is known
-            prev_text, stable, ended_since = None, 0, None
+            prev_text, stable, ended_since, marked = None, 0, None, 0
             continue
         last = state
         if last.get("login_required"):
@@ -3850,6 +3853,12 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         else:
             prev_text = None
             stable = 0
+        # Something still looks like a stop button, but the page shows its end-of-reply controls and
+        # the text has long been the same: the answer is done.
+        marked = marked + 1 if text and text == marked_text and last.get("reply_finished") else 0
+        marked_text = text
+        if marked >= QUIET_POLLS_UNMARKED:
+            return text, None, last
         # No text and no stop button does not prove the end: the answer may still come. Only the
         # page's own end-of-reply controls do.
         if text or stop or count <= baseline_responses or not last.get("reply_finished"):
