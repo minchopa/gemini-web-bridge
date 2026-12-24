@@ -2849,8 +2849,8 @@ def _valid_request_id(value) -> bool:
 
 # reply_cache values stored in audit records:
 #   "written"   - the reply was cached under the record's request_id; a dedupe hit must match it
-#   "skipped"   - the prompt was sent and succeeded but the reply was not reusable (empty or
-#                 error-like); a marker without the reply is cached instead. Inside the dedupe
+#   "skipped"   - the prompt was sent and succeeded but the reply was not reusable (empty,
+#                 error-like or without a confirmed end); a marker without the reply is cached instead. Inside the dedupe
 #                 window this still blocks an automatic resend.
 #   "failed"    - caching was attempted and failed; any cache file on disk is from another call
 #   "image_run" - a --save-images run: never deduped and ignored by text-request dedupe
@@ -2882,6 +2882,8 @@ def _load_cached_reply(profile_dir: Path, prompt_sha256: str, mode: str, source:
         return None, "corrupt"
     if isinstance(data, dict) and data.get("reply_cache") == REPLY_CACHE_SKIPPED:
         return None, "skipped"
+    if _is_unfinished_result(data):  # cached by an earlier version
+        return None, "skipped"
     if not _is_cacheable_result(data):
         return None, "corrupt"
     cached_id = data.get("request_id")
@@ -2902,7 +2904,7 @@ _DEDUPE_CACHE_DETAILS = {
     "cache_legacy": "the reply cache was written by an older version without a request_id",
     "audit_legacy": "the latest audit record was written by an older version (without a "
                     "request_id or model), so it cannot be matched to the cached reply",
-    "skipped": "its reply was empty or error-like and was not cached",
+    "skipped": "its reply was empty, error-like or possibly cut off and was not cached",
     "audit_missing": "the audit log is missing, so the cached reply cannot be matched to the "
                      "send that produced it",
     "audit_corrupt": "the audit log is damaged or unreadable, so the cached reply cannot be "
@@ -3822,7 +3824,6 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     deadline = time.time() + wait
     prev_text: str | None = None
     stable = 0
-    marked_text, marked = "", 0
     ended_since: float | None = None
     last: dict = {}
     while time.time() < deadline:
@@ -3832,7 +3833,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         except Exception:
             state = {}
         if not state:  # the page did not answer; keep what is known
-            prev_text, stable, ended_since, marked = None, 0, None, 0
+            prev_text, stable, ended_since = None, 0, None
             continue
         last = state
         if last.get("login_required"):
@@ -3840,6 +3841,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
+        # While a stop button or a loading sign is on screen nothing is final, not even with the
+        # end-of-reply controls next to it.
         if text and not stop:
             if text == prev_text:
                 stable += 1
@@ -3853,12 +3856,6 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         else:
             prev_text = None
             stable = 0
-        # Something still looks like a stop button, but the page shows its end-of-reply controls and
-        # the text has long been the same: the answer is done.
-        marked = marked + 1 if text and text == marked_text and last.get("reply_finished") else 0
-        marked_text = text
-        if marked >= QUIET_POLLS_UNMARKED:
-            return text, None, last
         # No text and no stop button does not prove the end: the answer may still come. Only the
         # page's own end-of-reply controls do.
         if text or stop or count <= baseline_responses or not last.get("reply_finished"):
@@ -4247,10 +4244,17 @@ def _detect_aistudio_error(reply: str | None) -> str | None:
     return None
 
 
+def _is_unfinished_result(result) -> bool:
+    """An answer whose end was not seen on the page, or a source=both result that holds one."""
+    return isinstance(result, dict) and (
+        result.get("complete") is False
+        or any(_is_unfinished_result(result.get(name)) for name in ("aistudio", "web")))
+
+
 def _is_cacheable_result(result) -> bool:
     if not isinstance(result, dict) or not result.get("ok"):
         return False
-    if result.get("error"):
+    if result.get("error") or _is_unfinished_result(result):
         return False
     if result.get("source") == "both" and "reply" not in result:
         # source=both nests one reply per source: reusable only when both are.
@@ -4755,57 +4759,75 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
 
     reason_for_fallback = None
     last_result = None
+
+    def already_sent(idx: int, alias: str, pdir: Path) -> dict | None:
+        """The answer (or the refusal to resend) if this profile sent the same request recently."""
+        if save_images is not None or force or dedupe_window <= 0:
+            return None
+        action, payload, history, cache_mtime = _dedupe_decision(
+            pdir, prompt_sha256, mode, record_source, system_sha256, model_key, dedupe_window,
+            attachments_sha256=attachments_sha256)
+        if action == "block":
+            # Never fall through to a send (or to the next profile): an identical request
+            # already reached Gemini inside the window.
+            result = _dedupe_cache_error(payload, history, cache_mtime)
+            result["mode"] = mode
+            result["profile"] = alias
+            result["used_profile"] = alias
+            result["profile_fallback_triggered"] = idx > 0
+            if idx > 0:
+                result["profile_fallback_reason"] = reason_for_fallback
+            result.update(shield)
+            _warn_record_failure("dedupe_cache_unverified")
+            if not _append_audit(pdir, _audit_record(
+                    prompt_sha256=prompt_sha256, prompt_len=prompt_len,
+                    source=record_source, mode=mode, profile=primary_profile,
+                    result=result, secrets_masked=secrets_masked, deduped=False,
+                    model=model, system_sha256=system_sha256, attachments=attachments)):
+                _add_record_warning(result, "audit_log_failed")
+            return result
+        if action == "reuse":
+            result = dict(payload)
+            result["ok"] = True
+            result.setdefault("mode", mode)
+            result["profile"] = alias
+            result["used_profile"] = alias
+            if idx > 0:
+                result["profile_fallback_triggered"] = True
+                if reason_for_fallback:
+                    result["profile_fallback_reason"] = reason_for_fallback
+            else:
+                result["profile_fallback_triggered"] = False
+                result.pop("profile_fallback_reason", None)
+            result["deduped"] = True
+            result.pop("timings", None)  # of the original call
+            result.pop("fallback_timings", None)
+            result.pop("fallback_detail", None)  # written by an earlier version
+            if result.get("fallback_reason"):
+                result["fallback_reason"] = _safe_error_code(result["fallback_reason"])
+            result["original_timestamp"] = history.get("timestamp")
+            result.update(shield)
+            if not _append_audit(pdir, _audit_record(
+                    prompt_sha256=prompt_sha256, prompt_len=prompt_len,
+                    source=record_source, mode=mode, profile=primary_profile,
+                    result=result, secrets_masked=secrets_masked, deduped=True,
+                    model=model, system_sha256=system_sha256, attachments=attachments)):
+                _add_record_warning(result, "audit_log_failed")
+            return result
+        return None
+
+    # A fallback profile may have answered the last identical call, so look at all of them before
+    # sending to the first one.
     for idx, (alias, pdir) in enumerate(targets):
-        if save_images is None and not force and dedupe_window > 0:
-            action, payload, history, cache_mtime = _dedupe_decision(
-                pdir, prompt_sha256, mode, record_source, system_sha256, model_key, dedupe_window,
-                attachments_sha256=attachments_sha256)
-            if action == "block":
-                # Never fall through to a send (or to the next profile): an identical request
-                # already reached Gemini inside the window.
-                result = _dedupe_cache_error(payload, history, cache_mtime)
-                result["mode"] = mode
-                result["profile"] = alias
-                result["used_profile"] = alias
-                result["profile_fallback_triggered"] = idx > 0
-                if idx > 0:
-                    result["profile_fallback_reason"] = reason_for_fallback
-                result.update(shield)
-                _warn_record_failure("dedupe_cache_unverified")
-                if not _append_audit(pdir, _audit_record(
-                        prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                        source=record_source, mode=mode, profile=primary_profile,
-                        result=result, secrets_masked=secrets_masked, deduped=False,
-                        model=model, system_sha256=system_sha256, attachments=attachments)):
-                    _add_record_warning(result, "audit_log_failed")
-                return result
-            if action == "reuse":
-                result = dict(payload)
-                result["ok"] = True
-                result.setdefault("mode", mode)
-                result["profile"] = alias
-                result["used_profile"] = alias
-                if idx > 0:
-                    result["profile_fallback_triggered"] = True
-                    result["profile_fallback_reason"] = reason_for_fallback
-                else:
-                    result["profile_fallback_triggered"] = False
-                    result.pop("profile_fallback_reason", None)
-                result["deduped"] = True
-                result.pop("timings", None)  # of the original call
-                result.pop("fallback_timings", None)
-                result.pop("fallback_detail", None)  # written by an earlier version
-                if result.get("fallback_reason"):
-                    result["fallback_reason"] = _safe_error_code(result["fallback_reason"])
-                result["original_timestamp"] = history.get("timestamp")
-                result.update(shield)
-                if not _append_audit(pdir, _audit_record(
-                        prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                        source=record_source, mode=mode, profile=primary_profile,
-                        result=result, secrets_masked=secrets_masked, deduped=True,
-                        model=model, system_sha256=system_sha256, attachments=attachments)):
-                    _add_record_warning(result, "audit_log_failed")
-                return result
+        earlier = already_sent(idx, alias, pdir)
+        if earlier is not None:
+            return earlier
+
+    for idx, (alias, pdir) in enumerate(targets):
+        if idx > 0:  # another process may have sent it while the earlier profile was tried
+            earlier = already_sent(idx, alias, pdir)
+            if earlier is not None:
+                return earlier
 
         with _staged_attachments(attachments) as attach_paths:
             extra: dict = {"attach_paths": attach_paths} if attach_paths else {}
