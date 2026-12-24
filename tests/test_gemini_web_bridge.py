@@ -484,8 +484,18 @@ class TestReviewFlow(BridgeTestCase):
         stream = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
                              response_count=1, last_response="부분", stop_visible=True)
         final = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
-                            response_count=1, last_response="최종 답변", stop_visible=False)
+                            response_count=1, last_response="최종 답변", stop_visible=False, reply_finished=True)
         return [initial, sent, stream, final]
+
+    def test_a_reply_without_the_end_marker_is_not_called_complete(self):
+        *before, final = self.success_states()
+        result, *_ = self.run_flow([*before, {**final, "reply_finished": False}],
+                                   requested="Gemini 2.5 Flash", replies={g.FOCUS_INPUT_JS: True})
+        self.assertEqual((result["ok"], result["complete"], result["reply"]), (True, False, "최종 답변"))
+        result, *_ = self.run_flow([*before, {**final, "reply_finished": False, "reply_stopped": True}],
+                                   requested="Gemini 2.5 Flash", replies={g.FOCUS_INPUT_JS: True})
+        self.assertEqual((result["ok"], result["error"], result["sent"], result["partial_reply"]),
+                         (False, "reply_stopped", True, "최종 답변"))
 
     def test_review_opens_new_chat_and_returns_reply(self):
         options = [{"index": 0, "text": "Neon High"}, {"index": 1, "text": "Gemini 2.5 Flash"}]
@@ -853,6 +863,14 @@ class TestAiStudioReviewFlow(BridgeTestCase):
                                response_count=1, last_response="최종 답변 AI Studio", stop_visible=False)
         return [initial, sent, stream, final]
 
+    def test_complete_means_the_end_of_the_reply_was_seen(self):
+        *before, final = self.success_states()
+        for shown in (True, False):
+            with self.subTest(shown=shown):
+                result, *_ = self.run_flow([*before, {**final, "reply_finished": shown}], replies=self.success_replies())
+                self.assertEqual((result["ok"], result["complete"], result["reply"]),
+                                 (True, shown, "최종 답변 AI Studio"))
+
     def test_aistudio_review_opens_new_chat_and_returns_fields(self):
         result, cdp, proc, profile, new_calls, close_calls, target_close = self.run_flow(
             self.success_states(), replies=self.success_replies())
@@ -1019,6 +1037,98 @@ class TestAutoFallbackAndProfiles(BridgeTestCase):
         self.assertEqual(result["fallback_reason"], "paid_api_key_selected")
         self.assertEqual(result["reply"], "web ok")
         self.assertEqual(calls, [("aistudio", "sys rule"), ("web", None)])
+
+    def test_auto_thinks_at_the_low_level_and_says_so(self):
+        """High takes minutes. Whoever names aistudio, or another level, gets what they asked for."""
+        seen = []
+
+        async def fake_single(prompt, **kwargs):
+            seen.append((kwargs["source"], kwargs.get("thinking"), kwargs["model"]))
+            return {"ok": True, "source": kwargs["source"], "reply": "ok",
+                    "thinking_level": kwargs.get("thinking") or g.ai_studio_thinking_level(kwargs["model"])}
+
+        for kwargs, thinking, reported in (
+                ({"source": "auto"}, "Low", ("Low", "High")),
+                ({"source": "auto", "model": "네온 미디엄"}, None, ("Medium", None)),
+                ({"source": "auto", "fallback_web": True}, "Low", ("Low", "High")),
+                ({"source": "aistudio"}, None, ("High", None)),
+                ({"source": "aistudio", "fallback_web": True}, None, ("High", None))):
+            seen.clear()
+            with self.subTest(kwargs=kwargs), mock.patch.object(g, "_run_single_review", fake_single):
+                result = asyncio.run(g.run_review("review this", force=True, **kwargs))
+                self.assertEqual(seen, [("aistudio", thinking, kwargs.get("model", "네온 하이"))])
+                self.assertEqual((result["thinking_level"], result.get("requested_thinking_level")), reported)
+        seen.clear()
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            asyncio.run(g.run_review("review this", source="both", force=True))
+        self.assertEqual([x[:2] for x in seen], [("aistudio", None), ("web", None)])
+
+    def test_a_low_answer_is_not_reused_for_a_call_that_wants_high(self):
+        calls = []
+
+        async def fake_single(prompt, **kwargs):
+            level = kwargs.get("thinking") or "High"
+            calls.append(level)
+            return {"ok": True, "sent": True, "complete": True, "source": "aistudio", "reply": f"{level} 답",
+                    "thinking_level": level}
+
+        plain, named = {"source": "auto"}, {"source": "aistudio", "fallback_web": True}
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            answers = [asyncio.run(g.run_review("review this", **kw)) for kw in (plain, named, plain, named)]
+        self.assertEqual(calls, ["Low", "High"])
+        self.assertEqual([(a["reply"], a["deduped"]) for a in answers],
+                         [("Low 답", False), ("High 답", False), ("Low 답", True), ("High 답", True)])
+
+    def test_both_keeps_the_answer_it_got_instead_of_sending_everything_again(self):
+        calls = []
+
+        async def fake_single(prompt, source="web", **kwargs):
+            calls.append(source)
+            if source == "aistudio":
+                return {"ok": False, "source": source, "error": "empty_reply", "sent": True, "reply_ended": True}
+            return {"ok": True, "sent": True, "source": source, "reply": "web ok"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review("review this", source="both", fallback_profiles="sub1", force=True))
+        self.assertEqual((calls, result["web"]["reply"]), (["aistudio", "web"], "web ok"))
+        self.assertEqual((result["ok"], result["fallback_skipped_reason"]), (False, "sent_no_duplicate"))
+
+    def test_the_level_reaches_the_page(self):
+        options = [{"index": 0, "text": "Low"}, {"index": 1, "text": "High"}]
+        cdp = FakeAiCdp(replies={g.AI_THINKING_STATE_JS: {"found": True, "value": "High Thinking Level"},
+                                 g.AI_THINKING_OPEN_JS: True, g.AI_THINKING_OPTIONS_JS: options,
+                                 g.ai_thinking_click_js(0): True})
+        state = {"model": "Gemini Neon gemini-4-neon"}
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            _, fallback, level = asyncio.run(g.select_ai_studio_model(cdp, "네온 하이", state, "Low"))
+        self.assertEqual((fallback, level), (False, "Low"))
+        self.assertIn(g.ai_thinking_click_js(0), cdp.js_exprs)
+
+    def test_a_thought_without_an_answer_falls_back_to_the_web_site(self):
+        async def fake_single(prompt, **kwargs):
+            if kwargs["source"] == "aistudio":
+                return {"ok": False, "source": "aistudio", "error": "empty_reply", "sent": True,
+                        "reply_ended": True, "thinking_level": "Low"}
+            return {"ok": True, "source": "web", "reply": "web ok", "complete": True}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            result = asyncio.run(g.run_review("review this", source="auto", force=True))
+        self.assertEqual((result["reply"], result["used_source"], result["fallback_reason"]),
+                         ("web ok", "web", "empty_reply"))
+
+    def test_cli_gives_aistudio_time_to_think(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append(kwargs["wait"])
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_review", fake_review):
+            for argv in ([], ["--source", "web"], ["--source", "auto"], ["--source", "both"],
+                         ["--source", "aistudio", "--wait", "90"], ["--mode", "deep-research"],
+                         ["--save-images", "out"]):
+                TestCliJson().invoke(["review", "hi", *argv])
+        self.assertEqual(seen, [600.0, 180.0, 180.0, 600.0, 90.0, 600.0, 180.0])
 
     def test_fallback_web_flag_routes_aistudio_through_auto(self):
         calls = []
@@ -1370,12 +1480,31 @@ class TestDeepResearch(BridgeTestCase):
         self.assertEqual(result["error"], "deep_research_plan_timeout")
         self.assertEqual(result["mode"], "deep-research")
 
+    def test_a_stopped_report_is_not_success(self):
+        initial = fresh_state(model="Neon High")
+        sent = fresh_state(url="https://gemini.google.com/app/conv-cut", turns=1, user_turns=1,
+                           user_texts=["research this"], response_count=0, stop_visible=True, model="Neon High")
+        replies = {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+            g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+            g.FOCUS_INPUT_JS: True,
+            g.CLICK_SEND_JS: True,
+        }
+
+        async def cut_report(*_args):
+            return "쓰다 만 보고서", None, {**sent, "reply_stopped": True}
+
+        with mock.patch.object(g, "_wait_deep_research_reply", cut_report):
+            result, *_ = self.run_deep_flow([initial, sent], replies)
+        self.assertEqual((result["ok"], result["error"], result["sent"]), (False, "reply_stopped", True))
+
 
 AUDIT_FIELDS = {
     "timestamp", "prompt_sha256", "prompt_len", "system_instruction_sha256", "source", "used_source", "mode",
     "model", "profile", "used_profile", "selected_model", "ok", "error", "fallback_triggered",
     "secrets_masked", "conversation_url", "deduped", "request_id", "reply_cache",
-    "fallback_reason", "reply_len", "timings", "fallback_timings",
+    "fallback_reason", "reply_len", "timings", "fallback_timings", "thinking_level", "complete",
 }
 
 
@@ -1992,6 +2121,9 @@ class TestProductionHardening(BridgeTestCase):
         self.assertTrue(result2["complete"])
         self.assertEqual(result2["reply"], "패널 최종 보고서")
         self.assertEqual(result2["profile"], "default")
+
+        result3, *_ = self._flow([{**complete, "reply_stopped": True}], {}, source="fetch-web", wait=5.0, profile=profile)
+        self.assertEqual((result3["status"], result3["complete"]), ("stopped", False))
 
         bad = asyncio.run(g.run_fetch("https://example.com/app/x", profile_dir=profile))
         self.assertFalse(bad["ok"])
@@ -4344,6 +4476,24 @@ class TestPageScripts(BridgeTestCase):
             with self.subTest(body=body[:30]):
                 self.assertEqual(self.turn(body), "")
 
+    def test_the_thinking_time_is_not_an_answer(self):
+        """A finished thought is a turn of its own; its footer once came back as the reply "7m 23s"."""
+        thought = ('<div class="turn-content"><div class="author-label turn-label">Model <span>AM 1:57</span></div>'
+                   '<ms-prompt-chunk><ms-agent-activity-steps><button class="steps-header">Thought</button>'
+                   '</ms-agent-activity-steps></ms-prompt-chunk><div class="turn-information"></div></div>'
+                   '<div class="turn-footer"><span class="model-run-time-pill">7m 23s</span></div>')
+        self.assertEqual(self.node(thought, "__turnMarkdown(root)"), "")
+        self.assertEqual(self.turn("<p>7m 23s</p>"), "7m 23s")  # the same words written by the model
+
+    def test_the_stopped_line_of_the_web_site_is_seen(self):
+        for line, expected in (("대답이 중지되었습니다.", True), ("You stopped this response", True),
+                               ("Gemini는 실수를 할 수 있습니다.", False)):
+            html = (f"<message-content><p>중지 버튼 설명</p></message-content>"
+                    f"<response-info-line><span>{line}</span></response-info-line>")
+            with self.subTest(line=line):
+                self.assertIs(self.node(html, "__replyStopped(document)"), expected)
+        self.assertIs(self.node("<p>대답이 중지되었습니다.</p>", "__replyStopped(document)"), False)
+
     def test_error_text_in_a_turn_is_kept(self):
         self.assertEqual(self.turn("<div>An internal error has occurred.</div>"), "An internal error has occurred.")
 
@@ -4637,6 +4787,23 @@ class TestReplyCompletion(BridgeTestCase):
         text, error, _, _ = self.wait([self.page("앞", stop=True), *pause, self.page("앞부분 끝")])
         self.assertEqual((text, error), ("앞부분 끝", None))
 
+    def test_an_answer_the_page_calls_stopped_is_not_a_success(self):
+        cut = {**self.page("앞부분만"), "reply_stopped": True}
+        text, error, last, took = self.wait([self.page("앞", stop=True), cut])
+        self.assertEqual((text, error), (None, "reply_stopped"))
+        self.assertLess(took, 10)
+        failed = {"ok": False, "sent": True, "source": "web", "error": error, **g._partial_reply(last, 0)}
+        self.assertEqual(failed["partial_reply"], "앞부분만")
+        self.assertEqual(g._no_resend_reason(failed), "sent_no_duplicate")
+        self.assertFalse(g._is_cacheable_result(failed))
+
+    def test_a_thought_that_ends_without_an_answer_is_an_empty_reply(self):
+        """The thinking turn counts as a turn but has no text; this once was a reply of 6 characters."""
+        text, error, _, took = self.wait([self.page(stop=True), self.page(done=True)], wait=400)
+        self.assertEqual((text, error), (None, "empty_reply"))
+        text, error, _, _ = self.wait([self.page(stop=True), self.page()], wait=60)
+        self.assertEqual((text, error), (None, "timeout"))
+
     def test_only_a_shown_end_makes_an_empty_reply_that_may_fall_back(self):
         text, error, last, took = self.wait([self.page(stop=True), self.page(done=True)], wait=400)
         self.assertEqual((text, error), (None, "empty_reply"))
@@ -4735,6 +4902,18 @@ class TestTimings(BridgeTestCase):
         with mock.patch.object(g.time, "monotonic", return_value=30.0):
             timings = g._stage_timings({"stages": [("browser", 1.0), ("page", 4.0), ("setup", 6.0)]}, 0.0)
         self.assertEqual(timings, {"browser": 1.0, "page": 3.0, "setup": 2.0, "input": 24.0, "total": 30.0})
+
+    def test_audit_record_keeps_the_level_and_whether_the_end_was_seen(self):
+        def record(result):
+            row = g._audit_record(prompt_sha256="0" * 64, prompt_len=1, source="auto", mode="standard",
+                                  profile="default", result=result, secrets_masked=0, deduped=False, model="m")
+            return row["thinking_level"], row["complete"]
+        self.assertEqual(record({"ok": True, "complete": True, "thinking_level": "Low"}), ("Low", True))
+        self.assertEqual(record({"ok": True, "complete": False}), (None, False))
+        self.assertEqual(record({"ok": False, "error": "busy"}), (None, False))
+        studio, web = {"complete": True, "thinking_level": "High"}, {"complete": False}
+        self.assertEqual(record({"ok": True, "aistudio": studio, "web": web}), ("High", False))
+        self.assertEqual(record({"ok": True, "aistudio": studio, "web": studio}), ("High", True))
 
     def test_audit_record_tells_why_it_fell_back(self):
         record = g._audit_record(

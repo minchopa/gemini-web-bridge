@@ -135,9 +135,14 @@ GEMINI_PREFIX = "https://gemini.google.com"
 AI_STUDIO_URL = "https://aistudio.google.com/prompts/new_chat"
 AI_STUDIO_PREFIX = "https://aistudio.google.com"
 AI_STUDIO_DEFAULT_THINKING = "High"
+# source=auto is for everyday requests. High thinks for 2 to 7 minutes before it writes, Low for about
+# half a minute; on code with planted defects Low found nearly as many, Gemini web about half (README).
+AI_STUDIO_AUTO_THINKING = "Low"
 DEFAULT_MODEL = "네온 하이"
 DEFAULT_WAIT = 180.0
 DEEP_RESEARCH_WAIT = 600.0
+# AI Studio at the High level mostly thinks for 2 to 7 minutes (measured 2026-12).
+AI_STUDIO_WAIT = 600.0
 LOAD_WAIT = 40.0
 SETTLE_S = 1.5
 POLL_S = 2.0
@@ -1337,11 +1342,13 @@ const __stopVisible = () => {
 };
 // An AI Studio turn as Markdown, read from the elements themselves: innerText of a detached copy has
 // no line breaks at all. Thoughts, buttons, the "Model 6:13 PM" label and the "6:13 PM · 26.1s"
-// footer (or "Still running · 1m 02s") are not part of the answer.
+// footer (or "Still running · 1m 02s") are not part of the answer. Neither is the footer of a turn
+// that only thought: it holds the thinking time ("7m 23s"), which once was returned as the answer.
 const __turnJunkTags = new Set(['MS-THOUGHT-CHUNK', 'MS-THOUGHT', 'MS-AGENT-ACTIVITY-STEPS',
   'MS-CHAT-TURN-OPTIONS', 'MAT-EXPANSION-PANEL-HEADER', 'MAT-MENU', 'MAT-ICON', 'BUTTON', 'SCRIPT', 'STYLE', 'SVG']);
 const __turnJunkClasses = ['thought-container', 'thinking-block', 'initial-working-trace', 'author-label',
-  'turn-action-strip-divider', 'turn-action-strip-feedback', 'turn-action-strip-meta', 'turn-stream-status', 'actions-container',
+  'turn-action-strip-divider', 'turn-action-strip-feedback', 'turn-action-strip-meta', 'turn-stream-status', 'turn-footer', 'model-run-time-pill',
+  'actions-container',
   'material-symbols-outlined', 'katex-html'];
 const __turnMarkdown = (turn) => {
   const tag = (n) => (n.tagName || '').toUpperCase();
@@ -1424,6 +1431,9 @@ const __responseText = (el) => {
   }
   return text;
 };
+// Gemini web's own line under an answer that was cut short: "대답이 중지되었습니다." / "You stopped this response".
+const __replyStopped = (el) => !!el && [...el.querySelectorAll('response-info-line')]
+  .some(line => /(중지|중단|stopped|interrupted)/i.test(line.textContent || ''));
 const __imageScope = () => {
   const respEls = [...document.querySelectorAll('model-response')];
   if (respEls.length) return respEls[respEls.length - 1];
@@ -1524,6 +1534,7 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
     response_count: allResponses.length,
     last_response: allResponses.length ? allResponses[allResponses.length - 1] : '',
     reply_finished: !!(responseEls.length && responseEls[responseEls.length - 1].querySelector('message-actions')),
+    reply_stopped: __replyStopped(responseEls[responseEls.length - 1]),
     deep_research_report: drReport,
     deep_research_panel: !!drPanel,
     stop_visible: __stopVisible(),
@@ -2972,6 +2983,7 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
     both = {name: result[name] for name in ("aistudio", "web") if isinstance(result.get(name), dict)}
     timings = {name: part.get("timings") for name, part in both.items()} or result.get("timings")
     replies = [part.get("reply") for part in both.values()] or [result.get("reply")]
+    answered = list(both.values()) or [result]
     return {
         **attached,
         "timestamp": timestamp or _iso_now(),
@@ -2985,7 +2997,9 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "profile": profile,
         "used_profile": result.get("used_profile") or result.get("profile") or profile,
         "selected_model": result.get("selected_model"),
+        "thinking_level": (both.get("aistudio") or result).get("thinking_level"),
         "ok": bool(result.get("ok")),
+        "complete": all(part.get("complete") is True for part in answered),
         "error": _safe_error_code(result.get("error")),
         "fallback_triggered": bool(result.get("fallback_triggered")),
         "fallback_reason": _safe_error_code(result.get("fallback_reason")),
@@ -3245,8 +3259,9 @@ def _thinking_text_matches(text: str, target: str) -> bool:
     return bool(target_norm and (target_norm in tokens or target_norm == " ".join(tokens)))
 
 
-async def select_ai_studio_thinking(cdp: Cdp, requested: str, state: dict | None = None) -> str | None:
-    target = ai_studio_thinking_level(requested)
+async def select_ai_studio_thinking(cdp: Cdp, requested: str, state: dict | None = None,
+                                    level: str | None = None) -> str | None:
+    target = level or ai_studio_thinking_level(requested)
     current_raw = ""
     try:
         res = await cdp.js(AI_THINKING_STATE_JS)
@@ -3285,10 +3300,11 @@ async def select_ai_studio_thinking(cdp: Cdp, requested: str, state: dict | None
     return target
 
 
-async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | None, bool, str | None]:
+async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict,
+                                 level: str | None = None) -> tuple[str | None, bool, str | None]:
     current = clean_model_label(state.get("model"))
     if not requested or not requested.strip():
-        return current, False, await select_ai_studio_thinking(cdp, requested, state)
+        return current, False, await select_ai_studio_thinking(cdp, requested, state, level)
     base = _strip_thinking_tokens(requested) or requested.strip()
     chosen: str | None = None
     fallback = False
@@ -3322,7 +3338,7 @@ async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict) -> tuple
                 else:
                     await asyncio.sleep(0.5)
                     chosen = " ".join(_option_text(options[idx]).split())[:200] or current
-    thinking = await select_ai_studio_thinking(cdp, requested, state)
+    thinking = await select_ai_studio_thinking(cdp, requested, state, level)
     return chosen or current, bool(fallback), thinking
 
 
@@ -3790,10 +3806,11 @@ async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: flo
 
 # A finished reply is one that stopped changing. The last lines can appear up to a second after the
 # stop button went away, so "not generating" alone is not enough. With the page's own end-of-reply
-# controls on screen a shorter quiet time will do.
+# controls on screen a shorter quiet time will do. Every normal reply showed them, so text without
+# them is waited for much longer and then returned with "complete": false.
 REPLY_POLL_S = 1.0
 QUIET_POLLS_FINISHED = 3
-QUIET_POLLS_UNMARKED = 6
+QUIET_POLLS_UNMARKED = 20
 EMPTY_REPLY_S = 5.0
 
 
@@ -3826,6 +3843,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
             else:
                 prev_text = text
                 stable = 1
+            if stable >= QUIET_POLLS_FINISHED and last.get("reply_stopped"):
+                return None, "reply_stopped", last
             if stable >= (QUIET_POLLS_FINISHED if last.get("reply_finished") else QUIET_POLLS_UNMARKED):
                 return text, None, last
         else:
@@ -3845,6 +3864,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
 def _no_reply_detail(error: str, wait: float) -> str:
     if error == "empty_reply":
         return "generation ended without any answer text"
+    if error == "reply_stopped":
+        return "the page says the answer was stopped before its end; partial_reply holds what was written"
     return f"no stable reply within {wait:g}s"
 
 
@@ -4077,7 +4098,8 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
 
 async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                                 state_timeout: float, system_instruction: str | None = None,
-                                progress: dict | None = None, attach_paths=None) -> dict:
+                                progress: dict | None = None, attach_paths=None,
+                                thinking: str | None = None) -> dict:
     state = await _wait_state(cdp, state_timeout, state_js=AI_STUDIO_STATE_JS)
     if state.get("login_required"):
         return {"ok": False, "error": "logged_out", "source": "aistudio",
@@ -4109,7 +4131,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     if system_instruction is not None:
         system_applied = await apply_ai_studio_system_instruction(cdp, system_instruction)
 
-    selected_model, model_fallback, thinking_level = await select_ai_studio_model(cdp, model, state)
+    selected_model, model_fallback, thinking_level = await select_ai_studio_model(cdp, model, state, thinking)
 
     if attach_paths:
         attach_error = await _attach_files(cdp, attach_paths)
@@ -4181,7 +4203,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         return _aistudio_reply_error_payload(
             err_detail, conv_url, selected_model, model_fallback, thinking_level, model)
     return {
-        "ok": True, "sent": True, "complete": True,
+        "ok": True, "sent": True, "complete": bool(final_state.get("reply_finished")),
         "source": "aistudio",
         "api_key_status": "no_api_key_selected",
         "conversation_url": conv_url,
@@ -4240,7 +4262,13 @@ def _no_resend_reason(result) -> str | None:
     if not isinstance(result, dict) or result.get("ok"):
         return None
     if result.get("source") == "both" and result.get("error") != "interrupted":
-        return _no_resend_reason(result.get("aistudio")) or _no_resend_reason(result.get("web"))
+        parts = [result.get(name) for name in ("aistudio", "web") if isinstance(result.get(name), dict)]
+        reason = next(filter(None, map(_no_resend_reason, parts)), None)
+        if reason:
+            return reason
+        if any(part.get("ok") for part in parts) and any(part.get("sent") and not part.get("ok") for part in parts):
+            return "sent_no_duplicate"  # both got the prompt and one answered: keep that answer
+        return None
     error = result.get("error")
     if error in ("no_images_found", "image_save_failed"):
         return "image_request_sent_no_duplicate"
@@ -4555,7 +4583,7 @@ attachment_upload_timeout bridge_failed browser_already_running browser_crashed 
 browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
 deep_research_unavailable doctor_failed empty_reply image_save_failed input_mismatch input_missing interrupted
 invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
-logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected
+logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected reply_stopped
 send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
 """.split())
 UNKNOWN_ERROR = "unknown_error"
@@ -4578,7 +4606,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             source: str, system_instruction: str | None, mode: str,
                             save_images=None, require_images: bool = False,
                             temp_chat: bool = True, no_sandbox: bool = False,
-                            attach_paths=None, browser_opts: BrowserOptions | None = None) -> dict:
+                            attach_paths=None, browser_opts: BrowserOptions | None = None,
+                            keep_level: bool = False) -> dict:
     async def single(src: str, **kwargs) -> dict:
         if no_sandbox:
             kwargs["no_sandbox"] = True
@@ -4600,8 +4629,12 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         return {"ok": bool(aistudio.get("ok") and web.get("ok")), "source": "both",
                 "aistudio": aistudio, "web": web}
     if source == "auto":
+        asked = ai_studio_thinking_level(model)
+        quick = {} if keep_level or asked != "High" else {"thinking": AI_STUDIO_AUTO_THINKING}
         primary = await single(
-            "aistudio", system_instruction=system_instruction, mode="standard")
+            "aistudio", system_instruction=system_instruction, mode="standard", **quick)
+        if quick and primary.get("thinking_level"):
+            primary["requested_thinking_level"] = asked
         if primary.get("ok"):
             result = dict(primary)
             result.update({"source": "auto", "used_source": "aistudio",
@@ -4658,8 +4691,11 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
             source = "web"
     if mode == "deep-research" and source != "web":
         source = "web"
-    if fallback_web and source in ("aistudio", "auto"):
+    keep_level = bool(fallback_web and source == "aistudio")  # aistudio was named: use the level asked for
+    if keep_level:
         source = "auto"
+    # The Low answer of a plain auto call must not be reused for a call that asked for High.
+    record_source = "aistudio+web" if keep_level else source
     if source not in ("web", "aistudio", "both", "auto"):
         return {"ok": False, "error": "invalid_source", "detail": f"unknown source: {source}",
                 **_shield_fields(secret_shield)}
@@ -4713,7 +4749,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
     for idx, (alias, pdir) in enumerate(targets):
         if save_images is None and not force and dedupe_window > 0:
             action, payload, history, cache_mtime = _dedupe_decision(
-                pdir, prompt_sha256, mode, source, system_sha256, model_key, dedupe_window,
+                pdir, prompt_sha256, mode, record_source, system_sha256, model_key, dedupe_window,
                 attachments_sha256=attachments_sha256)
             if action == "block":
                 # Never fall through to a send (or to the next profile): an identical request
@@ -4729,7 +4765,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 _warn_record_failure("dedupe_cache_unverified")
                 if not _append_audit(pdir, _audit_record(
                         prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                        source=source, mode=mode, profile=primary_profile,
+                        source=record_source, mode=mode, profile=primary_profile,
                         result=result, secrets_masked=secrets_masked, deduped=False,
                         model=model, system_sha256=system_sha256, attachments=attachments)):
                     _add_record_warning(result, "audit_log_failed")
@@ -4756,7 +4792,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 result.update(shield)
                 if not _append_audit(pdir, _audit_record(
                         prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                        source=source, mode=mode, profile=primary_profile,
+                        source=record_source, mode=mode, profile=primary_profile,
                         result=result, secrets_masked=secrets_masked, deduped=True,
                         model=model, system_sha256=system_sha256, attachments=attachments)):
                     _add_record_warning(result, "audit_log_failed")
@@ -4766,6 +4802,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
             extra: dict = {"attach_paths": attach_paths} if attach_paths else {}
             if browser_opts is not None:
                 extra["browser_opts"] = browser_opts
+            if keep_level:
+                extra["keep_level"] = True
             result = await _run_source_chain(
                 masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
                 system_instruction=masked_system, mode=mode, save_images=save_images,
@@ -4787,7 +4825,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
             if save_images is not None:
                 reply_cache = REPLY_CACHE_IMAGE_RUN
             else:
-                cache_file = _reply_cache_file(pdir, prompt_sha256, mode, source,
+                cache_file = _reply_cache_file(pdir, prompt_sha256, mode, record_source,
                                                system_sha256, model=model_key,
                                                attachments_sha256=attachments_sha256)
                 if _is_cacheable_result(result):
@@ -4807,7 +4845,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                         _record_failure(result, "reply_cache_failed")
             if not _append_audit(pdir, _audit_record(
                     prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                    source=source, mode=mode, profile=primary_profile,
+                    source=record_source, mode=mode, profile=primary_profile,
                     result=result, secrets_masked=secrets_masked, deduped=False,
                     model=model, system_sha256=system_sha256, attachments=attachments, reply_cache=reply_cache)):
                 _add_record_warning(result, "audit_log_failed")
@@ -4818,7 +4856,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         # Every profile that was tried gets its own record, not only the last one.
         if not _append_audit(pdir, _audit_record(
                 prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                source=source, mode=mode, profile=primary_profile,
+                source=record_source, mode=mode, profile=primary_profile,
                 result=result, secrets_masked=secrets_masked, deduped=False,
                 model=model, system_sha256=system_sha256, attachments=attachments)):
             _add_record_warning(result, "audit_log_failed")
@@ -4920,7 +4958,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               mode: str = "standard", save_images=None,
                               require_images: bool = False, temp_chat: bool = True,
                               no_sandbox: bool = False, progress: dict | None = None,
-                              attach_paths=None,
+                              attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
@@ -4970,7 +5008,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return await _review_aistudio_page(
                     cdp, prompt, model, wait, LOAD_WAIT if launched else 25,
                     system_instruction=system_instruction, progress=progress,
-                    attach_paths=attach_paths)
+                    attach_paths=attach_paths, thinking=thinking)
 
         # Context isolation: never reuse an existing tab; always create a new one at /app.
         ws_url, target_id = await _new_target(port, GEMINI_APP_URL)
@@ -5095,6 +5133,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     cdp, baseline_responses, wait)
             else:
                 reply, reply_err, final_state = await _wait_reply(cdp, baseline_responses, wait)
+            if not reply_err and not image_metas and final_state.get("reply_stopped"):
+                reply_err = "reply_stopped"
             if not reply_err:
                 _stage_done(progress, "reply")
             if isinstance(reply, str):
@@ -5117,7 +5157,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         "requested_model": model, **temp_meta}
             result = {
-                "ok": True, "sent": True, "complete": True,
+                "ok": True, "sent": True,
+                "complete": (mode == "deep-research" or save_images is not None
+                             or bool(final_state.get("reply_finished"))),
                 "source": "web",
                 "mode": mode,
                 "conversation_url": conv_url,
@@ -5254,11 +5296,12 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                 stop = bool(state.get("stop_visible"))
                 model = clean_model_label(state.get("model"))
                 if reply and not stop:
+                    stopped = bool(state.get("reply_stopped"))
                     return {"ok": True, "source": source, "profile": alias,
                             "used_profile": alias,
                             "conversation_url": conv_url, "url": conv_url,
                             "requested_url": url,
-                            "status": "complete", "complete": True,
+                            "status": "stopped" if stopped else "complete", "complete": not stopped,
                             "in_progress": False, "timed_out": False,
                             "reply": reply, "stop_visible": False,
                             "selected_model": model}
@@ -5581,9 +5624,11 @@ def build_parser() -> argparse.ArgumentParser:
                           f"(up to {MAX_ATTACHMENTS}, {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB each; "
                           "secrets are masked in the uploaded copy)")
     rev.add_argument("--source", choices=("aistudio", "web", "both", "auto"), default="aistudio",
-                     help="backend to use (default: aistudio)")
+                     help="backend to use (default: aistudio). auto: aistudio at the Low thinking level, "
+                          "which answers in about a minute, then web; aistudio and both use the level in "
+                          "--model, and High takes 3 to 8 minutes")
     rev.add_argument("--fallback-web", dest="fallback_web", action="store_true",
-                     help="try aistudio first and automatically fall back to web on failure")
+                     help="with --source aistudio: keep its thinking level, and fall back to web on failure")
     rev.add_argument("--mode", choices=("standard", "deep-research"), default="standard",
                      action=_ModeAction, help="review mode (default: standard)")
     rev.add_argument("--profile", default="default", help="profile alias (default: default)")
@@ -5594,6 +5639,7 @@ def build_parser() -> argparse.ArgumentParser:
     rev.add_argument("--wait", type=float, default=_DefaultWait(DEFAULT_WAIT),
                      action=_WaitAction,
                      help=f"seconds to wait for a stable reply (default: {DEFAULT_WAIT:g}; "
+                          f"{AI_STUDIO_WAIT:g} for --source aistudio or both; "
                           f"{DEEP_RESEARCH_WAIT:g} for deep-research)")
     rev.add_argument("--system-instruction", dest="system_instruction", default=None,
                      help="optional AI Studio system instruction text")
@@ -5739,8 +5785,12 @@ def main(argv: list[str] | None = None) -> None:
             prompt = resolve_prompt(args.prompt, args.prompt_file)
             system_instruction = resolve_system_instruction(
                 args.system_instruction, args.system_file)
+            wait = args.wait
+            if (isinstance(wait, _DefaultWait) and args.source in ("aistudio", "both")
+                    and not getattr(args, "save_images", None)):  # images always come from web
+                wait = AI_STUDIO_WAIT
             review_kwargs = {"source": args.source or "aistudio", "model": args.model,
-                             "wait": max(1.0, float(args.wait)),
+                             "wait": max(1.0, float(wait)),
                              "mode": getattr(args, "mode", "standard") or "standard"}
             if getattr(args, "profile", "default") not in (None, "", "default"):
                 review_kwargs["profile"] = args.profile

@@ -103,8 +103,8 @@ cat > "$BOT_HOME/SOUL.md" <<'SOUL_EOF'
 - 컨텍스트 격리(필수): 매 요청마다 반드시 새 채팅(`/prompts/new_chat` 또는 `/app`)으로 실행한다. 이전 대화 맥락을 이어 쓰지 않는다. 다른 봇이 나를 호출할 때도 `--chat new`로 호출하도록 안내한다.
 - 라우팅 기준(명시 우선, 미지정 시 자동 판정):
   - 호출자(사용자나 다른 봇)가 `--source`나 `--mode`를 지정하면 그대로 실행한다.
-  - 일반 코드리뷰·대규모 diff·설계 검토(기본): `--source auto --model "네온 하이" --fallback-profiles sub1` (1순위 `default` AI Studio `No API key selected` + Neon High → 실패·쿼터 초과 시 공홈 Neon High, 이어서 보조 계정 `sub1`으로 자동 폴백). 보조 계정이 없으면 `--fallback-profiles`를 뺀다.
-  - 보안·핵심 아키텍처 중요 변경: `--source both --model "네온 하이"` (AI Studio + 공홈 교차 검수).
+  - 일반 코드리뷰·대규모 diff·설계 검토(기본): `--source auto --model "네온 하이" --fallback-profiles sub1` (1순위 `default` AI Studio `No API key selected` + Neon, 사고 수준 Low로 약 1분 → 실패·쿼터 초과 시 공홈 Neon High, 이어서 보조 계정 `sub1`으로 자동 폴백). 보조 계정이 없으면 `--fallback-profiles`를 뺀다.
+  - 보안·핵심 아키텍처 중요 변경: `--source both --model "네온 하이" --wait 600` (AI Studio High + 공홈 교차 검수, 3~8분).
   - 시장·경쟁사·최신 트렌드·다출처 웹 근거가 필요한 아이디어·기획: `--mode deep-research` (공홈 Deep Research, 3~10분 소요).
 - 유료 API 키 차단: AI Studio 호출 시 `No API key selected` 가드를 우회하지 않는다. `paid_api_key_selected` 오류가 나면 자동 폴백(공홈) 또는 즉시 보고한다.
 - 멀티 계정 프로필: 추가 계정이 등록되어 있으면(`gemini-web-bridge profiles`) `--profile` 또는 `--fallback-profiles`로 한도 초과 시 백업 계정을 활용할 수 있다.
@@ -140,13 +140,13 @@ description: AI Studio 웹(No API key selected) 새 채팅 및 Gemini 공홈 웹
 ```bash
 B=~/Projects/gemini-web-bridge/gemini-web-bridge
 
-# 1) 기본 코드리뷰 (1순위 default AI Studio Neon High → 실패 시 공홈 및 보조 계정 sub1 자동 폴백)
+# 1) 기본 코드리뷰 (1순위 default AI Studio Neon, 사고 수준 Low → 실패 시 공홈 및 보조 계정 sub1 자동 폴백)
 $B review --source auto --profile default --fallback-profiles sub1 --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 180
 
 # 2) AI Studio / 공홈 지정 또는 교차 검수(both)
-$B review --source aistudio --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 180
+$B review --source aistudio --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 600
 $B review --source web --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 180
-$B review --source both --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 180
+$B review --source both --prompt-file /tmp/review-prompt.txt --model "네온 하이" --wait 600
 
 # 3) 공홈 Deep Research (시장·경쟁사·최신 사례 기반 심층 아이디어/기획, 기본 --wait 600초)
 $B review --mode deep-research --prompt-file /tmp/research-prompt.txt --wait 600
@@ -176,6 +176,7 @@ $B status --source web
 
 ## 2. 결과 해석 (JSON)
 - `ok: true, complete: true`: `reply`가 결과 본문이다. `used_source`, `selected_model`, `thinking_level`, `fallback_triggered`, `temporary_chat`, `temporary_chat_fallback_reason`, `conversation_url`(임시채팅은 `null`)을 함께 정리해 보고한다. 타임아웃 시 `fetch`로 이어 받아야 하는 공홈 작업은 `--no-temp-chat`을 사용한다.
+- `ok: true, complete: false`: 답변 끝 표시를 확인하지 못했다. 잘렸을 수 있다고 분명히 적어 보고한다.
 - `error: paid_api_key_selected`: AI Studio에 유료 API 키가 연결된 상태이므로 전송을 차단했다(`--source auto`면 공홈으로 자동 폴백). 사용자에게 `No API key selected` 확인을 안내한다.
 - `error: logged_out` 또는 `no_profile`: 아래 3번 절차로 1회 수동 로그인을 안내한다.
 - `error: busy`: 같은 프로필에서 다른 호출이 진행 중이다. 잠시 뒤 재시도하거나 다른 `--profile`을 사용한다.

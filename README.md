@@ -28,9 +28,19 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 
 `review --source auto --fallback-profiles sub1` 기준으로 다음 순서로 시도합니다.
 
-1. `default` 프로필의 AI Studio 새 채팅(`No API key selected` 상태에서만 전송)
+1. `default` 프로필의 AI Studio 새 채팅, 사고 수준 Low(`No API key selected` 상태에서만 전송)
 2. 실패하면 같은 프로필의 Gemini 웹(공홈)
 3. 그래도 실패하면 `sub1` 프로필에서 1~2를 다시
+
+`auto`는 `--model "네온 하이"`여도 AI Studio를 사고 수준 Low로 돌립니다. High는 답을 쓰기 전에 몇 분씩 생각하기 때문입니다. 결과의 `thinking_level`이 실제 수준, `requested_thinking_level`이 요청한 수준입니다. High가 필요하면 `--source aistudio`(공홈 폴백은 `--fallback-web` 추가)나 `--source both`를 쓰고 `--wait`를 600초 이상으로 잡으세요. `네온 미디엄`처럼 다른 수준을 적으면 `auto`도 그대로 따릅니다.
+
+이 저장소 코드에 결함을 일부러 심어 비교한 결과입니다(2026-12-25, 입력마다 1~5회, 사이트 상태에 따라 달라질 수 있음).
+
+| 입력(심은 결함) | AI Studio High | AI Studio Low | 공홈(사고 수준 높음) |
+| --- | --- | --- | --- |
+| 21KB(6개) | 162초, 6개 | 42~49초, 6개 | 18초, 5~6개 |
+| 44KB(8개) | 193~200초, 8개 | 45~49초(5회 중 1회는 122초), 7개 | 17~19초, 4개 |
+| 86KB(18개) | 214초, 17개 | 59~71초, 15~16개 | 20~22초, 7~8개 |
 
 이미 전송된 뒤의 타임아웃(`sent_timeout_no_duplicate`)이나 그 밖의 실패(`sent_no_duplicate`), 이미지 요청 실패처럼 다시 보내면 중복 전송이 되는 경우에는 폴백하지 않고 그대로 보고합니다. AI Studio에 유료 API 키가 선택되어 있으면 `paid_api_key_selected`로 전송을 막습니다.
 
@@ -73,7 +83,7 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 ### 감사 로그와 중복 전송 방지
 
-- 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 첨부는 개수, 파일 이름, 크기, 가린 뒤 내용의 SHA-256을 남깁니다. 답변은 길이만, 폴백은 사유와 단계별 소요 시간을 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
+- 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 첨부는 개수, 파일 이름, 크기, 가린 뒤 내용의 SHA-256을 남깁니다. 답변은 길이와 완료 확인 여부만, 폴백은 사유와 단계별 소요 시간을 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
 - 같은 프롬프트, 같은 시스템 지시(마스킹 후 해시), 같은 첨부 파일(이름과 가린 뒤 내용), 같은 모드·백엔드, 같은 요청 모델(`--model`, 대소문자·공백·기호 차이는 무시)로 짧은 시간 안에 다시 부르면 브라우저를 띄우지 않고 캐시된 성공 결과를 돌려줍니다(`deduped: true`). 기본 창은 일반 60초, Deep Research 3600초이고 `--dedupe-window 0` 또는 `--force`로 끕니다. 캐시 저장에 실패해도 응답은 그대로 반환하고 자동 재전송하지 않으며 stderr와 `record_warnings`로 알립니다.
 - 성공한 전송마다 `request_id`를 만들어 감사 기록과 캐시 파일에 같이 남깁니다. 중복 판정 때는 창 안의 가장 최근 성공 기록과 캐시의 `request_id`가 일치할 때만 캐시 답변을 돌려줍니다. 캐시가 없거나 손상됐거나 다른 요청의 것이면(예: 캐시 교체 실패 뒤 옛 캐시가 남은 경우) 이전 답을 돌려주지도, 자동으로 다시 보내지도 않고 `dedupe_cache_unverified` 오류와 `reason`(`missing`, `corrupt`, `mismatch`, `cache_legacy`, `audit_legacy`, `skipped`, `audit_missing`, `audit_corrupt`, `audit_unmatched`)을 반환합니다. 이전 대화를 확인한 뒤 다시 보내려면 `--force`를 씁니다.
 - 감사 로그가 없거나 손상됐거나 해당 기록이 빠졌는데 창 안에 쓰인 캐시 파일이 있으면, 이미 보낸 요청을 대조할 수 없으므로 다시 보내지 않고 같은 오류(`audit_missing`, `audit_corrupt`, `audit_unmatched`)로 멈춥니다.
@@ -157,9 +167,9 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 ./gemini-web-bridge review --source auto --fallback-profiles sub1 --prompt-file /tmp/review.txt --model "네온 하이" --wait 180
 
 # 백엔드 지정, 교차 검수
-./gemini-web-bridge review --source aistudio --prompt-file /tmp/review.txt
+./gemini-web-bridge review --source aistudio --prompt-file /tmp/review.txt --wait 600
 ./gemini-web-bridge review --source web --prompt-file /tmp/review.txt
-./gemini-web-bridge review --source both --prompt-file /tmp/review.txt
+./gemini-web-bridge review --source both --prompt-file /tmp/review.txt --wait 600
 
 # 긴 코드·문서는 파일로 첨부
 ./gemini-web-bridge review "첨부한 코드를 리뷰해 주세요." --source auto --attach src/main.py --attach docs/spec.md
@@ -183,19 +193,19 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 ./gemini-web-bridge fetch "https://gemini.google.com/app/<대화ID>" --wait 30
 ```
 
-프롬프트는 인자, `--prompt-file`, 또는 `-`(표준입력)로 줄 수 있습니다. AI Studio에는 `--system-instruction` 또는 `--system-file`로 시스템 지시문을 넣을 수 있습니다.
+프롬프트는 인자, `--prompt-file`, 또는 `-`(표준입력)로 줄 수 있습니다. `--wait`의 기본값은 180초이고, `--source aistudio`(생략 시 기본)·`both`와 Deep Research는 600초입니다. AI Studio에는 `--system-instruction` 또는 `--system-file`로 시스템 지시문을 넣을 수 있습니다.
 
 ## 결과 JSON 읽기
 
 | 필드 | 뜻 |
 | --- | --- |
-| `ok`, `complete` | 성공 여부와 답변 완료 여부 |
+| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research와 이미지 모드는 끝 표시를 확인하지 않고 `true`를 주며, `fetch`의 `complete`는 생성 중도 중단 상태도 아니라는 뜻 |
 | `reply` | 답변 본문 |
 | `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
 | `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
 | `used_source`, `fallback_triggered`, `fallback_reason` | 실제 쓴 백엔드와 폴백 여부, 사유 코드(원문 오류는 넣지 않음) |
 | `used_profile`, `profile_fallback_triggered` | 실제 쓴 계정 프로필 |
-| `selected_model`, `model_fallback`, `thinking_level` | 실제 고른 모델 |
+| `selected_model`, `model_fallback`, `thinking_level`, `requested_thinking_level` | 실제 고른 모델과 사고 수준, `auto`가 수준을 낮췄으면 원래 요청한 수준 |
 | `temporary_chat`, `temporary_chat_fallback_reason` | 공홈 임시채팅 사용 여부와 사유 |
 | `conversation_url`, `conversation_fetchable` | 대화 주소(임시채팅이면 `null`) |
 | `deduped` | 캐시된 결과를 돌려줬는지 |
@@ -205,7 +215,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
 | `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
 | `send_unclear` | 전송 버튼이 눌렸는지 알 수 없음. 보냈을 수 있으므로 다른 백엔드나 프로필로 다시 보내지 않음 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(본문 없이 생성이 끝남), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
+| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
 
 ## 테스트
 
