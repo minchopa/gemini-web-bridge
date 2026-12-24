@@ -1079,6 +1079,67 @@ class TestAutoFallbackAndProfiles(BridgeTestCase):
         self.assertEqual([(a["reply"], a["deduped"]) for a in answers],
                          [("Low 답", False), ("High 답", False), ("Low 답", True), ("High 답", True)])
 
+    def test_an_answer_without_a_confirmed_end_is_neither_reused_nor_sent_again(self):
+        for source, cut in (("auto", "aistudio"), ("both", "aistudio"), ("both", "web")):
+            calls = []
+
+            async def fake_single(prompt, source="web", **kwargs):
+                calls.append(source)
+                return {"ok": True, "sent": True, "complete": source != cut, "source": source, "reply": f"{source} 답"}
+
+            def ask(**kw):
+                return asyncio.run(g.run_review(f"review {source} {cut}", source=source, **kw))
+
+            with self.subTest(source=source, cut=cut), mock.patch.object(g, "_run_single_review", fake_single):
+                first = ask()
+                sent = len(calls)
+                caches = [json.loads(p.read_text(encoding="utf-8")) for p in g.BRIDGE.rglob("reply_cache/*.json")]
+                self.assertIn({"ok": False, "reply_cache": "skipped", "request_id": first["request_id"]}, caches)
+                again = ask()
+                self.assertEqual((first["ok"], again["ok"]), (True, False))
+                self.assertEqual((again["error"], again["reason"], again["sent"], again["deduped"]),
+                                 ("dedupe_cache_unverified", "skipped", False, False))
+                self.assertEqual(len(calls), sent)
+                self.assertTrue(ask(force=True)["ok"])
+                self.assertEqual(len(calls), 2 * sent)
+
+    def test_an_unfinished_answer_cached_by_an_earlier_version_is_not_reused(self):
+        for source, cut in (("auto", "aistudio"), ("both", "web")):
+            calls = []
+
+            async def fake_single(prompt, source="web", **kwargs):
+                calls.append(source)
+                return {"ok": True, "sent": True, "complete": source != cut, "source": source, "reply": "앞부분"}
+
+            with self.subTest(source=source), mock.patch.object(g, "_run_single_review", fake_single):
+                with mock.patch.object(g, "_is_unfinished_result", return_value=False):
+                    asyncio.run(g.run_review(f"review {source}", source=source))
+                sent = len(calls)
+                again = asyncio.run(g.run_review(f"review {source}", source=source))
+                self.assertEqual((again["ok"], again.get("reason"), len(calls)), (False, "skipped", sent))
+
+    def test_an_answer_from_a_fallback_profile_is_not_sent_again_to_the_first_one(self):
+        for complete in (False, True):
+            calls = []
+
+            async def fake_single(prompt, source="web", **kwargs):
+                calls.append(Path(kwargs["profile_dir"]).parent.name)
+                if len(calls) <= 2:  # the first profile is busy for the first call only
+                    return {"ok": False, "source": source, "error": "busy"}
+                return {"ok": True, "sent": True, "complete": complete, "source": source, "reply": "답"}
+
+            def ask(**kw):
+                return asyncio.run(g.run_review(f"review {complete}", source="auto", fallback_profiles="sub1", **kw))
+
+            with self.subTest(complete=complete), mock.patch.object(g, "_run_single_review", fake_single):
+                first, again = ask(), ask()
+                self.assertEqual(calls, ["gemini", "gemini", "gemini-sub1"])
+                self.assertEqual((first["ok"], again["ok"], again["used_profile"]), (True, complete, "sub1"))
+                self.assertEqual((again["deduped"], again.get("reason")), (True, None) if complete else (False, "skipped"))
+                self.assertEqual(again.get("profile_fallback_reason"), "busy" if complete else None)
+                ask(force=True)
+                self.assertEqual(calls[3:], ["gemini"])
+
     def test_both_keeps_the_answer_it_got_instead_of_sending_everything_again(self):
         calls = []
 
@@ -4789,12 +4850,13 @@ class TestReplyCompletion(BridgeTestCase):
         text, error, _, _ = self.wait([self.page("앞", stop=True), *pause, self.page("앞부분 끝")])
         self.assertEqual((text, error), ("앞부분 끝", None))
 
-    def test_a_finished_answer_is_returned_even_if_something_looks_like_a_stop_button(self):
-        text, error, _, took = self.wait([self.page("앞", stop=True), self.page("끝난 답", stop=True, done=True)])
-        self.assertEqual((text, error), ("끝난 답", None))
-        self.assertLess(took, 30)
-        text, error, *_ = self.wait([self.page("쓰는 중", stop=True)])  # no end marker: still generating
+    def test_the_end_marker_does_not_end_an_answer_that_is_still_generating(self):
+        part = [self.page("부분 답", stop=True, done=True)] * 25
+        text, error, *_ = self.wait([*part, self.page("부분 답과 최종 답", done=True)])
+        self.assertEqual((text, error), ("부분 답과 최종 답", None))
+        text, error, last, _ = self.wait(part)
         self.assertEqual((text, error), (None, "timeout"))
+        self.assertTrue(g._partial_reply(last, 0)["still_generating"])
 
     def test_an_answer_the_page_calls_stopped_is_not_a_success(self):
         cut = {**self.page("앞부분만"), "reply_stopped": True}
