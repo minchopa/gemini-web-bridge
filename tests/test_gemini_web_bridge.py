@@ -3016,10 +3016,13 @@ class TestReviewFixes(BridgeTestCase):
 
     def test_kill_process_tree_windows_uses_taskkill_tree(self):
         proc = FakeProc(pid=1234)
-        with mock.patch.object(g.subprocess, "run") as run:
+        expected = str(Path("/fake/windows") / "System32" / "taskkill.exe")
+        with mock.patch.dict(os.environ, {"SystemRoot": "/fake/windows"}), \
+                mock.patch.object(g.subprocess, "run") as run:
             g._kill_process_tree(proc, windows=True)
         args = run.call_args[0][0]
-        self.assertEqual(args, ["taskkill", "/PID", "1234", "/T", "/F"])
+        self.assertEqual(args, [expected, "/PID", "1234", "/T", "/F"])
+        self.assertTrue(os.path.isabs(args[0]))
         self.assertTrue(proc.waited)
 
     def test_kill_process_tree_posix_signals_process_group(self):
@@ -4495,15 +4498,19 @@ class TestStopOnlyOurProcess(BridgeTestCase):
 
 class TestStopOnWindows(BridgeTestCase):
     def test_taskkill_needs_the_saved_browser_id_to_answer(self):
+        expected = str(Path("/fake/windows") / "System32" / "taskkill.exe")
         for guid, killed in (("live", 1), ("other", 0), (None, 0)):
             _tmp, profile = make_profile()
             with self.subTest(guid=guid), mock.patch.object(g, "IS_WINDOWS", True), \
                     mock.patch.object(g, "IS_LINUX", False), \
+                    mock.patch.dict(os.environ, {"SystemRoot": "/fake/windows"}), \
                     mock.patch.object(g, "_live_port", return_value=9333), \
                     mock.patch.object(g, "_browser_guid", return_value=guid), \
                     mock.patch.object(g.subprocess, "run") as run:
                 asyncio.run(g._stop_running_browser(profile, None, {"guid": "live", "pid": 4321}))
-            self.assertEqual(run.call_count, killed)
+                self.assertEqual(run.call_count, killed)
+                if killed:
+                    self.assertEqual(run.call_args[0][0][0], expected)
 
 
 class _DomBuilder(HTMLParser):
