@@ -2,6 +2,17 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - AI Studio 대기 시간과 가짜 성공
+
+- `--source auto`가 AI Studio를 사고 수준 Low로 돌립니다. High는 답변 대기의 대부분을 실제로 생각하는 데 써서 요청 하나가 몇 분씩 걸렸습니다. 결과에 `requested_thinking_level`을 추가했습니다. `--source aistudio`와 `both`는 요청한 수준을 그대로 씁니다.
+- AI Studio가 생각만 하고 본문 없이 끝나면 생각한 시간("7m 23s")을 답변으로 돌려주며 성공으로 보고하던 문제를 고쳤습니다. 이제 `empty_reply`로 끝내고 `auto`면 공홈으로 넘어갑니다.
+- 공홈이 답을 중간에 멈췄다고 표시하면 `reply_stopped`로 실패 처리하고 쓰다 만 글은 `partial_reply`로 돌려줍니다. 전에는 성공이었습니다. `fetch`는 `status: stopped`로 알립니다.
+- 답변 끝 표시가 없으면 6번이 아니라 20번 연속 같을 때까지 기다리고, `complete: false`로 돌려줍니다. 전에는 항상 `true`였습니다.
+- `--source aistudio`와 `both`의 기본 `--wait`를 180초에서 600초로 늘렸습니다.
+- 감사 기록에 `thinking_level`과 `complete`를 추가했습니다.
+- `auto`의 Low 답을 `--source aistudio --fallback-web`의 High 요청에 재사용하지 않도록, 중복 판정과 감사 기록에서 뒤의 경로를 `aistudio+web`으로 구분합니다.
+- `both`에서 한쪽만 답하고 다른 쪽이 전송 뒤 실패하면, 폴백 프로필로 전부 다시 보내지 않고 받은 답을 유지합니다(`sent_no_duplicate`).
+
 ## Unreleased - 긴 입력과 답변 수신
 
 - 긴 프롬프트를 `Input.insertText`로 넣으면 AI Studio에서 5만 자에 약 11초와 2.3GB, 8만 5천 자에서는 메모리 상한(2500MB)을 넘겨 Chromium이 종료되고 공홈으로 폴백했습니다. 이제 한 번에 넣습니다(10만 자에 약 0.1초). 줄바꿈 형식만 빼고 공백까지 원문과 같은지 전송 직전에 다시 확인하며, 다르면 입력창을 비우고 예전 방식으로 입력합니다. 그래도 다르면 보내지 않고 `input_mismatch`로 끝냅니다.
