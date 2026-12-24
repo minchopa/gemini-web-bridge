@@ -1350,7 +1350,7 @@ const __turnJunkTags = new Set(['MS-THOUGHT-CHUNK', 'MS-THOUGHT', 'MS-AGENT-ACTI
   'MS-CHAT-TURN-OPTIONS', 'MAT-EXPANSION-PANEL-HEADER', 'MAT-MENU', 'MAT-ICON', 'BUTTON', 'SCRIPT', 'STYLE', 'SVG']);
 const __turnJunkClasses = ['thought-container', 'thinking-block', 'initial-working-trace', 'author-label',
   'turn-action-strip-divider', 'turn-action-strip-feedback', 'turn-action-strip-meta', 'turn-stream-status', 'turn-footer', 'model-run-time-pill',
-  'actions-container',
+  'model-error', 'actions-container',
   'material-symbols-outlined', 'katex-html'];
 const __turnMarkdown = (turn) => {
   const tag = (n) => (n.tagName || '').toUpperCase();
@@ -1432,6 +1432,15 @@ const __responseText = (el) => {
     if (t && text.startsWith(t)) text = text.slice(t.length).trim();
   }
   return text;
+};
+// AI Studio's own error box in a turn ("You've reached your rate limit. Please try again later."). It is
+// told apart by the element, so its wording and language do not matter.
+const __replyError = (turn) => {
+  const box = turn ? turn.querySelectorAll('.model-error')[0] : null;
+  if (!box) return '';
+  let text = box.textContent || '';
+  for (const icon of box.querySelectorAll('.material-symbols-outlined')) text = text.replace(icon.textContent, '');
+  return text.replace(/\s+/g, ' ').trim().slice(0, 240) || 'error';
 };
 // Gemini web's own line under an answer that was cut short: "대답이 중지되었습니다." / "You stopped this response".
 const __replyStopped = (el) => !!el && [...el.querySelectorAll('response-info-line')]
@@ -1704,8 +1713,11 @@ AI_STUDIO_STATE_JS = "(() => {" + JS_HELPERS + r"""
     user_turns: userTurns.length,
     user_texts: userTexts.slice(-3),
     response_count: modelTurns.length,
-    last_response: modelTexts.length ? modelTexts[modelTexts.length - 1] : '',
+    // With an error box: only what that turn wrote, not an earlier answer.
+    last_response: __replyError(lastTurn) ? __turnMarkdown(lastTurn)
+      : modelTexts.length ? modelTexts[modelTexts.length - 1] : '',
     reply_finished: !!(lastTurn && lastTurn.querySelector('.turn-action-strip-feedback, .response-feedback-button')),
+    reply_error: __replyError(lastTurn),
     stop_visible: __stopVisible() || stopByBtn || loading,
     model,
     thinking_level: thinking,
@@ -3823,7 +3835,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
     deadline = time.time() + wait
     prev_text: str | None = None
-    stable = 0
+    stable = failed = 0
     ended_since: float | None = None
     last: dict = {}
     while time.time() < deadline:
@@ -3841,6 +3853,9 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
+        failed = failed + 1 if last.get("reply_error") and count > baseline_responses and not stop else 0
+        if failed >= QUIET_POLLS_FINISHED:
+            return None, "aistudio_model_error", last
         # While a stop button or a loading sign is on screen nothing is final, not even with the
         # end-of-reply controls next to it.
         if text and not stop:
@@ -3864,7 +3879,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
             ended_since = time.time()
         elif time.time() - ended_since >= EMPTY_REPLY_S:
             return None, "empty_reply", last
-    return None, "timeout", last
+    # An error box that came up just before the end is still a finished failure.
+    return None, "aistudio_model_error" if failed else "timeout", last
 
 
 def _no_reply_detail(error: str, wait: float) -> str:
@@ -4194,6 +4210,10 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     if not reply_err:
         _stage_done(progress, "reply")
     conv_url = final_state.get("url") or sent_state.get("url")
+    if reply_err == "aistudio_model_error":
+        return {**_aistudio_reply_error_payload(
+            final_state["reply_error"], conv_url, selected_model, model_fallback, thinking_level, model),
+            **_partial_reply(final_state, baseline_responses)}
     if reply_err:
         if reply_err == "logged_out":
             detail = "session expired or login required during the reply"
@@ -4204,7 +4224,9 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "api_key_status": "no_api_key_selected",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "requested_model": model}
-    err_detail = _detect_aistudio_error(reply)
+    # The wording only decides when the page did not show the end of a normal answer: a finished short
+    # review may be about rate limits.
+    err_detail = None if final_state.get("reply_finished") else _detect_aistudio_error(reply)
     if err_detail:
         return _aistudio_reply_error_payload(
             err_detail, conv_url, selected_model, model_fallback, thinking_level, model)
@@ -4234,14 +4256,22 @@ def _detect_aistudio_error(reply: str | None) -> str | None:
         r"permission\s+denied",
         r"failed to generate content",
         r"you do not have permission",
-        r"quota\s+exceeded",
-        r"rate\s+limit\s+exceeded",
+        r"^(?:[\w ]{1,40}:\s*|(?:\w+\s+){0,3})(?:quota|rate\s+limit)\s+exceeded"
+        r"(?!\s*(?:[가-힣]|errors?\b|responses?\b|exceptions?\b|handling\b))",
+        r"^(?:sorry,?\s+)?you(?:['’]ve|\s+have)\s+(?:reached|exceeded|hit)\s+(?:your|the)\b[^.]{0,60}\b(?:limit|quota)\b",
+        r"^[^.]{0,60}(?:한도|할당량)(?:에|을|를|이|가)?\s*(?:모두\s*)?(?:도달|초과|소진)(?:(?:했|하였|되었|됐)습니다)?[.!]?"
+        r"(?:\s*[^.]{0,40}다시\s*시도(?:해\s*(?:주세요|주십시오|보세요)|하세요|하십시오))?[.!]?$",
         r"resource\s+has\s+been\s+exhausted",
         r"an internal error has occurred",
     )
     if len(text) < 300 and any(re.search(p, text, re.IGNORECASE) for p in err_patterns):
         return text[:240]
     return None
+
+
+_RATE_LIMIT_RE = re.compile(
+    r"rate\s*limit|quota|too many requests|\b429\b|(?:daily|usage|request)\s+limit|resource has been exhausted"
+    r"|한도|할당량|사용량|요청이 너무 많", re.IGNORECASE)
 
 
 def _is_unfinished_result(result) -> bool:
@@ -4263,7 +4293,7 @@ def _is_cacheable_result(result) -> bool:
     reply = result.get("reply")
     if not isinstance(reply, str) or not reply.strip():
         return False
-    if _detect_aistudio_error(reply):
+    if result.get("complete") is not True and _detect_aistudio_error(reply):
         return False
     return True
 
@@ -4289,7 +4319,7 @@ def _no_resend_reason(result) -> str | None:
         return "interrupted"
     if result.get("send_unclear"):
         return "send_unclear_no_duplicate"
-    if not result.get("sent") or error == "aistudio_model_error":
+    if not result.get("sent") or error in ("aistudio_model_error", "aistudio_rate_limited"):
         return None
     if error == "empty_reply" and result.get("source") == "aistudio" and result.get("reply_ended") is True:
         return None  # the page showed the end of the reply, with nothing in it
@@ -4300,7 +4330,8 @@ def _no_resend_reason(result) -> str | None:
 
 def _aistudio_reply_error_payload(err_detail: str, conv_url, selected_model, model_fallback, thinking_level, model) -> dict:
     return {
-        "ok": False, "error": "aistudio_model_error", "source": "aistudio",
+        "ok": False, "source": "aistudio",
+        "error": "aistudio_rate_limited" if _RATE_LIMIT_RE.search(err_detail) else "aistudio_model_error",
         "detail": err_detail, "sent": True, "conversation_url": conv_url,
         "api_key_status": "no_api_key_selected",
         "selected_model": selected_model, "model_fallback": bool(model_fallback),
@@ -4589,7 +4620,7 @@ async def _existing_or_new_page(port: int, prefix: str, url: str) -> tuple[str, 
 # Every error code this bridge returns. Reasons kept in a later success or in the audit log are taken
 # from this list only: a detail can hold the model's words, a local path or a secret.
 ERROR_CODES = frozenset("""
-aistudio_model_error attachment_consent_required attachment_empty attachment_input_missing
+aistudio_model_error aistudio_rate_limited attachment_consent_required attachment_empty attachment_input_missing
 attachment_invalid_name attachment_not_a_file attachment_not_found attachment_not_text attachment_rejected
 attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
 attachment_upload_timeout bridge_failed browser_already_running browser_crashed browser_memory_limit
@@ -5326,6 +5357,11 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                 reply = _fetch_reply_text(state, source)
                 stop = bool(state.get("stop_visible"))
                 model = clean_model_label(state.get("model"))
+                if state.get("reply_error") and not stop:
+                    failed = _aistudio_reply_error_payload(state["reply_error"], conv_url, model, False, None, None)
+                    return {**{k: failed[k] for k in ("ok", "source", "error", "detail", "conversation_url")},
+                            "profile": alias, "used_profile": alias, "url": conv_url, "requested_url": url,
+                            **({"partial_reply": reply} if reply else {}), "selected_model": model}
                 if reply and not stop:
                     stopped = bool(state.get("reply_stopped"))
                     return {"ok": True, "source": source, "profile": alias,

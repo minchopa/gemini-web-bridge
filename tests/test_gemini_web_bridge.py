@@ -1000,6 +1000,55 @@ class TestAiStudioReviewFlow(BridgeTestCase):
         self.assertEqual(status["error"], "invalid_source")
 
 
+class TestAiStudioLimitNotice(BridgeTestCase):
+    NOTICE = "You've reached your rate limit. Please try again later."
+
+    def ask(self, **last):
+        flow = TestAiStudioReviewFlow()
+        states = flow.success_states()
+        states[-1] = {**states[-1], "stop_visible": False, **last}
+        return flow.run_flow(states, replies=flow.success_replies())[0]
+
+    def test_the_error_box_ends_the_call_as_a_failure(self):
+        for notice, error in ((self.NOTICE, "aistudio_rate_limited"), ("요청 한도에 도달했습니다.", "aistudio_rate_limited"),
+                              ("Something new went wrong", "aistudio_model_error")):
+            with self.subTest(notice=notice):
+                result = self.ask(last_response="", reply_error=notice)
+                self.assertEqual((result["ok"], result["error"], result["detail"], result["sent"]),
+                                 (False, error, notice, True))
+                self.assertIsNone(g._no_resend_reason(result))
+                self.assertIn(error, g.ERROR_CODES)
+        cut = self.ask(last_response="쓰다 만 답", reply_error=self.NOTICE)
+        self.assertEqual((cut["ok"], cut["partial_reply"]), (False, "쓰다 만 답"))
+
+    def test_the_wording_is_only_used_without_the_end_marker(self):
+        self.assertEqual(self.ask(last_response=self.NOTICE, reply_finished=False)["error"], "aistudio_rate_limited")
+        review = self.ask(last_response="Rate limit exceeded: 이 오류를 처리하지 않습니다.", reply_finished=True)
+        self.assertTrue(review["ok"] and g._is_cacheable_result(review), review)
+
+    def test_a_limit_moves_auto_to_the_web_and_is_never_a_success(self):
+        limited = {**g._aistudio_reply_error_payload(self.NOTICE, None, "Neon", False, "Low", "m")}
+        calls = []
+
+        async def fake_single(prompt, source="web", **kwargs):
+            calls.append(source)
+            if source == "aistudio":
+                return dict(limited)
+            return {"ok": True, "sent": True, "complete": True, "source": source, "reply": "공홈 답"}
+
+        with mock.patch.object(g, "_run_single_review", fake_single):
+            auto = asyncio.run(g.run_review("limit auto", source="auto"))
+            self.assertEqual((auto["ok"], auto["reply"], auto["used_source"], auto["fallback_reason"]),
+                             (True, "공홈 답", "web", "aistudio_rate_limited"))
+            both = asyncio.run(g.run_review("limit both", source="both"))
+            self.assertEqual((both["ok"], both["web"]["reply"]), (False, "공홈 답"))
+            calls.clear()
+            for _ in range(2):  # a failure leaves no "skipped" marker behind
+                alone = asyncio.run(g.run_review("limit alone", source="aistudio"))
+                self.assertEqual((alone["ok"], alone["error"]), (False, "aistudio_rate_limited"))
+            self.assertEqual(calls, ["aistudio", "aistudio"])
+
+
 class TestAutoFallbackAndProfiles(BridgeTestCase):
     def test_auto_uses_aistudio_when_it_succeeds(self):
         calls = []
@@ -2183,6 +2232,9 @@ class TestProductionHardening(BridgeTestCase):
         self.assertEqual(result2["reply"], "패널 최종 보고서")
         self.assertEqual(result2["profile"], "default")
 
+        failed, *_ = self._flow([{**complete, "last_response": "", "reply_error": "You've reached your rate limit."}],
+                                {}, source="fetch-web", wait=5.0, profile=profile)
+        self.assertEqual((failed["ok"], failed["error"]), (False, "aistudio_rate_limited"))
         result3, *_ = self._flow([{**complete, "reply_stopped": True}], {}, source="fetch-web", wait=5.0, profile=profile)
         self.assertEqual((result3["status"], result3["complete"]), ("stopped", False))
 
@@ -4487,10 +4539,12 @@ const build = (n, parent) => {
   el.childNodes = n[2].map(c => build(c, el));
   Object.defineProperty(el, 'textContent', {get: () => el.childNodes.map(c => c.textContent).join('')});
   Object.defineProperty(el, 'innerText', {get: () => el.textContent});
+  el.querySelectorAll = sel => all(el, sel);
   return el;
 };
-const all = (el, tag) => el.childNodes.flatMap(c => c.nodeType !== 1 ? []
-  : [...(c.tagName === tag ? [c] : []), ...all(c, tag)]);
+const all = (el, sel) => el.childNodes.flatMap(c => c.nodeType !== 1 ? []
+  : [...((sel[0] === '.' ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) ? [c] : []),
+     ...all(c, sel)]);
 globalThis.getComputedStyle = () => ({visibility: 'visible', display: 'block', opacity: '1'});
 """
 
@@ -4502,7 +4556,7 @@ class TestPageScripts(BridgeTestCase):
     def node(self, html, expr):
         tree = json.dumps(_DomBuilder(html).root)
         script = (NODE_DOM + g.JS_HELPERS + f"const root = build({tree}, null);"
-                  "globalThis.document = {querySelectorAll: sel => all(root, sel.toUpperCase())};"
+                  "globalThis.document = {querySelectorAll: sel => all(root, sel)};"
                   f"console.log(JSON.stringify({expr}));")
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -4545,6 +4599,20 @@ class TestPageScripts(BridgeTestCase):
                    '<div class="turn-footer"><span class="model-run-time-pill">7m 23s</span></div>')
         self.assertEqual(self.node(thought, "__turnMarkdown(root)"), "")
         self.assertEqual(self.turn("<p>7m 23s</p>"), "7m 23s")  # the same words written by the model
+
+    def test_the_error_box_of_a_turn_is_not_an_answer(self):
+        """Structure taken from the real page on 2026-12-25, when the account was over its limit."""
+        for notice in ("You've reached your rate limit. Please try again later.", "요청 한도에 도달했습니다.",
+                       "Something new went wrong"):
+            box = ('<div class="turn-content"><ms-prompt-chunk><ms-text-chunk><div class="very-large-text-container">'
+                   '</div></ms-text-chunk></ms-prompt-chunk><div class="model-error"><span class="material-symbols-outlined">'
+                   f' error </span><span> {notice} </span></div></div>')
+            with self.subTest(notice=notice):
+                self.assertEqual(self.node(box, "__replyError(root)"), notice)
+                self.assertEqual(self.node(box, "__turnMarkdown(root)"), "")
+        self.assertEqual(self.node("<p>You've reached your rate limit.</p>", "__replyError(root)"), "")
+        self.assertIn("reply_error: __replyError(lastTurn)", g.AI_STUDIO_STATE_JS)
+        self.assertIn("last_response: __replyError(lastTurn) ? __turnMarkdown(lastTurn)", g.AI_STUDIO_STATE_JS)
 
     def test_the_stopped_line_of_the_web_site_is_seen(self):
         for line, expected in (("대답이 중지되었습니다.", True), ("You stopped this response", True),
@@ -4858,6 +4926,15 @@ class TestReplyCompletion(BridgeTestCase):
         self.assertEqual((text, error), (None, "timeout"))
         self.assertTrue(g._partial_reply(last, 0)["still_generating"])
 
+    def test_an_error_box_ends_the_wait(self):
+        box = {**self.page(), "reply_error": "You've reached your rate limit."}
+        text, error, _, took = self.wait([self.page("", stop=True), box])
+        self.assertEqual((text, error), (None, "aistudio_model_error"))
+        self.assertLess(took, 10)
+        # It came up right before the wait ran out.
+        self.assertEqual(self.wait([*[self.page("", stop=True)] * 9, box], wait=10.0)[1], "aistudio_model_error")
+        self.assertEqual(self.wait([{**box, "stop_visible": True}])[1], "timeout")  # still working on it
+
     def test_an_answer_the_page_calls_stopped_is_not_a_success(self):
         cut = {**self.page("앞부분만"), "reply_stopped": True}
         text, error, last, took = self.wait([self.page("앞", stop=True), cut])
@@ -5067,6 +5144,21 @@ class ReliabilityTests(unittest.TestCase):
         for text in ("Error: quota exceeded", "Error", "Error 500", "An error occurred",
                      "An internal error has occurred."):
             self.assertIsNotNone(g._detect_aistudio_error(text), text)
+
+    def test_limit_notices_are_told_from_reviews_about_limits(self):
+        for text in ("You've reached your rate limit. Please try again later.",
+                     "You’ve hit your daily limit for this model.", "You have exceeded your quota.",
+                     "Rate limit exceeded", "User quota exceeded: try later",
+                     "Quota exceeded for quota metric 'x'", "Rate limit exceeded for this model. Please try again later.",
+                     "Request failed: quota exceeded", "요청 한도에 도달했습니다.",
+                     "일일 한도를 초과했습니다. 나중에 다시 시도하세요.",
+                     "요청 한도에 도달했습니다. 나중에 다시 시도해 주세요.", "할당량을 초과했습니다. 잠시 후 다시 시도해 주세요."):
+            self.assertIsNotNone(g._detect_aistudio_error(text), text)
+        for text in ("Rate limit exceeded 응답을 처리하지 않습니다.", "The client ignores rate limit exceeded errors.",
+                     "한도 초과 시 다시 시도하는 로직이 없습니다.", "한도에 도달했습니다라는 안내가 화면에 없습니다.",
+                     "Rate limit exceeded errors are swallowed.", "P1: 사용자가 rate limit에 도달하면 무한 재시도합니다.",
+                     "Callers are not told when you've reached your rate limit."):
+            self.assertIsNone(g._detect_aistudio_error(text), text)
 
     def test_silent_page_does_not_block_forever(self):
         class SilentWs:

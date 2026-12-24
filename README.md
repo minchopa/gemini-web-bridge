@@ -215,7 +215,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
 | `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
 | `send_unclear` | 전송 버튼이 눌렸는지 알 수 없음. 보냈을 수 있으므로 다른 백엔드나 프로필로 다시 보내지 않음 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
+| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `aistudio_rate_limited`(AI Studio 사용 한도 초과, `auto`면 공홈으로 넘어감), `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
 
 ## 테스트
 
