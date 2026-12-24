@@ -2185,6 +2185,33 @@ def choose_ai_thinking_option(target: str, options) -> int | None:
     return None
 
 
+def _strict_https_url(url: str):
+    """Parse an https URL whose authority has one unambiguous host name.
+
+    Userinfo, ports, backslashes and whitespace/control characters are rejected so the host
+    checked here is the host the browser opens."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or "\\" in raw:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw):
+        return None
+    try:
+        parsed = urlparse(raw)
+        username, password, port = parsed.username, parsed.password, parsed.port
+    except (TypeError, ValueError):
+        return None
+    host = parsed.hostname
+    if parsed.scheme != "https" or not host:
+        return None
+    if username is not None or password is not None or port is not None:
+        return None
+    if parsed.netloc.lower() != host:
+        return None
+    return parsed
+
+
 def is_new_chat_url(url: str) -> bool:
     if not url:
         return False
@@ -5096,13 +5123,10 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
 def _conversation_url_source(url: str) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
-    try:
-        parsed = urlparse(url.strip())
-    except Exception:
+    parsed = _strict_https_url(url)
+    if parsed is None:
         return None
-    if parsed.scheme != "https":
-        return None
-    host = (parsed.hostname or "").lower()
+    host = parsed.hostname
     parts = [p for p in parsed.path.split("/") if p]
     if host == "gemini.google.com":
         if is_new_chat_url(url.strip()):
