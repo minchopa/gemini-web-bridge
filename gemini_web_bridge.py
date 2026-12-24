@@ -884,7 +884,8 @@ async def _stop_running_browser(profile_dir: Path, port: int | None, state: dict
         # this pid, so that browser is still running and the pid is still its own.
         pid, live = state.get("pid"), _live_port(profile_dir)
         if pid and state.get("guid") and live is not None and _browser_guid(live) == state["guid"]:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+            subprocess.run([_taskkill_exe(), "/PID", str(pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
     elif browser is not None and browser._start:
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -1190,6 +1191,12 @@ async def _release_browser(proc, port: int | None, launched: bool, profile_dir: 
     _touch_kept_browser(profile_dir, options)
 
 
+def _taskkill_exe() -> str:
+    """Absolute Windows system taskkill.exe; a bare name is searched in the current folder first."""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return str(Path(root) / "System32" / "taskkill.exe")
+
+
 def _kill_process_tree(proc, windows: bool | None = None) -> None:
     """Force-stop proc and its children, then wait for proc. Windows: taskkill /T /F (plain
     TerminateProcess only kills the parent). POSIX: the browser leads its own session
@@ -1198,7 +1205,8 @@ def _kill_process_tree(proc, windows: bool | None = None) -> None:
     pid = proc.pid
     if windows:
         try:
-            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+            subprocess.run([_taskkill_exe(), "/PID", str(pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=15,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception:
