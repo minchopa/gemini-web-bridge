@@ -4502,6 +4502,8 @@ class TestPageScripts(BridgeTestCase):
                  ("<div><button aria-label='대답 생성 중지'></button></div>", True),
                  ("<ms-chat-turn><button>Checking stop conditions</button></ms-chat-turn>", False),
                  ("<model-response><button>Stop research</button></model-response>", True),
+                 ("<ms-items-scrollbar><div><button aria-label='코드를 봐 주세요.\n# stop...'></button></div>"
+                  "</ms-items-scrollbar>", False),
                  ("<div><button aria-label='임시 채팅 사용 중지'></button></div>", False)]
         for html, expected in cases:
             with self.subTest(html=html):
@@ -4786,6 +4788,13 @@ class TestReplyCompletion(BridgeTestCase):
         pause = [self.page("앞부분")] * 5
         text, error, _, _ = self.wait([self.page("앞", stop=True), *pause, self.page("앞부분 끝")])
         self.assertEqual((text, error), ("앞부분 끝", None))
+
+    def test_a_finished_answer_is_returned_even_if_something_looks_like_a_stop_button(self):
+        text, error, _, took = self.wait([self.page("앞", stop=True), self.page("끝난 답", stop=True, done=True)])
+        self.assertEqual((text, error), ("끝난 답", None))
+        self.assertLess(took, 30)
+        text, error, *_ = self.wait([self.page("쓰는 중", stop=True)])  # no end marker: still generating
+        self.assertEqual((text, error), (None, "timeout"))
 
     def test_an_answer_the_page_calls_stopped_is_not_a_success(self):
         cut = {**self.page("앞부분만"), "reply_stopped": True}
