@@ -3698,6 +3698,24 @@ class TestAttachments(BridgeTestCase):
             with self.subTest(name=name):
                 self.assertEqual(g.load_attachments([self.file(name)])[0][0].name, name)
 
+    def test_windows_stream_and_drive_names_are_refused(self):
+        hostile = [".env::$DATA", ".env:stream", "id_rsa::$DATA", "C:evil.txt", "D:evil"]
+        with mock.patch.object(g, "IS_WINDOWS", True):
+            for name in hostile:
+                with self.subTest(name=name):
+                    self.refused(self.file(name), "attachment_invalid_name")
+        with mock.patch.object(g, "IS_WINDOWS", False):
+            self.assertEqual(g.load_attachments([self.file("notes:part.txt")])[0][0].name,
+                             "notes:part.txt")
+
+    def test_windows_canonical_name_is_checked_for_credentials(self):
+        path = self.file("NOTES~1.TXT", b"SYNTHETIC=1\n")
+        with mock.patch.object(g, "IS_WINDOWS", True), \
+                mock.patch.object(g.os.path, "realpath", return_value=str(self.dir / ".env")):
+            with self.assertRaises(g.AttachmentError) as ctx:
+                g.load_attachments([path], secret_shield=False)
+        self.assertEqual(ctx.exception.code, "attachment_sensitive_name")
+
     def test_control_characters_in_a_name_are_refused_and_not_echoed(self):
         for ch in ("\n", "\r", "\0", "\t", "\x1b", "\x7f", "\x85", "\u2028", "\udcff"):
             with self.subTest(ch=ascii(ch)):
