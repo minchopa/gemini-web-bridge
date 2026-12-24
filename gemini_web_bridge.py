@@ -2438,6 +2438,9 @@ def _check_attachment_name(name: str) -> None:
     if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in name):
         raise AttachmentError("attachment_invalid_name",
                               "an attachment's file name contains a control character or line break; rename it")
+    if IS_WINDOWS and ":" in name:
+        raise AttachmentError("attachment_invalid_name",
+                              "an attachment's file name contains ':' (a drive or stream separator on Windows); rename it")
     if mask_secrets(name)[1]:
         raise AttachmentError("attachment_invalid_name",
                               "an attachment's file name looks like it contains a secret; rename it")
@@ -2445,6 +2448,19 @@ def _check_attachment_name(name: str) -> None:
     if any(fnmatch.fnmatchcase(plain, pattern) for pattern in SENSITIVE_ATTACHMENT_NAMES):
         raise AttachmentError("attachment_sensitive_name",
                               f"attachment looks like a credential file and is never sent: {name}")
+
+
+def _check_windows_canonical_name(path: Path, name: str) -> None:
+    """On Windows a short (8.3) or otherwise aliased path can open a credential file under a
+    harmless-looking name. Check the final long name that the filesystem reports as well."""
+    if not IS_WINDOWS:
+        return
+    try:
+        canonical = Path(os.path.realpath(path)).name
+    except (OSError, ValueError):
+        return
+    if canonical and canonical != name:
+        _check_attachment_name(canonical)
 
 
 def _open_attachment(path: Path, name: str) -> int:
@@ -2480,6 +2496,7 @@ def _read_attachment(path) -> tuple[str, bytes]:
     path = Path(path).expanduser()
     name = path.name or str(path)
     _check_attachment_name(name)
+    _check_windows_canonical_name(path, name)
     try:
         with os.fdopen(_open_attachment(path, name), "rb") as handle:
             data = handle.read(MAX_ATTACHMENT_BYTES + 1)
