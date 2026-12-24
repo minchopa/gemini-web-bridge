@@ -1929,6 +1929,28 @@ class TestProductionHardening(BridgeTestCase):
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["error"], "invalid_url")
 
+    def test_fetch_rejects_urls_whose_authority_can_be_read_twice(self):
+        hostile = [
+            "https://127.0.0.1:18443\\@gemini.google.com/app/x",
+            "https://evil.example\\@gemini.google.com/app/x",
+            "https://evil.example\\@aistudio.google.com/prompts/x",
+            "https://user:pass@gemini.google.com/app/x",
+            "https://gemini.google.com:443/app/x",
+            "https://gemini.google.com/app/x\n@evil.example",
+        ]
+        for url in hostile:
+            with self.subTest(url=url):
+                self.assertIsNone(g._conversation_url_source(url))
+                result = asyncio.run(g.run_fetch(url))
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], "invalid_url")
+        for url, source in (
+                ("https://gemini.google.com/app/conv-1", "web"),
+                ("https://gemini.google.com/u/0/app/conv-1", "web"),
+                ("https://aistudio.google.com/prompts/conv-1", "aistudio")):
+            with self.subTest(valid=url):
+                self.assertEqual(g._conversation_url_source(url), source)
+
     def test_sent_timeout_skips_fallback_and_error_reply_not_cached(self):
         calls = []
 
