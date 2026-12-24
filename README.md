@@ -203,6 +203,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `reply` | 답변 본문 |
 | `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
 | `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
+| `fallback_partial_reply_len` | AI Studio가 답을 쓰다가 실패해 공홈으로 넘어갔을 때, 버린 부분 답의 글자 수 |
 | `used_source`, `fallback_triggered`, `fallback_reason` | 실제 쓴 백엔드와 폴백 여부, 사유 코드(원문 오류는 넣지 않음) |
 | `used_profile`, `profile_fallback_triggered` | 실제 쓴 계정 프로필 |
 | `selected_model`, `model_fallback`, `thinking_level`, `requested_thinking_level` | 실제 고른 모델과 사고 수준, `auto`가 수준을 낮췄으면 원래 요청한 수준 |

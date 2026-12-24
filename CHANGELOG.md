@@ -7,7 +7,7 @@
 - `--source auto`가 AI Studio를 사고 수준 Low로 돌립니다. High는 답변 대기의 대부분을 실제로 생각하는 데 써서 요청 하나가 몇 분씩 걸렸습니다. 결과에 `requested_thinking_level`을 추가했습니다. `--source aistudio`와 `both`는 요청한 수준을 그대로 씁니다.
 - 프롬프트 첫머리에 `stop`이나 `중지`가 있으면 AI Studio 답이 다 나와도 시간 초과가 되던 문제를 고쳤습니다. 긴 대화의 스크롤 막대 버튼 이름이 프롬프트 첫머리라서 생성 중지 버튼으로 잘못 봤습니다.
 - AI Studio가 생각만 하고 본문 없이 끝나면 생각한 시간("7m 23s")을 답변으로 돌려주며 성공으로 보고하던 문제를 고쳤습니다. 이제 `empty_reply`로 끝내고 `auto`면 공홈으로 넘어갑니다.
-- AI Studio의 한도 초과 안내("You've reached your rate limit...")를 답변으로 돌려주며 성공으로 보고하던 문제를 고쳤습니다. 화면의 오류 요소로 구분해 문구와 언어에 상관없이 실패로 처리하고, `auto`면 공홈으로 넘어갑니다. 한도 초과는 `aistudio_rate_limited`, 그 밖의 오류는 `aistudio_model_error`입니다. 답변 끝 표시가 있는 정상 답은 문구로 오류 판정하지 않습니다.
+- AI Studio의 한도 초과 안내("You've reached your rate limit...")를 답변으로 돌려주며 성공으로 보고하던 문제를 고쳤습니다. 화면의 오류 요소로 구분해 문구와 언어에 상관없이 실패로 처리하고, `auto`면 공홈으로 넘어갑니다. 한도 초과는 `aistudio_rate_limited`, 그 밖의 오류는 `aistudio_model_error`입니다. 답변 끝 표시가 있는 정상 답은 문구로 오류 판정하지 않습니다. 쓰다 만 답을 버리고 공홈으로 넘어갔으면 `fallback_partial_reply_len`에 그 글자 수를 남깁니다.
 - 공홈이 답을 중간에 멈췄다고 표시하면 `reply_stopped`로 실패 처리하고 쓰다 만 글은 `partial_reply`로 돌려줍니다. 전에는 성공이었습니다. `fetch`는 `status: stopped`로 알립니다.
 - 답변 끝 표시가 없으면 6번이 아니라 20번 연속 같을 때까지 기다리고, `complete: false`로 돌려줍니다. 전에는 항상 `true`였습니다. 이런 답은 중복 판정 때 재사용하지 않고, 같은 요청은 다시 보내지 않고 `skipped`로 멈춥니다(`--force`면 다시 보냄).
 - `--source aistudio`와 `both`의 기본 `--wait`를 180초에서 600초로 늘렸습니다.

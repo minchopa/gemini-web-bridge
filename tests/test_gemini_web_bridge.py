@@ -1023,11 +1023,12 @@ class TestAiStudioLimitNotice(BridgeTestCase):
 
     def test_the_wording_is_only_used_without_the_end_marker(self):
         self.assertEqual(self.ask(last_response=self.NOTICE, reply_finished=False)["error"], "aistudio_rate_limited")
-        review = self.ask(last_response="Rate limit exceeded: 이 오류를 처리하지 않습니다.", reply_finished=True)
+        review = self.ask(last_response="Rate limit exceeded.", reply_finished=True)
         self.assertTrue(review["ok"] and g._is_cacheable_result(review), review)
 
     def test_a_limit_moves_auto_to_the_web_and_is_never_a_success(self):
-        limited = {**g._aistudio_reply_error_payload(self.NOTICE, None, "Neon", False, "Low", "m")}
+        limited = {**g._aistudio_reply_error_payload(self.NOTICE, None, "Neon", False, "Low", "m"),
+                   "partial_reply": "쓰다 만 답"}
         calls = []
 
         async def fake_single(prompt, source="web", **kwargs):
@@ -1040,6 +1041,7 @@ class TestAiStudioLimitNotice(BridgeTestCase):
             auto = asyncio.run(g.run_review("limit auto", source="auto"))
             self.assertEqual((auto["ok"], auto["reply"], auto["used_source"], auto["fallback_reason"]),
                              (True, "공홈 답", "web", "aistudio_rate_limited"))
+            self.assertEqual((auto["fallback_partial_reply_len"], calls), (6, ["aistudio", "web"]))
             both = asyncio.run(g.run_review("limit both", source="both"))
             self.assertEqual((both["ok"], both["web"]["reply"]), (False, "공홈 답"))
             calls.clear()
@@ -4533,7 +4535,10 @@ const build = (n, parent) => {
   if (typeof n === 'string') return {nodeType: 3, textContent: n, childNodes: []};
   const cls = (n[1]['class'] || '').split(' ');
   const el = {nodeType: 1, tagName: n[0].toUpperCase(), parent, classList: {contains: c => cls.includes(c)},
-    getAttribute: a => n[1][a] ?? null, getBoundingClientRect: () => ({width: 9, height: 9}),
+    getAttribute: a => n[1][a] ?? null, getBoundingClientRect: () => {
+      let size = 9;
+      for (let e = el; e; e = e.parent) if (e.getAttribute('hidden') !== null) size = 0;
+      return {width: size, height: size}; },
     closest: sel => { for (let e = el; e; e = e.parent)
       if (sel.split(', ').includes(e.tagName.toLowerCase())) return e; return null; }};
   el.childNodes = n[2].map(c => build(c, el));
@@ -4611,6 +4616,10 @@ class TestPageScripts(BridgeTestCase):
                 self.assertEqual(self.node(box, "__replyError(root)"), notice)
                 self.assertEqual(self.node(box, "__turnMarkdown(root)"), "")
         self.assertEqual(self.node("<p>You've reached your rate limit.</p>", "__replyError(root)"), "")
+        hidden = '<div hidden="1"><div class="model-error">old error</div></div>'
+        self.assertEqual(self.node(hidden + "<p>정상 답</p>", "__replyError(root)"), "")
+        self.assertEqual(self.node(hidden + "<p>정상 답</p>", "__turnMarkdown(root)"), "정상 답")
+        self.assertEqual(self.node(hidden + '<div class="model-error">new error</div>', "__replyError(root)"), "new error")
         self.assertIn("reply_error: __replyError(lastTurn)", g.AI_STUDIO_STATE_JS)
         self.assertIn("last_response: __replyError(lastTurn) ? __turnMarkdown(lastTurn)", g.AI_STUDIO_STATE_JS)
 
@@ -4935,6 +4944,18 @@ class TestReplyCompletion(BridgeTestCase):
         self.assertEqual(self.wait([*[self.page("", stop=True)] * 9, box], wait=10.0)[1], "aistudio_model_error")
         self.assertEqual(self.wait([{**box, "stop_visible": True}])[1], "timeout")  # still working on it
 
+    def test_an_error_that_shows_up_when_the_text_would_be_final_wins(self):
+        for done, polls in ((True, g.QUIET_POLLS_FINISHED), (False, g.QUIET_POLLS_UNMARKED)):
+            part = self.page("부분 답", done=done)
+            with self.subTest(done=done):
+                text, error, last, _ = self.wait([*[part] * (polls - 1), {**part, "reply_error": "rate limit"}])
+                self.assertEqual((text, error), (None, "aistudio_model_error"))
+                self.assertEqual(g._partial_reply(last, 0)["partial_reply"], "부분 답")
+        # An error that goes away again does not fail the call; the text has to settle anew.
+        final = self.page("최종 답", done=True)
+        text, error, _, took = self.wait([final, final, {**final, "reply_error": "x"}, final])
+        self.assertEqual((text, error, took), ("최종 답", None, 6.0))
+
     def test_an_answer_the_page_calls_stopped_is_not_a_success(self):
         cut = {**self.page("앞부분만"), "reply_stopped": True}
         text, error, last, took = self.wait([self.page("앞", stop=True), cut])
@@ -5150,13 +5171,26 @@ class ReliabilityTests(unittest.TestCase):
                      "You’ve hit your daily limit for this model.", "You have exceeded your quota.",
                      "Rate limit exceeded", "User quota exceeded: try later",
                      "Quota exceeded for quota metric 'x'", "Rate limit exceeded for this model. Please try again later.",
-                     "Request failed: quota exceeded", "요청 한도에 도달했습니다.",
+                     "Request failed: quota exceeded", "Rate limit exceeded (429).",
+                     "You've reached your rate limit\nPlease try again later.", "Rate limit exceeded, try again later.",
+                     "Rate limit exceeded\nPlease try again later.", "You've reached the limit. Please try again later.",
+                     "Rate limit exceeded for gemini-4-neon. Please try again later.",
+                     "Quota exceeded for metric: generativelanguage.googleapis.com/x, limit: 0",
+                     "Quota exceeded: you have reached the daily limit of requests for this model",
+                     "Quota exceeded for this project, please try again later.",
+                     "You've reached the daily limit of requests for this model.", "요청 한도에 도달했습니다.",
                      "일일 한도를 초과했습니다. 나중에 다시 시도하세요.",
                      "요청 한도에 도달했습니다. 나중에 다시 시도해 주세요.", "할당량을 초과했습니다. 잠시 후 다시 시도해 주세요."):
             self.assertIsNotNone(g._detect_aistudio_error(text), text)
         for text in ("Rate limit exceeded 응답을 처리하지 않습니다.", "The client ignores rate limit exceeded errors.",
                      "한도 초과 시 다시 시도하는 로직이 없습니다.", "한도에 도달했습니다라는 안내가 화면에 없습니다.",
-                     "Rate limit exceeded errors are swallowed.", "P1: 사용자가 rate limit에 도달하면 무한 재시도합니다.",
+                     "Rate limit exceeded errors are swallowed.", "The quota exceeded the estimate",
+                     "The rate limit exceeded our expectations.", "Quota exceeded for large inputs is never handled.",
+                     "Rate limit exceeded: 이 오류를 처리하지 않습니다.", "Quota exceeded, but the loop goes on.",
+                     "You have reached the limit of what unit tests can show.",
+                     "You have exceeded the line limit in this file.",
+                     "Rate limit exceeded. The client never retries.", "Rate limit exceeded: load() ignores it.",
+                     "You have reached the rate limit for this function.", "P1: 사용자가 rate limit에 도달하면 무한 재시도합니다.",
                      "Callers are not told when you've reached your rate limit."):
             self.assertIsNone(g._detect_aistudio_error(text), text)
 

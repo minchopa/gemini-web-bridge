@@ -1434,9 +1434,9 @@ const __responseText = (el) => {
   return text;
 };
 // AI Studio's own error box in a turn ("You've reached your rate limit. Please try again later."). It is
-// told apart by the element, so its wording and language do not matter.
+// told apart by the element, so its wording and language do not matter. A hidden one says nothing.
 const __replyError = (turn) => {
-  const box = turn ? turn.querySelectorAll('.model-error')[0] : null;
+  const box = turn ? [...turn.querySelectorAll('.model-error')].find(__visible) : null;
   if (!box) return '';
   let text = box.textContent || '';
   for (const icon of box.querySelectorAll('.material-symbols-outlined')) text = text.replace(icon.textContent, '');
@@ -3856,6 +3856,9 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         failed = failed + 1 if last.get("reply_error") and count > baseline_responses and not stop else 0
         if failed >= QUIET_POLLS_FINISHED:
             return None, "aistudio_model_error", last
+        if failed:  # never a success while the error is on screen, however long the text was the same
+            prev_text, stable, ended_since = None, 0, None
+            continue
         # While a stop button or a loading sign is on screen nothing is final, not even with the
         # end-of-reply controls next to it.
         if text and not stop:
@@ -4244,6 +4247,18 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     }
 
 
+# What may follow "quota exceeded" or "you've reached your limit" in a notice: nothing, the model or
+# account, a quota metric, or advice to try later. "The quota exceeded the estimate" and "Rate limit
+# exceeded. The client never retries." are answers.
+_LIMIT_NOTICE_END = (
+    r"(?:[\s.!]*(?:\([^)]*\))?[\s.!]*$"
+    r"|\s+for\s+(?:this|the|your)\s+(?:model|project|account|user)[\s.!]*$"
+    r"|\s+for\s+(?:quota\s+)?metric\b"
+    r"|(?:\s+for\s+\S+(?:\s+\S+){0,5}?)?\s*(?:\([^)]*\))?[\s.,:;!]*"
+    r"(?:please\s+(?:try|retry|wait|check|upgrade)\b|try\s+(?:again|later)\b|retry\s+(?:after|in)\b"
+    r"|you(?:['’]ve|\s+have)\s+(?:reached|exceeded|hit)\b|resets?\s+(?:in|at)\b))")
+
+
 def _detect_aistudio_error(reply: str | None) -> str | None:
     text = " ".join((reply or "").split()).strip()
     if not text:
@@ -4256,9 +4271,11 @@ def _detect_aistudio_error(reply: str | None) -> str | None:
         r"permission\s+denied",
         r"failed to generate content",
         r"you do not have permission",
-        r"^(?:[\w ]{1,40}:\s*|(?:\w+\s+){0,3})(?:quota|rate\s+limit)\s+exceeded"
-        r"(?!\s*(?:[가-힣]|errors?\b|responses?\b|exceptions?\b|handling\b))",
-        r"^(?:sorry,?\s+)?you(?:['’]ve|\s+have)\s+(?:reached|exceeded|hit)\s+(?:your|the)\b[^.]{0,60}\b(?:limit|quota)\b",
+        r"^(?!.*[가-힣])(?:[\w ]{1,40}:\s*|(?:\w+\s+){0,3})(?:quota|rate\s+limit)\s+exceeded" + _LIMIT_NOTICE_END,
+        r"^(?!.*[가-힣])(?:sorry,?\s+)?you(?:['’]ve|\s+have)\s+(?:reached|exceeded|hit)\s+"
+        r"(?:your\s+(?:[\w-]+\s+){0,3}"
+        r"|the\s+(?:(?:current|free|rate|hourly|daily|weekly|monthly|usage|request|message)\s+){0,3})"
+        r"(?:limit|quota)(?:\s+of\s+(?:requests|messages|tokens))?" + _LIMIT_NOTICE_END,
         r"^[^.]{0,60}(?:한도|할당량)(?:에|을|를|이|가)?\s*(?:모두\s*)?(?:도달|초과|소진)(?:(?:했|하였|되었|됐)습니다)?[.!]?"
         r"(?:\s*[^.]{0,40}다시\s*시도(?:해\s*(?:주세요|주십시오|보세요)|하세요|하십시오))?[.!]?$",
         r"resource\s+has\s+been\s+exhausted",
@@ -4700,6 +4717,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                        "fallback_triggered": True, "fallback_reason": reason})
         if primary.get("timings"):
             result["fallback_timings"] = primary["timings"]
+        if primary.get("partial_reply"):  # AI Studio wrote this much before it failed
+            result["fallback_partial_reply_len"] = len(primary["partial_reply"])
         return result
     return await single(
         source, system_instruction=system_instruction, mode=mode,
