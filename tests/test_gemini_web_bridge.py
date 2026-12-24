@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -1459,6 +1460,73 @@ class TestSecretShield(BridgeTestCase):
         self.assertEqual(count2, 0)
         self.assertEqual(types2, [])
         self.assertEqual(again, masked)
+
+    def test_nested_secret_assignments_are_still_masked(self):
+        cases = [
+            ("url=https://h/p?token=abcd1234efgh",
+             "url=https://h/p?token=[REDACTED:ENV_SECRET]"),
+            ('cmd = "API_KEY=abcd1234efgh"',
+             'cmd = "API_KEY=[REDACTED:ENV_SECRET]"'),
+            ("env=DB_PASSWORD=abcd1234efgh",
+             "env=DB_PASSWORD=[REDACTED:ENV_SECRET]"),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(g.mask_secrets(text), (expected, 1, ["ENV_SECRET"]))
+
+    def test_random_inputs_match_the_previous_masker(self):
+        old_pem = re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+        old_line = re.compile(
+            r"(?im)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+            r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Z0-9_]*)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
+        old_assign = re.compile(
+            r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+            r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Za-z0-9_]*)(\s*=\s*)"
+            r"(\"[^\n\"]*\"|'[^\n']*'|[^\s\"'#;,]+)")
+
+        def old_mask(text):
+            masked, total, types = text, 0, []
+
+            def note(kind, count):
+                nonlocal total
+                if count:
+                    total += count
+                    if kind not in types:
+                        types.append(kind)
+
+            masked, count = g._mask_with_callback(
+                masked, g._URL_CREDENTIALS_RE, g._mask_url_credentials)
+            note("URL_CREDENTIALS", count)
+            for kind, regex in (("PEM_PRIVATE_KEY", old_pem), *g._SECRET_PATTERNS):
+                masked, count = g._mask_simple_pattern(masked, regex, kind)
+                note(kind, count)
+            masked, count = g._mask_with_callback(
+                masked, g._BEARER_HEADER_RE, g._mask_bearer_header)
+            note("BEARER_TOKEN", count)
+            for regex in (old_line, old_assign):
+                masked, count = g._mask_with_callback(
+                    masked, regex, g._mask_env_assignment)
+                note("ENV_SECRET", count)
+            return masked, total, types
+
+        atoms = ["SECRET", "API_KEY", "PASSWORD", "PASSWD", "TOKEN", "ACCESS_KEY",
+                 "PRIVATE_KEY", "AUTH_KEY", "KEY", "export", "abcd1234efgh", "short",
+                 "=", " = ", "\"", "'", "#", ",", ";", ":", "@", "/", "?", " ", "\t",
+                 "\n", "\r\n", "x", "-", "eyJ", ".", "-----BEGIN ",
+                 "PRIVATE KEY-----", "-----END ", "RSA ", "!", "{", "}"]
+        rng = random.Random(20261225)
+        for _ in range(10000):
+            text = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 20)))
+            self.assertEqual(g.mask_secrets(text), old_mask(text), repr(text))
+
+    def test_repeated_prefixes_do_not_stall_masking(self):
+        hostile = ("SECRET" * 8000, "-----BEGIN PRIVATE KEY-----" * 5000)
+        started = time.monotonic()
+        for text in hostile:
+            masked, count, types = g.mask_secrets(text)
+            self.assertEqual((masked, count, types), (text, 0, []))
+        self.assertLess(time.monotonic() - started, 5.0)
 
 
 class TestSecretShieldAndDedupeCli(BridgeTestCase):
