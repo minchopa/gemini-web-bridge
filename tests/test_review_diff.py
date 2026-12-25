@@ -243,6 +243,31 @@ class TestCollectDiff(RepoCase):
         self.assertNotRegex(diff.text, "cdef|yzyz")
         self.assertEqual(diff.masked, 2)
 
+    def test_a_cut_or_lower_case_key_is_never_sent(self):
+        for name, text in (("a.txt", "-----begin " + "private key-----\n" + "A" * 64 + "\n"),
+                           ("b.txt", "A" * 64 + "\n-----end " + "rsa private key-----\n")):
+            self.write(name, text)
+            self.git("add", name)
+            with self.subTest(name=name), self.assertRaises(gd.DiffError) as ctx:
+                self.collect(staged=True)
+            self.assertEqual(ctx.exception.extra["excluded"], [{"path": name, "reason": "private_key"}])
+            self.git("rm", "-qf", "--cached", name)
+
+    def test_credential_file_names(self):
+        for path in ("credentials", ".aws/credentials", "credentials.json", "my-credentials.json", "service-account.json",
+                     ".envrc", "secret.txt", "terraform.tfstate", "terraform.tfstate.backup", "Key.PPK", ".pgpass",
+                     "kubeconfig", ".kube/config", "client_secret_1.apps.json"):
+            with self.subTest(path=path):
+                self.assertTrue(gd.is_sensitive_path(path, g.SENSITIVE_ATTACHMENT_NAMES))
+                file = Path(tempfile.mkdtemp()) / path
+                file.parent.mkdir(exist_ok=True)
+                file.write_text("x", encoding="utf-8")
+                with self.assertRaises(g.AttachmentError) as ctx:
+                    g.load_attachments([file], secret_shield=False)
+                self.assertEqual(ctx.exception.code, "attachment_sensitive_name")
+        for path in ("src/config", "secret_santa.py", "credentials.py", "service.json", "state.tf"):
+            self.assertFalse(gd.is_sensitive_path(path, g.SENSITIVE_ATTACHMENT_NAMES), path)
+
     def test_part_of_a_private_key_is_never_sent(self):
         body = "".join(f"MIIline{i}\n" for i in range(30))
         self.write("notes.txt", f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n")

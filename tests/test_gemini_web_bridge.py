@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -395,7 +396,7 @@ class TestCliJson(BridgeTestCase):
         self.assertEqual(data, {"ok": True, "closed": True})
 
     def test_status_json(self):
-        async def fake_status():
+        async def fake_status(**_kwargs):
             return {"ok": True, "logged_in": True, "ready": True, "input_ready": True,
                     "model": "Neon High", "url": g.GEMINI_APP_URL, "login_required": False}
 
@@ -408,7 +409,7 @@ class TestCliJson(BridgeTestCase):
     def test_review_json_positional_file_and_stdin(self):
         seen = []
 
-        async def fake_review(prompt, model, wait):
+        async def fake_review(prompt, model, wait, **_kwargs):
             seen.append((prompt, model, wait))
             return {"ok": True, "reply": "ok", "conversation_url": g.GEMINI_APP_URL + "/abc",
                     "selected_model": model, "model_fallback": False}
@@ -1617,6 +1618,7 @@ AUDIT_FIELDS = {
     "model", "profile", "used_profile", "selected_model", "ok", "error", "fallback_triggered",
     "secrets_masked", "conversation_url", "deduped", "request_id", "reply_cache",
     "fallback_reason", "reply_len", "timings", "fallback_timings", "thinking_level", "complete",
+    "unanswered",
 }
 
 
@@ -1715,59 +1717,320 @@ class TestSecretShield(BridgeTestCase):
             with self.subTest(text=text):
                 self.assertEqual(g.mask_secrets(text), (expected, 1, ["ENV_SECRET"]))
 
-    def test_random_inputs_match_the_previous_masker(self):
+    # Put together at run time, so that no scanner takes these made-up values for real keys.
+    VALUE = "q7Zk93mLpX2v" + "Tn8s"
+    WORDS = "correcthorse" + "battery"
+
+    def assertHidden(self, text, *secrets):
+        masked, count, _ = g.mask_secrets(text)
+        for secret in secrets or (self.VALUE, self.WORDS):
+            self.assertNotIn(secret, masked, text)
+        self.assertGreater(count, 0, text)
+        self.assertEqual(g.mask_secrets(masked), (masked, 0, []), text)
+        return masked
+
+    def test_json_yaml_and_code_values_are_masked(self):
+        v, w = self.VALUE, self.WORDS
+        self.assertEqual(self.assertHidden(f'{{"refresh_token":"{v}","id":7}}'),
+                         '{"refresh_token":"[REDACTED:ENV_SECRET]","id":7}')
+        for text in (f"client_secret: {w}", f"+  - password: {w}  # prod", f"db: {{password: {v}, x: 1}}",
+                     f'"{{\\"client_secret\\":\\"{w}\\"}}"', f'"password": "ab\\"{v}"', f'"password": "{v}',
+                     f"secret: |\n  {w}\n  {v}\nnext: 1", f"spring.datasource.password={v};{w}",
+                     f'os.environ["API_KEY"] = "{w}"', f'token: str = "{w}"', f"const apiKey: string = '{w}'",
+                     f"token := `{w}`", f"token = API_KEY = {w}", f'if password == "{w}":', f'password = """{w}"""', f"키는API_KEY={v}",
+                     *(f"{name}={w}" for name in ("ENCRYPTION_KEY", "SIGNING_KEY", "DB_PASS", "SESSION_COOKIE")),
+                     f"https://b.example/x?a=1&X-Amz-Signature={v}&b=2"):
+            with self.subTest(text=text):
+                self.assertHidden(text)
+
+    def test_headers_are_masked(self):
+        v, w = self.VALUE, self.WORDS
+        for text in (f"X-Api-Key: {w}", f'curl -H "X-Api-Key: {w}" https://h', f'"x-goog-api-key": "{w}"',
+                     f"Cookie: sid={v}; b={w}", f'Set-Cookie: a="{v}"; Path=/', f'{{"Cookie": "sid={v}"}}',
+                     f"Authorization: Basic {v}==", f'"Authorization": "Basic {v}"', f"Authorization: {v}",
+                     f'Authorization: Digest username="bob", response="{v}"'):
+            with self.subTest(text=text):
+                self.assertHidden(text)
+        self.assertEqual(self.assertHidden(f'curl -H "Cookie: sid={v}" https://h/p'),
+                         'curl -H "Cookie: [REDACTED:COOKIE]" https://h/p')
+
+    def test_more_token_formats_are_masked(self):
+        v = self.VALUE
+        for text in ("ASIA" + "IOSFODNN7EXAMPLE", "GOCSPX" + "-" + v, "ya29" + ".a0" + v, "ghr" + "_" + v,
+                     "xapp" + "-1-A0-" + v, "whsec" + "_" + v, "hf" + "_" + v * 2, "glpat" + "-" + v,
+                     "gsk" + "_" + v * 2, "토큰은ghp" + "_" + v + "입니다", f"https://{v}@git.example/a/b",
+                     "https://" + "0123456789abcdef" * 2 + "@o12.ingest.example/34"):
+            with self.subTest(text=text):
+                self.assertHidden(text, v, "IOSFODNN7", "0123456789abcdef")
+
+    def test_a_placeholder_in_the_input_hides_nothing(self):
+        v = self.VALUE
+        for text in (f"API_KEY=[REDACTED:x]{v}", f'API_KEY="[REDACTED:ENV_SECRET]{v}"', f"API_KEY=[REDACTED:{v}]",
+                     f"API_KEY={v}[REDACTED:ENV_SECRET]", f"https://u:[REDACTED:x]{v}@h/", f"client_secret: [REDACTED:x]{v}",
+                     f"Authorization: Bearer [REDACTED:x]{v}", f"Cookie: a=[REDACTED:COOKIE]{v}"):
+            with self.subTest(text=text):
+                self.assertHidden(text)
+
+    def test_ordinary_code_is_left_alone(self):
+        for text in ("def login(token: str, password: Optional[str] = None) -> bool:", "  token: string;",
+                     "    password: Optional[str],", "max_tokens: 16000000", "token: accessToken,",
+                     "git@github.com:a/b.git", "ssh://git@github.com/a", "postgres://postgres@localhost/db",
+                     "tokenizer: bert-base-uncased", "cookie: CookieOptions = {}", " secret: SecretStr",
+                     "Authorization: required for every request", "if token == other_token:",
+                     "password reset flow at 12:30"):
+            with self.subTest(text=text):
+                self.assertEqual(g.mask_secrets(text), (text, 0, []))
+
+    def test_damaged_private_keys_are_masked(self):
+        v = self.VALUE
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "BKcwggSjAgEAAoIBAQC7" + v
+        begin, end = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"
+        for text in (f"{begin}\n{body}\n{v}", f"{begin.lower()}\n{body}\n{end.lower()}", f"{begin.lower()}\n{v}",
+                     f"{v}{v}{v}\n{v}\n{end}", f'"{begin}\\n{body}\\n{v}', f"{begin} {body} {v}{v}",
+                     f"+{begin}\n+{body}\n+{v}\n+", f"> {begin}\n> {v}", f"{begin}\r\n{body}\r\n{v}\r\n",
+                     f"{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{v}\n\n{v * 4}",
+                     f"-----BEGIN PGP {'PRIVATE'} KEY BLOCK-----\n\n{v}\n=ab", f"{body}\n{v * 4}\nend",
+                     "b3BlbnNzaC1rZXkt" + f"djEAAAA{v}\n{v}",
+                     f"{begin}\n{v}\n{end}{begin}\n{v}\n{end}"):  # two files joined without a line break
+            with self.subTest(text=text):
+                masked = self.assertHidden(text)
+                self.assertFalse(g._has_private_key(masked))
+        self.assertEqual(g.mask_secrets(f"see\n{begin}\n{v}\n\nThis text stays.")[0],
+                         "see\n[REDACTED:PEM_PRIVATE_KEY]\n\nThis text stays.")
+        self.assertEqual(g.mask_secrets("-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOC\n")[1], 0)
+
+    def test_a_private_key_that_masking_missed_stops_the_call(self):
+        _, profile = make_profile()
+        key = "-----BEGIN " + "PRIVATE KEY-----\nabc"
+        path = Path(tempfile.mkdtemp()) / "notes.txt"
+        path.write_text(key, encoding="utf-8")
+        with mock.patch.object(g, "mask_secrets", lambda text: (text or "", 0, [])), \
+                mock.patch.object(g, "_run_source_chain", side_effect=AssertionError("sent")):
+            for kw, error in (({"prompt": key}, "private_key_found"),
+                              ({"prompt": "x", "system_instruction": key}, "private_key_found"),
+                              ({"prompt": "x", "attach": [str(path)]}, "attachment_private_key")):
+                with self.subTest(error=error):
+                    self.assertEqual(asyncio.run(g.run_review(profile_dir=profile, **kw))["error"], error)
+
+    def test_random_inputs_never_leak_more_than_before(self):
         old_pem = re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-        old_line = re.compile(
-            r"(?im)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-            r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Z0-9_]*)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
         old_assign = re.compile(
-            r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-            r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)[A-Za-z0-9_]*)(\s*=\s*)"
-            r"(\"[^\n\"]*\"|'[^\n']*'|[^\s\"'#;,]+)")
-
-        def old_mask(text):
-            masked, total, types = text, 0, []
-
-            def note(kind, count):
-                nonlocal total
-                if count:
-                    total += count
-                    if kind not in types:
-                        types.append(kind)
-
-            masked, count = g._mask_with_callback(
-                masked, g._URL_CREDENTIALS_RE, g._mask_url_credentials)
-            note("URL_CREDENTIALS", count)
-            for kind, regex in (("PEM_PRIVATE_KEY", old_pem), *g._SECRET_PATTERNS):
-                masked, count = g._mask_simple_pattern(masked, regex, kind)
-                note(kind, count)
-            masked, count = g._mask_with_callback(
-                masked, g._BEARER_HEADER_RE, g._mask_bearer_header)
-            note("BEARER_TOKEN", count)
-            for regex in (old_line, old_assign):
-                masked, count = g._mask_with_callback(
-                    masked, regex, g._mask_env_assignment)
-                note("ENV_SECRET", count)
-            return masked, total, types
-
-        atoms = ["SECRET", "API_KEY", "PASSWORD", "PASSWD", "TOKEN", "ACCESS_KEY",
-                 "PRIVATE_KEY", "AUTH_KEY", "KEY", "export", "abcd1234efgh", "short",
-                 "=", " = ", "\"", "'", "#", ",", ";", ":", "@", "/", "?", " ", "\t",
-                 "\n", "\r\n", "x", "-", "eyJ", ".", "-----BEGIN ",
-                 "PRIVATE KEY-----", "-----END ", "RSA ", "!", "{", "}"]
+            r"(?i)\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY)"
+            r"[A-Za-z0-9_]*)(\s*=\s*)(\"[^\n\"]{8,}\"|'[^\n']{8,}'|[^\s\"'#;,]{8,})")
+        atoms = ["SECRET", "API_KEY", "PASSWORD", "TOKEN", "PRIVATE_KEY", "KEY", "export", "abcd1234efgh", "short",
+                 "=", " = ", "\"", "'", "#", ",", ";", ":", ": ", "@", "/", "?", " ", "\t", "\n", "\r\n", "x", "-",
+                 "eyJ", ".", "-----BEGIN ", "PRIVATE KEY-----", "-----END ", "RSA ", "!", "{", "}", "\\",
+                 "[REDACTED:x]", "[REDACTED:ENV_SECRET]", "Cookie: ", "Authorization: Basic "]
         rng = random.Random(20261225)
         for _ in range(10000):
             text = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 20)))
-            self.assertEqual(g.mask_secrets(text), old_mask(text), repr(text))
+            masked = g.mask_secrets(text)[0]
+            before = old_assign.sub(r"\1\2", old_pem.sub("", text)).count("abcd1234efgh")
+            self.assertLessEqual(masked.count("abcd1234efgh"), before, repr(text))
 
-    def test_repeated_prefixes_do_not_stall_masking(self):
-        hostile = ("SECRET" * 8000, "-----BEGIN PRIVATE KEY-----" * 5000)
-        started = time.monotonic()
+    def test_hostile_inputs_do_not_stall_masking(self):
+        begin = "-----BEGIN " + "PRIVATE KEY-----"
+        hostile = ("SECRET" * 8000, "SECRET-" * 8000, begin * 5000, (begin + "\n") * 5000, "-" * 50000,
+                   "-----BEGIN " + " " * 30000, 'token="' + "\\" * 50000, "token: " * 20000, "Authorization: " * 10000,
+                   'Cookie: a=b"' * 10000, "secret: |\n" + "  a\n" * 20000, "https://" + "a" * 50000)
         for text in hostile:
-            masked, count, types = g.mask_secrets(text)
-            self.assertEqual((masked, count, types), (text, 0, []))
-        self.assertLess(time.monotonic() - started, 5.0)
+            started = time.monotonic()
+            masked = g.mask_secrets(text)[0]
+            self.assertLess(time.monotonic() - started, 5.0, text[:30])
+            self.assertFalse(g._has_private_key(masked))
+
+
+class TestSendOnlyOnce(BridgeTestCase):
+    """Identical calls at the same time, and after a send that got no answer."""
+
+    def ask(self, profile, prompt="same", **kw):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return asyncio.run(g.run_review(prompt, profile_dir=profile, source="web", **kw))
+
+    def single(self, calls, result=None):
+        async def fake(prompt, **kw):
+            calls.append(prompt)
+            await asyncio.sleep(0.05)
+            return dict(result or {"ok": True, "complete": True, "source": "web", "reply": "답"})
+        return mock.patch.object(g, "_run_single_review", fake)
+
+    def test_only_one_of_many_simultaneous_calls_sends(self):
+        _, profile = make_profile()
+        calls = []
+
+        async def many():
+            return await asyncio.gather(*(g.run_review("same", profile_dir=profile, source="web") for _ in range(8)))
+        with self.single(calls):
+            results = asyncio.run(many())
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sorted((r["ok"], r.get("error")) for r in results), [(False, "busy")] * 7 + [(True, None)])
+            self.assertTrue(self.ask(profile)["deduped"])
+        self.assertEqual(list(profile.parent.glob("request-*.lock")), [])
+
+    def test_different_requests_do_not_wait_for_each_other(self):
+        _, profile = make_profile()
+        calls = []
+
+        async def two():
+            return await asyncio.gather(*(g.run_review(p, profile_dir=profile, source="web") for p in "ab"))
+        with self.single(calls):
+            self.assertTrue(all(r["ok"] for r in asyncio.run(two())))
+
+    def test_a_call_between_the_answer_and_its_record_does_not_send(self):
+        """The profile lock is free again at this moment, so it could not stop the second call."""
+        _, profile = make_profile()
+        calls, second = [], []
+        write = g._append_audit
+
+        def slow_write(pdir, record):
+            if not second:
+                second.append(None)
+                thread = threading.Thread(target=lambda: second.append(self.ask(profile)))
+                thread.start()
+                thread.join()
+            return write(pdir, record)
+        with self.single(calls), mock.patch.object(g, "_append_audit", slow_write):
+            self.assertTrue(self.ask(profile)["ok"])
+        self.assertEqual((second[1]["error"], second[1]["sent"], len(calls)), ("busy", False, 1))
+
+    def test_a_shared_fallback_profile_is_covered(self):
+        _, one = make_profile()
+        _, two = make_profile()
+        calls = []
+
+        async def both():
+            with mock.patch.object(g, "_resolve_profile_targets",
+                                   lambda pdir, *_: [("a", one), ("b", two)] if pdir == one else [("b", two)]):
+                return await asyncio.gather(g.run_review("same", profile_dir=one, source="web"),
+                                            g.run_review("same", profile_dir=two, source="web"))
+        with self.single(calls):
+            self.assertEqual(sorted(r["ok"] for r in asyncio.run(both())), [False, True])
+        self.assertEqual(len(calls), 1)
+
+    def test_the_lock_holds_between_processes_and_leaves_no_file(self):
+        folder = Path(tempfile.mkdtemp())
+        code = ("import sys, time, pathlib; sys.path.insert(0, sys.argv[1]); import gemini_web_bridge as g\n"
+                "wins = 0\n"
+                "for i in range(40):\n"
+                "    with g._request_lock([pathlib.Path(sys.argv[2]) / 'p'], 'k') as free:\n"
+                "        if free:\n"
+                "            inside = pathlib.Path(sys.argv[2]) / 'inside'\n"
+                "            inside.mkdir()\n"  # fails if another process is in here too
+                "            time.sleep(0.002); inside.rmdir(); wins += 1\n"
+                "print(wins)")
+        procs = [subprocess.Popen([sys.executable, "-c", code, str(Path(g.__file__).parent), str(folder)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(6)]
+        outs = [proc.communicate(timeout=60) for proc in procs]
+        self.assertEqual([proc.returncode for proc in procs], [0] * 6, outs)
+        self.assertGreater(sum(int(out) for out, _ in outs), 0)
+        self.assertEqual(list(folder.glob("request-*.lock")), [])
+
+    def test_a_send_without_an_answer_is_not_repeated(self):
+        for failure in ({"error": "timeout", "sent": True}, {"error": "send_unconfirmed", "send_unclear": True},
+                        {"error": "interrupted", "send_unclear": True}, {"error": "bridge_failed", "sent": True}):
+            _, profile = make_profile()
+            calls = []
+            url = "https://gemini.google.com/app/abc"
+            with self.subTest(failure=failure), self.single(
+                    calls, {"ok": False, "source": "web", "conversation_url": url, **failure}):
+                self.assertEqual(self.ask(profile)["error"], failure["error"])
+                again = self.ask(profile)
+                self.assertEqual((again["error"], again["reason"], again["conversation_url"], len(calls)),
+                                 ("dedupe_cache_unverified", "unanswered", url, 1))
+                self.ask(profile, force=True)
+                self.ask(profile, dedupe_window=0)
+                self.assertEqual(len(calls), 3)
+
+    def test_a_failure_before_the_send_can_be_repeated_at_once(self):
+        for failure in ({"error": "logged_out"}, {"error": "interrupted"}, {"error": "input_mismatch"},
+                        {"error": "aistudio_rate_limited", "sent": True}):
+            _, profile = make_profile()
+            calls = []
+            with self.subTest(failure=failure), self.single(calls, {"ok": False, "source": "web", **failure}):
+                self.assertEqual(self.ask(profile)["error"], self.ask(profile)["error"])
+                self.assertEqual(len(calls), 2)
+
+    def test_an_answer_is_reused_even_if_a_later_forced_send_failed(self):
+        _, profile = make_profile()
+        calls = []
+        with self.single(calls):
+            self.ask(profile)
+        with self.single(calls, {"ok": False, "source": "web", "error": "timeout", "sent": True}):
+            self.ask(profile, force=True)
+            self.assertTrue(self.ask(profile)["deduped"])
+        self.assertEqual(len(calls), 2)
+
+    def test_an_unanswered_send_is_remembered_without_the_audit_log(self):
+        _, profile = make_profile()
+        (profile.parent / "audit.jsonl").mkdir()
+        calls = []
+        with self.single(calls, {"ok": False, "source": "web", "error": "timeout", "sent": True}):
+            self.ask(profile)
+            self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
+        self.assertEqual(len(calls), 1)
+
+    def test_an_error_right_after_the_click_counts_as_maybe_sent(self):
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("connection lost")
+        for flow, _, replies in TestSendOnce("flows").flows():
+            with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_wait_sent", broken):
+                result = flow.run_flow(flow.success_states(), replies=replies)[0]
+                self.assertEqual((result["error"], result.get("send_unclear")), ("bridge_failed", True))
+                self.assertEqual(result["fallback_skipped_reason"], "send_unclear_no_duplicate")
+
+    def test_an_internal_type_error_is_neither_hidden_nor_retried(self):
+        calls = []
+
+        async def review(prompt, **kwargs):
+            calls.append(kwargs)
+            raise TypeError("inner() got an unexpected keyword argument 'secret_shield'")
+        with mock.patch.object(g, "run_review", review):
+            data, _ = TestCliJson().invoke(["review", "x"])
+        self.assertEqual((data["error"], len(calls)), ("bridge_failed", 1))
+
+        async def old_review(prompt, model, wait):
+            calls.append(prompt)
+        with mock.patch.object(g, "run_review", old_review):  # an option must never be dropped silently
+            data, _ = TestCliJson().invoke(["review", "x"])
+        self.assertEqual((data["error"], len(calls)), ("bridge_failed", 1))
+
+
+class TestBrowserSurroundings(BridgeTestCase):
+    KEYS = {"GEMINI_API_KEY": "a", "AWS_SECRET_ACCESS_KEY": "b", "GITHUB_TOKEN": "c", "DB_PASS": "d"}
+    KEPT = {"PATH": "/bin", "HOME": "/h", "XAUTHORITY": "/x", "DISPLAY": ":0", "HTTPS_PROXY": "http://p:1",
+            "GEMINI_BRIDGE_HOME": "/g", "DBUS_SESSION_BUS_ADDRESS": "unix:", "SSH_AUTH_SOCK": "/s"}
+
+    def test_browsers_do_not_get_keys(self):
+        self.assertEqual(g._without_secrets({**self.KEYS, **self.KEPT}), self.KEPT)
+        _, profile = make_profile()
+        for start in (lambda: g._launch_headless(profile, options=g.BrowserOptions(memory_max_mb=0)),
+                      lambda: g.login_open(profile_dir=profile)):
+            with mock.patch.dict(os.environ, {**self.KEYS, "DISPLAY": ":0"}), \
+                    mock.patch.object(g, "_chrome_path", return_value="chrome"), \
+                    mock.patch.object(g.subprocess, "Popen", side_effect=OSError("stop here")) as popen:
+                with contextlib.suppress(OSError):
+                    start()
+            env = popen.call_args.kwargs["env"]
+            self.assertFalse(set(self.KEYS) & set(env))
+            self.assertIn("PATH", env)
+
+    @unittest.skipIf(g.IS_WINDOWS, "POSIX modes")
+    def test_new_profile_folders_are_private(self):
+        root = Path(tempfile.mkdtemp())
+        profile = root / "home" / "profiles" / "gemini" / "browser-profile"
+        old = os.umask(0)
+        try:
+            g._try_lock(profile).close()
+            g._make_private_dir(profile)
+        finally:
+            os.umask(old)
+        for folder in (profile, *list(profile.parents)[:3]):
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700, folder)
+        shared = root / "shared"
+        shared.mkdir(mode=0o755)
+        g._make_private_dir(shared / "new")
+        self.assertEqual(shared.stat().st_mode & 0o777, 0o755)  # a folder that was there is left alone
 
 
 class TestSecretShieldAndDedupeCli(BridgeTestCase):

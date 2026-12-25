@@ -33,7 +33,6 @@ import asyncio
 import base64
 import contextlib
 import errno
-import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -271,9 +270,24 @@ def _lock_path(profile_dir: Path) -> Path:
     return profile_dir.parent / "web-bridge.lock"
 
 
+def _make_private_dir(path: Path) -> None:
+    """Create a folder, and any missing parents, that only the owner can open. mkdir(parents=True)
+    would give the parents the default mode. Folders that already exist are left as they are."""
+    missing = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for folder in reversed(missing):
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+
 def _try_lock(profile_dir: Path):
     path = _lock_path(profile_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_private_dir(path.parent)
+    return _open_locked(path)
+
+
+def _open_locked(path: Path):
     # Windows: open without truncating, since another process may hold a byte-range lock on it.
     handle = open(path, "a" if IS_WINDOWS else "w")
     try:
@@ -486,6 +500,11 @@ def _resolve_memory_max_mb(value: int | None = None, environ=None) -> int:
     return max(0, int(value))
 
 
+def _without_secrets(environ) -> dict:
+    """The environment for a browser, which needs no keys: no GEMINI_API_KEY, AWS_SECRET_ACCESS_KEY..."""
+    return {name: value for name, value in environ.items() if not _SECRET_NAME_RE.search(name)}
+
+
 def _systemd_env(environ=None) -> dict:
     """systemd-run --user needs XDG_RUNTIME_DIR, which cron-like callers do not have."""
     env = dict(os.environ if environ is None else environ)
@@ -543,9 +562,9 @@ def _die_with_parent():
 def _launch_headless(profile_dir: Path, url: str = "about:blank",
                      no_sandbox: bool = False, options: BrowserOptions | None = None) -> subprocess.Popen:
     options = options or BrowserOptions()
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    _make_private_dir(profile_dir)
     (profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
-    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env = {k: v for k, v in _without_secrets(os.environ).items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     marker = uuid.uuid4().hex
     env[RUN_MARKER_ENV] = marker
     cmd = build_headless_cmd(profile_dir, url, no_sandbox=no_sandbox)
@@ -834,7 +853,7 @@ def _register_browser(proc, port: int, profile_dir: Path, options: BrowserOption
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), IDLE_REAPER_ACTION,
              str(profile_dir), guid],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=_without_secrets(os.environ), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             **_detached_popen_kwargs())
         info["kept"] = True
     except Exception:
@@ -2402,95 +2421,253 @@ def _read_text_file(path: str, what: str) -> str:
         raise PromptError(f"could not read {what}: {exc}") from exc
 
 
-_REDACTED_MARK = "[REDACTED:"
-_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
-_SECRET_PATTERNS = (
-    ("ANTHROPIC_KEY", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{6,}\b")),
-    ("OPENAI_KEY", re.compile(r"\bsk-(?!ant-)[A-Za-z0-9_-]{6,}\b")),
-    ("GITHUB_TOKEN", re.compile(
-        r"\b(?:gh[pous]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,})\b")),
-    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")),
-    ("GOOGLE_API_KEY", re.compile(r"\bAQ\.[0-9A-Za-z_-]{20,}")),
-    ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{8,}\b")),
-    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{6,}\b")),
-    ("STRIPE_KEY", re.compile(r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{6,}\b")),
-    ("JWT", re.compile(
-        r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")),
-)
+# ASCII: "\b" must also see a border between Korean text and a key written right after it.
+_SECRET_PATTERNS = tuple((kind, re.compile(pattern, re.ASCII)) for kind, pattern in (
+    ("ANTHROPIC_KEY", r"\bsk-ant-[A-Za-z0-9_-]{6,}\b"),
+    ("OPENAI_KEY", r"\bsk-(?!ant-)[A-Za-z0-9_-]{6,}\b"),
+    ("GITHUB_TOKEN", r"\b(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,})\b"),
+    ("GITLAB_TOKEN", r"\bglpat-[A-Za-z0-9_-]{10,}"),
+    ("GOOGLE_API_KEY", r"\bAIza[0-9A-Za-z_-]{10,}\b"),
+    ("GOOGLE_API_KEY", r"\bAQ\.[0-9A-Za-z_-]{20,}"),
+    ("GOOGLE_OAUTH", r"\b(?:GOCSPX-[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z._-]{10,})"),
+    ("AWS_ACCESS_KEY", r"\b(?:AKIA[0-9A-Z]{8,}|ASIA[0-9A-Z]{12,})\b"),
+    ("SLACK_TOKEN", r"\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{6,}\b"),
+    ("STRIPE_KEY", r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{6,}\b"),
+    ("WEBHOOK_SECRET", r"\bwhsec_[A-Za-z0-9+/=]{10,}"),
+    ("HUGGINGFACE_TOKEN", r"\bhf_[A-Za-z0-9]{20,}"),
+    ("GROQ_KEY", r"\bgsk_[A-Za-z0-9]{20,}"),
+    ("JWT", r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+))
+_PLACEHOLDER_RE = re.compile(r"\[REDACTED:(?:%s)\]" % "|".join(sorted(
+    {kind for kind, _ in _SECRET_PATTERNS}
+    | {"URL_CREDENTIALS", "PEM_PRIVATE_KEY", "BEARER_TOKEN", "AUTH_HEADER", "COOKIE", "ENV_SECRET"})))
 # Up to the last "@" before the path: an unescaped "@" can be part of the password.
 _URL_CREDENTIALS_RE = re.compile(
-    r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]*):([^\s/\"'<>]*)@")
+    r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]*:[^\s/\"'<>]*)@", re.ASCII)
+_URL_TOKEN_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]{8,})@", re.ASCII)
 _BEARER_HEADER_RE = re.compile(
-    r"(?i)(\bAuthorization[\"']?\s*:\s*[\"']?Bearer\s+)([^\s\"',;]+)")
-# A whole .env line, also as an added or removed line of a diff: the value runs to the next space, so "," ";" "#" inside it are masked too.
+    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*\\*[\"']?Bearer\s+)([^\s\"',;\\]+)", re.ASCII)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*)(\\*[\"'])?([^\s\"'\\][^\r\n]*)", re.ASCII)
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)((?:Basic|Digest|Token|ApiKey|Api-Key|Key|Negotiate|NTLM|Hawk|OAuth|SSWS|GenieKey|AWS4-HMAC-SHA256|"
+    r"SharedKey(?:Lite)?|SharedAccessSignature)\s+)(.+)")
+_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\b(?:Set-)?Cookie2?\\*[\"']?\s*:\s*)(\\*[\"'])?([^\s=;,\"'(){}\\]+=[^\s=][^\r\n]*)", re.ASCII)
+
+# Names whose value is a secret. TOKEN(?!IZ): a tokenizer is not one.
+_SECRET_WORDS = (r"API[_-]?KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|TOKEN(?!IZ)|[_-](?:PASS|PWD)(?![A-Z])|"
+                 r"(?:ACCESS|PRIVATE|AUTH|ENCRYPTION|SIGNING|ACCOUNT)[_-]?KEY|SESSION[_-]?COOKIE|AMZ-SIGNATURE")
+_SECRET_NAME_RE = re.compile(_SECRET_WORDS, re.IGNORECASE)
+_NAME = rf"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:{_SECRET_WORDS}))[A-Za-z0-9_-]++"
+_NAME_END = r"\\*[\"'`]?\]?"  # {"name": ...}, {\"name\": ...}, environ["NAME"] = ...
+# A whole .env or .properties line, also as an added or removed line of a diff: the value runs to the
+# next space, so "," ";" "#" inside it are masked too.
 _ENV_LINE_RE = re.compile(
-    r"(?im)^([+-]?[ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY))[A-Z0-9_]++)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
-_ENV_ASSIGN_RE = re.compile(
-    r"(?i)\b((?=[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
-    r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY))[A-Za-z0-9_]++)(\s*=\s*)"
-    r"(\"[^\n\"]*\"|'[^\n']*'|[^\s\"'#;,]+)")
+    rf"(?im)^([+-]?[ \t]*(?:export[ \t]+)?(?=[A-Z0-9_.-]*?(?:{_SECRET_WORDS}))[A-Z0-9_.-]++)(=)"
+    r"([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
+# 8 characters in the pattern itself: a short value must not use up the name of the next one (a = b = ...).
+_ENV_ASSIGN_RE = re.compile(rf"(?i)({_NAME}{_NAME_END})(\s*=(?![=>])\s*)([^\s\"'#;,]{{8,}})")
+# name = "...", "name": "...", name := '...', name: str = "...", if name == "...". A string cut off
+# before its closing quote runs to the end of the line.
+_QUOTED_SECRET_RE = re.compile(
+    rf"(?i)({_NAME}{_NAME_END})((?:\s*:\s*[A-Z_][A-Z0-9_.\[\]|, ]{{0,40}}?)?\s*(?::=|=>|[!=]==?|[:=])\s*[bfru@$]{{0,2}})"
+    r"(\"\"\"[^\"]*\"\"\"|\\+\"(?:(?!\\+\")[^\r\n])*(?:\\+\")?|\\+'(?:(?!\\+')[^\r\n])*(?:\\+')?"
+    r"|\"(?:\\.|[^\"\\\r\n])*\"?|'(?:\\.|[^'\\\r\n])*'?|`[^`]*`?)")
+# name: value without quotes, as a whole YAML or header line.
+_YAML_LINE_RE = re.compile(
+    rf"(?im)^([+-]?[ \t]*(?:-[ ]+)?[\"']?(?:[A-Z0-9_-]+\.)*{_NAME}[\"']?)([ \t]*:[ \t]+)"
+    r"([^\s\"'][^\s]*)(?=[ \t]*(?:#.*)?\r?$)")
+_YAML_BLOCK_RE = re.compile(
+    rf"(?im)^([+ -]?)([ \t]*)((?:-[ ]+)?[\"']?{_NAME}[\"']?[ \t]*:[ \t]*[|>][+-]?\d?[ \t]*\r?\n)"
+    r"((?:[+ -]?\2[ \t]+\S[^\n]*(?:\n|\Z))+)")
+# The same inside a line. Without quotes it may be code, so only a value with a digit counts.
+_INLINE_SECRET_RE = re.compile(
+    rf"(?i)({_NAME}{_NAME_END})([ \t]*:[ \t]*)((?:\[REDACTED:[^\]\s]*\]|[^\s\"'#;,(){{}}\[\]`\\])++)(?!\()")
+_KEY_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])((?:X-[A-Z0-9-]*(?:KEY|TOKEN|SECRET|AUTH|SIGNATURE)|(?:API|AUTH|ACCESS)-(?:KEY|TOKEN))"
+    r"[A-Z0-9-]*)(\\*[\"']?\s*:\s*\\*[\"']?)([^\s\"'\\;,]{8,})")
+_TYPE_NAME_RE = re.compile(
+    r"(?:(?:typing\.|t\.)?(?:Optional|Union|List|Dict|Callable|Annotated|Literal|Sequence|Iterable|Promise|Array|Record|"
+    r"Partial|Readonly|Awaitable|Coroutine)\b.*|(?:undefined|SecretStr|SecretBytes|CancellationToken|AbortSignal|"
+    r"U?Int\d+\w*|Float\d+\w*|String\b.*|string\b.*|boolean\b.*|&?'?\w*\s?str)[\[\]|?;,)=]*)")
+
+# The first characters of an unencrypted private key (OpenSSH, RSA, PKCS#8, EC, Ed25519), for a key
+# that lost its BEGIN line. Certificates and public keys start differently.
+_PRIVATE_KEY_START_RE = re.compile(
+    r"(?<![A-Za-z0-9+/])(?:b3BlbnNzaC1rZXkt|MII[A-Za-z0-9+/]{1,6}IBAAK[BC]|"
+    r"MII[A-Za-z0-9+/]{1,5}IBADANBgkqhkiG9w0BAQEFAASC|MHcCAQEE|MIGkAgEBBD|MIHcAgEBBE|"
+    r"MI[GH][A-Za-z0-9+/]AgEAM[A-Za-z0-9+/]{2,4}GByqGSM49|MC4CAQAwBQYDK2V)")
+_KEY_LINE_JUNK_RE = re.compile(r"\\[nrt]|[\s\"'`,;>#*|+\\-]+")
+_KEY_HEADER_LINE_RE = re.compile(r"[\s\"'>#*|+-]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|Subject)[ \t]*:", re.IGNORECASE)
 
 
 def _redacted(kind: str) -> str:
     return f"[REDACTED:{kind}]"
 
 
-def _mask_simple_pattern(text: str, regex, kind: str) -> tuple[str, int]:
-    count = 0
-    placeholder = _redacted(kind)
+def _is_masked(value: str) -> bool:
+    """True when the value is only our own placeholders. "[REDACTED:x]" plus more text is not."""
+    left = _PLACEHOLDER_RE.sub("", value)
+    return left != value and not left.strip(" \t\r\n\"'`\\()[]{}<>,;.")
 
-    def replace(_match):
-        nonlocal count
-        count += 1
-        return placeholder
 
-    return regex.sub(replace, text), count
+def _is_secret_value(value: str) -> bool:
+    return len(value) >= 8 and not _is_masked(value)
 
 
 def _mask_url_credentials(match) -> str | None:
-    if _REDACTED_MARK in match.group(0):
+    if _is_masked(match.group(2)):
+        return None
+    return f"{match.group(1)}{_redacted('URL_CREDENTIALS')}@"
+
+
+def _mask_url_token(match) -> str | None:
+    """https://<token>@host, such as a Sentry DSN. A plain user name (git@, postgres@) stays."""
+    user = match.group(2)
+    if _is_masked(user) or not (len(user) >= 16 or re.search(r"\d", user) and re.search(r"[A-Za-z]", user)):
         return None
     return f"{match.group(1)}{_redacted('URL_CREDENTIALS')}@"
 
 
 def _mask_bearer_header(match) -> str | None:
-    token = match.group(2)
-    if _REDACTED_MARK in token:
+    if _is_masked(match.group(2)):
         return None
     return f"{match.group(1)}{_redacted('BEARER_TOKEN')}"
 
 
+def _header_value(match) -> tuple[str, str, str]:
+    """(text before the value, value, text after it) of a header that may be inside a string."""
+    head, quote, value = match.group(1), match.group(2) or "", match.group(3)
+    before = match.string[match.start() - 1:match.start()]
+    end = quote or (before if before in ("'", '"') else "")
+    at = value.find(end) if end else -1
+    return (head + quote, value, "") if at < 0 else (head + quote, value[:at], value[at:])
+
+
+def _mask_auth_header(match) -> str | None:
+    head, value, after = _header_value(match)
+    scheme = _AUTH_SCHEME_RE.fullmatch(value)
+    if scheme:
+        head, value = head + scheme.group(1), scheme.group(2)
+        if len(value) < 4 or _is_masked(value):
+            return None
+    else:
+        value, space, rest = value.partition(" ")
+        after = space + rest + after
+        if not _is_secret_value(value) or not re.search(r"\d", value):
+            return None
+    return f"{head}{_redacted('AUTH_HEADER')}{after}"
+
+
+def _mask_cookie_header(match) -> str | None:
+    head, value, after = _header_value(match)
+    return f"{head}{_redacted('COOKIE')}{after}" if _is_secret_value(value) else None
+
+
+def _key_body_length(lines) -> int:
+    """How many of these lines, from the first, look like the inside of a PEM key."""
+    count = 0
+    for number, line in enumerate(lines, 1):
+        words = [word for word in _KEY_LINE_JUNK_RE.split(line) if word]
+        if not words:
+            continue  # counts only when more key lines follow
+        base64_only = all(re.fullmatch(r"[A-Za-z0-9+/=]+", word) for word in words)
+        if (_KEY_HEADER_LINE_RE.match(line) or re.search(r"[A-Za-z0-9+/=]{40}", line)
+                or base64_only and (len(words) == 1 or min(map(len, words[:-1])) >= 16)):
+            count = number
+        else:
+            break
+    return count
+
+
+def _mask_partial_private_keys(text: str) -> tuple[str, int]:
+    """Keys that lost their BEGIN or END line: the line that is left and the key text next to it."""
+    count = 0
+    placeholder = _redacted("PEM_PRIVATE_KEY")
+    if git_diff.PRIVATE_KEY_END_RE.search(text):
+        parts, pos = [], 0
+        for end in git_diff.PRIVATE_KEY_END_RE.finditer(text):
+            lines = text[pos:end.start()].split("\n")
+            keep = len(lines) - _key_body_length(reversed(lines))
+            parts += ["".join(line + "\n" for line in lines[:keep]), placeholder]
+            pos = end.end()
+            count += 1
+        text = "".join([*parts, text[pos:]])
+    for regex, skip in ((git_diff.PRIVATE_KEY_BEGIN_RE, True), (_PRIVATE_KEY_START_RE, False)):
+        starts = list(regex.finditer(text))
+        parts, pos = [], 0
+        for index, begin in enumerate(starts):
+            if begin.start() < pos:
+                continue
+            body = begin.end() if skip else begin.start()
+            limit = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+            lines = text[body:limit].split("\n")
+            length = _key_body_length(lines)
+            taken = "\n".join(lines[:length])
+            parts += [text[pos:begin.start()], placeholder]
+            pos = max(begin.end(), body + len(taken.rstrip("\"'`,; \t\r")))
+            count += 1
+        text = "".join([*parts, text[pos:]])
+    return text, count
+
+
 def _mask_pem_private_keys(text: str) -> tuple[str, int]:
     parts: list[str] = []
-    count = 0
     pos = 0
-    while True:
-        begin = _PEM_BEGIN_RE.search(text, pos)
-        if begin is None:
-            break
-        end = _PEM_END_RE.search(text, begin.end())
-        if end is None:
-            break
-        parts.append(text[pos:begin.start()])
-        parts.append(_redacted("PEM_PRIVATE_KEY"))
-        count += 1
-        pos = end.end()
-    if not count:
-        return text, 0
-    parts.append(text[pos:])
-    return "".join(parts), count
+    blocks = git_diff.private_key_blocks(text)
+    for start, end in blocks:
+        parts += [text[pos:start], _redacted("PEM_PRIVATE_KEY")]
+        pos = end
+    text, count = _mask_partial_private_keys("".join([*parts, text[pos:]]))
+    return text, len(blocks) + count
+
+
+def _has_private_key(text: str | None) -> bool:
+    return bool(text) and any(regex.search(text) for regex in (
+        git_diff.PRIVATE_KEY_BEGIN_RE, git_diff.PRIVATE_KEY_END_RE, _PRIVATE_KEY_START_RE))
 
 
 def _mask_env_assignment(match) -> str | None:
-    key, sep, raw_value = match.group(1), match.group(2), match.group(3)
-    value = raw_value
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        value = value[1:-1]
-    if len(value) < 8 or _REDACTED_MARK in value:
+    if not _is_secret_value(match.group(3)):
         return None
-    return f"{key}{sep}{_redacted('ENV_SECRET')}"
+    return f"{match.group(1)}{match.group(2)}{_redacted('ENV_SECRET')}"
+
+
+def _mask_quoted_secret(match) -> str | None:
+    raw = match.group(3)
+    quote = re.match(r"\"\"\"|\\*[\"'`]", raw).group(0)
+    closed = len(raw) >= 2 * len(quote) and raw.endswith(quote)
+    value = raw[len(quote):len(raw) - len(quote) if closed else len(raw)]
+    if not _is_secret_value(value):
+        return None
+    return f"{match.group(1)}{match.group(2)}{quote}{_redacted('ENV_SECRET')}{quote if closed else ''}"
+
+
+def _is_code_or_count(name: str, value: str) -> bool:
+    """token: Optional[str], token: accessToken, and max_tokens: 16000000 are not secrets."""
+    if re.search(r"(?i)tokens\W*$", name) and re.fullmatch(r"[\d_]+[,;]?", value):
+        return True
+    return bool(_TYPE_NAME_RE.fullmatch(value)) or (value[-1] in ",;{([" and not re.search(r"\d", value))
+
+
+def _mask_yaml_secret(match) -> str | None:
+    value = match.group(3)
+    return None if _is_code_or_count(match.group(1), value) else _mask_env_assignment(match)
+
+
+def _mask_inline_secret(match) -> str | None:
+    value = match.group(3)
+    if not re.search(r"\d", value) and "[REDACTED:" not in value:
+        return None
+    return _mask_yaml_secret(match)
+
+
+def _mask_yaml_block(match) -> str | None:
+    if not _is_secret_value(match.group(4).strip()):
+        return None
+    end = "\n" if match.group(4).endswith("\n") else ""
+    return f"{match.group(1)}{match.group(2)}{match.group(3)}{match.group(1)}{match.group(2)}  {_redacted('ENV_SECRET')}{end}"
 
 
 def _mask_with_callback(text: str, regex, callback) -> tuple[str, int]:
@@ -2507,6 +2684,20 @@ def _mask_with_callback(text: str, regex, callback) -> tuple[str, int]:
     return regex.sub(replace, text), count
 
 
+_SECRET_RULES = (
+    ("BEARER_TOKEN", _BEARER_HEADER_RE, _mask_bearer_header),
+    ("AUTH_HEADER", _AUTH_HEADER_RE, _mask_auth_header),
+    ("COOKIE", _COOKIE_HEADER_RE, _mask_cookie_header),
+    ("ENV_SECRET", _YAML_BLOCK_RE, _mask_yaml_block),
+    ("ENV_SECRET", _ENV_LINE_RE, _mask_env_assignment),
+    ("ENV_SECRET", _QUOTED_SECRET_RE, _mask_quoted_secret),
+    ("ENV_SECRET", _ENV_ASSIGN_RE, _mask_env_assignment),
+    ("ENV_SECRET", _KEY_HEADER_RE, _mask_env_assignment),
+    ("ENV_SECRET", _YAML_LINE_RE, _mask_yaml_secret),
+    ("ENV_SECRET", _INLINE_SECRET_RE, _mask_inline_secret),
+)
+
+
 def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
     if not text:
         return (text or ""), 0, []
@@ -2521,22 +2712,20 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
             if kind not in masked_types:
                 masked_types.append(kind)
 
-    masked, count = _mask_with_callback(masked, _URL_CREDENTIALS_RE, _mask_url_credentials)
-    note("URL_CREDENTIALS", count)
+    for regex, callback in ((_URL_CREDENTIALS_RE, _mask_url_credentials), (_URL_TOKEN_RE, _mask_url_token)):
+        masked, count = _mask_with_callback(masked, regex, callback)
+        note("URL_CREDENTIALS", count)
 
     masked, count = _mask_pem_private_keys(masked)
     note("PEM_PRIVATE_KEY", count)
 
     for kind, regex in _SECRET_PATTERNS:
-        masked, count = _mask_simple_pattern(masked, regex, kind)
+        masked, count = regex.subn(_redacted(kind), masked)
         note(kind, count)
 
-    masked, count = _mask_with_callback(masked, _BEARER_HEADER_RE, _mask_bearer_header)
-    note("BEARER_TOKEN", count)
-
-    for regex in (_ENV_LINE_RE, _ENV_ASSIGN_RE):
-        masked, count = _mask_with_callback(masked, regex, _mask_env_assignment)
-        note("ENV_SECRET", count)
+    for kind, regex, callback in _SECRET_RULES:
+        masked, count = _mask_with_callback(masked, regex, callback)
+        note(kind, count)
 
     return masked, total, masked_types
 
@@ -2585,11 +2774,15 @@ class Attachment:
 SENSITIVE_ATTACHMENT_NAMES = (
     ".env", ".env.*", "*.env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key",
     "*.p12", "*.pfx", "cookies.json", "session.json", "secrets*", "*cookies*",
-    ".netrc", ".npmrc", ".pypirc", ".git-credentials",
+    ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".envrc", ".pgpass", "*.ppk",
+    "credentials", "*credentials.json", "credentials.csv", "credentials.y*ml", "credentials.txt",
+    "client_secret*.json", "service-account*.json", "service_account*.json", "serviceaccount*.json",
+    "secret", "secret.txt", "secret.json", "secret.y*ml", "*.tfstate", "*.tfstate.*",
+    "kubeconfig", "kubeconfig.*", "*.kubeconfig", ".kube/config", ".docker/config.json",
 )
 
 
-def _check_attachment_name(name: str) -> None:
+def _check_attachment_name(name: str, folder: str = "") -> None:
     if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") for ch in name):
         raise AttachmentError("attachment_invalid_name",
                               "an attachment's file name contains a control character or line break; rename it")
@@ -2599,8 +2792,9 @@ def _check_attachment_name(name: str) -> None:
     if mask_secrets(name)[1]:
         raise AttachmentError("attachment_invalid_name",
                               "an attachment's file name looks like it contains a secret; rename it")
-    plain = name.casefold().rstrip(" .")  # Windows ignores trailing dots and spaces
-    if any(fnmatch.fnmatchcase(plain, pattern) for pattern in SENSITIVE_ATTACHMENT_NAMES):
+    in_folder = [pattern for pattern in SENSITIVE_ATTACHMENT_NAMES if "/" in pattern]
+    if (git_diff.is_sensitive_path(name, SENSITIVE_ATTACHMENT_NAMES)
+            or git_diff.is_sensitive_path(f"{folder}/{name}", in_folder)):
         raise AttachmentError("attachment_sensitive_name",
                               f"attachment looks like a credential file and is never sent: {name}")
 
@@ -2611,11 +2805,11 @@ def _check_windows_canonical_name(path: Path, name: str) -> None:
     if not IS_WINDOWS:
         return
     try:
-        canonical = Path(os.path.realpath(path)).name
+        real = Path(os.path.realpath(path))
     except (OSError, ValueError):
         return
-    if canonical and canonical != name:
-        _check_attachment_name(canonical)
+    if real.name and real.name != name:
+        _check_attachment_name(real.name, real.parent.name)
 
 
 def _open_attachment(path: Path, name: str) -> int:
@@ -2650,7 +2844,7 @@ def _open_attachment(path: Path, name: str) -> int:
 def _read_attachment(path) -> tuple[str, bytes]:
     path = Path(path).expanduser()
     name = path.name or str(path)
-    _check_attachment_name(name)
+    _check_attachment_name(name, os.path.basename(os.path.dirname(os.path.abspath(path))))
     _check_windows_canonical_name(path, name)
     try:
         with os.fdopen(_open_attachment(path, name), "rb") as handle:
@@ -2690,6 +2884,9 @@ def load_attachments(paths, secret_shield: bool = True) -> tuple[list[Attachment
                                   f"attachment is not UTF-8 text: {name} (only text and code files are supported)")
         if secret_shield:
             text, count, types = mask_secrets(text)
+            if _has_private_key(text):
+                raise AttachmentError("attachment_private_key",
+                                      f"part of a private key was left after masking: {name}")
             total += count
             masked_types.extend(kind for kind in types if kind not in masked_types)
             data = text.encode("utf-8")
@@ -2831,7 +3028,7 @@ def _parse_iso_timestamp(value) -> float | None:
 def _append_audit(profile_dir: Path, record: dict) -> bool:
     path = _audit_path(profile_dir)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _make_private_dir(path.parent)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             _set_private_mode(fd)
@@ -2846,7 +3043,7 @@ def _append_audit(profile_dir: Path, record: dict) -> bool:
 
 
 def _write_private_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
     payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -2891,7 +3088,9 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
                                system_sha256: str = "", *,
                                model: str,
                                attachments_sha256: str = "") -> tuple[dict | None, str]:
-    """Return (latest matching successful send inside the window, audit log state).
+    """Return (latest matching send inside the window, audit log state).
+
+    A successful send wins over one that was sent and got no usable answer ("unanswered").
 
     A record without a "model" field predates model-aware dedupe and matches any model, so the
     caller can refuse to reuse or resend it. The state is AUDIT_MISSING when there is no audit
@@ -2904,7 +3103,7 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
         return None, AUDIT_MISSING
     model = _dedupe_model(model)
     now_ts = time.time() if now is None else float(now)
-    best: tuple[float, dict] | None = None
+    best: tuple[tuple[bool, float], dict] | None = None
     state = AUDIT_OK
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -2930,7 +3129,7 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
                     continue
                 if "model" in record and _dedupe_model(record.get("model")) != model:
                     continue
-                if not record.get("ok") or record.get("deduped"):
+                if not (record.get("ok") or record.get("unanswered")) or record.get("deduped"):
                     continue
                 if record.get("reply_cache") == REPLY_CACHE_IMAGE_RUN:
                     continue
@@ -2940,8 +3139,9 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
                 age = now_ts - ts
                 if age < 0 or age > window:
                     continue
-                if best is None or ts >= best[0]:
-                    best = (ts, record)
+                rank = (bool(record.get("ok")), ts)
+                if best is None or rank >= best[0]:
+                    best = (rank, record)
     except (OSError, ValueError):
         state = AUDIT_CORRUPT
     return (best[1] if best is not None else None), state
@@ -3022,6 +3222,7 @@ _DEDUPE_CACHE_DETAILS = {
     "cache_legacy": "the reply cache was written by an older version without a request_id",
     "audit_legacy": "the latest audit record was written by an older version (without a "
                     "request_id or model), so it cannot be matched to the cached reply",
+    "unanswered": "it got no usable answer (or it is not certain that it was sent)",
     "skipped": "its reply was empty, error-like or possibly cut off and was not cached",
     "audit_missing": "the audit log is missing, so the cached reply cannot be matched to the "
                      "send that produced it",
@@ -3046,7 +3247,8 @@ def _dedupe_cache_error(status: str, history: dict | None,
                               if cache_mtime is not None else None)
         history = {}
     else:
-        lead = "an identical request already succeeded within the dedupe window, but "
+        lead = ("an identical request was already sent within the dedupe window, but " if status == "unanswered"
+                else "an identical request already succeeded within the dedupe window, but ")
         original_timestamp = history.get("timestamp")
     return {
         "ok": False, "error": "dedupe_cache_unverified", "reason": status,
@@ -3056,6 +3258,7 @@ def _dedupe_cache_error(status: str, history: dict | None,
         "original_timestamp": original_timestamp,
         "original_request_id": (history.get("request_id")
                                 if _valid_request_id(history.get("request_id")) else None),
+        "conversation_url": history.get("conversation_url"),  # `fetch` can read a late answer there
         "deduped": False, "sent": False,
     }
 
@@ -3080,6 +3283,8 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
         return "block", _AUDIT_GAP_REASONS[audit_state], None, mtime
     if "model" not in history:
         return "block", "audit_legacy", history, None
+    if not history.get("ok"):
+        return "block", "unanswered", history, None
     if history.get("reply_cache") == REPLY_CACHE_SKIPPED:
         return "block", "skipped", history, None
     cached, status = _load_cached_reply(
@@ -3091,11 +3296,44 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
     return "reuse", cached, history, None
 
 
+@contextlib.contextmanager
+def _request_lock(profile_dirs, key: str):
+    """Held from the duplicate check until the send is recorded, so of two identical calls at the same
+    moment only one sends. The profile lock cannot do this: it is free again before the record is
+    written, and the API does not use it. Yields False when another call holds it."""
+    held = []
+    try:
+        free = True
+        for path in sorted({Path(pdir).parent / f"request-{key}.lock" for pdir in profile_dirs}):
+            _make_private_dir(path.parent)
+            while free:
+                handle = _open_locked(path)
+                if handle is None:
+                    free = False
+                    break
+                held.append((path, handle))
+                try:  # the last holder may have deleted the file between our open and our lock
+                    if os.path.samestat(os.fstat(handle.fileno()), os.stat(path)):
+                        break
+                except FileNotFoundError:
+                    pass
+                held.pop()[1].close()
+        yield free
+    finally:
+        for path, handle in held:
+            if not IS_WINDOWS:  # an open file cannot be deleted there
+                path.unlink(missing_ok=True)
+            handle.close()
+            if IS_WINDOWS:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+
+
 def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str,
                   profile: str, result: dict, secrets_masked: int,
                   deduped: bool, model: str, timestamp: str | None = None,
                   system_sha256: str = "", reply_cache: str | None = None,
-                  attachments=None) -> dict:
+                  attachments=None, unanswered: str | None = None) -> dict:
     result = result if isinstance(result, dict) else {}
     attached = {} if not attachments else {
         "attachments_sha256": _attachments_sha256(attachments),
@@ -3134,6 +3372,7 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "request_id": (result.get("request_id")
                        if _valid_request_id(result.get("request_id")) else None),
         "reply_cache": reply_cache,
+        "unanswered": unanswered,
     }
 
 
@@ -4383,24 +4622,24 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": state.get("url")}
 
+    progress = {} if progress is None else progress
+    progress["send_unclear"] = True  # from the click until the chat shows the prompt
     outcome = await _send_prompt(cdp, prompt, True)
     if outcome == SEND_MISMATCH:
+        progress["send_unclear"] = False
         return mismatch
-    if outcome == SEND_UNCLEAR and progress is not None:
-        progress["send_unclear"] = True
 
     before_user_turns = int(state.get("user_turns") or 0)
     baseline_responses = int(state.get("response_count") or 0)
     sent_state, sent_err = await _wait_sent(cdp, prompt, before_user_turns, state_js=AI_STUDIO_STATE_JS)
     if sent_err:
         detail = ("session expired or login required" if sent_err == "logged_out"
-                  else "the prompt did not appear in AI Studio; do not assume it was sent")
+                  else "the prompt did not appear in AI Studio; it may or may not have been sent")
         return {"ok": False, "error": sent_err, "source": "aistudio", "detail": detail,
                 "api_key_status": "no_api_key_selected",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
                 "thinking_level": thinking_level, "url": sent_state.get("url")}
-    if progress is not None:
-        progress["sent"] = True
+    progress["sent"] = True
     _stage_done(progress, "send")
 
     reply, reply_err, final_state = await _wait_reply(
@@ -4540,6 +4779,18 @@ def _no_resend_reason(result) -> str | None:
     return "sent_no_duplicate"
 
 
+def _unanswered_reason(result) -> str | None:
+    """Why the same request must not be sent again by a later call: it was sent, or may have been, and
+    no usable answer came back. Same rule as the fallback, except that a call stopped before the send
+    or refused by the site (a rate limit) may be repeated at once."""
+    parts = [result, *(result.get(name) for name in ("aistudio", "web"))]
+    if result.get("error") == "interrupted" and not any(
+            isinstance(part, dict) and (part.get("sent") or part.get("send_unclear") or part.get("ok"))
+            for part in parts):
+        return None
+    return _no_resend_reason(result)
+
+
 def _aistudio_reply_error_payload(err_detail: str, conv_url, selected_model, model_fallback, thinking_level, model) -> dict:
     return {
         "ok": False, "source": "aistudio",
@@ -4623,7 +4874,7 @@ def login_open(profile_dir: Path | None = None, env: dict | None = None,
     try:
         if _live_port(profile_dir) is not None:
             return {"ok": False, "error": "browser_already_running", "detail": "run login-close first"}
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        _make_private_dir(profile_dir)
         (profile_dir / "DevToolsActivePort").unlink(missing_ok=True)
         cmd = build_visible_cmd(profile_dir, GEMINI_APP_URL, no_sandbox=no_sandbox)
         # stderr goes to an anonymous temp file: only read back to classify an early exit,
@@ -4631,7 +4882,7 @@ def login_open(profile_dir: Path | None = None, env: dict | None = None,
         log = _new_launch_log()
         try:
             proc = subprocess.Popen(
-                cmd, env=env, stdout=subprocess.DEVNULL, stderr=log,
+                cmd, env=_without_secrets(env), stdout=subprocess.DEVNULL, stderr=log,
                 **_detached_popen_kwargs())
         except Exception as exc:
             log.close()
@@ -4836,13 +5087,13 @@ api_auth_failed api_blocked api_key_missing api_model_not_found api_payment_requ
 api_request_failed api_unreachable chromium_install_failed diff_too_large git_failed invalid_model invalid_revision no_changes
 aistudio_model_error aistudio_rate_limited attachment_consent_required attachment_empty attachment_input_missing
 attachment_invalid_name attachment_not_a_file attachment_not_found attachment_not_text attachment_rejected
-attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
+attachment_private_key attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
 attachment_upload_timeout bridge_failed browser_already_running browser_crashed browser_memory_limit
 browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
 deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
 image_tool_unavailable input_mismatch input_missing interrupted
 invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
-logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected reply_stopped
+logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected private_key_found reply_stopped
 send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
 """.split())
 UNKNOWN_ERROR = "unknown_error"
@@ -4869,9 +5120,13 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             keep_level: bool = False, image_options: dict | None = None) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
-        return await gemini_api.run_api(
-            prompt, model=None if isinstance(model, _DefaultModel) else model,
-            system_instruction=system_instruction, files=files, wait=wait)
+        try:
+            return await gemini_api.run_api(
+                prompt, model=None if isinstance(model, _DefaultModel) else model,
+                system_instruction=system_instruction, files=files, wait=wait)
+        except asyncio.CancelledError:  # the request cannot be taken back
+            return {"ok": False, "error": "interrupted", "source": "api", "send_unclear": True,
+                    "detail": "the bridge was asked to stop while the API was answering"}
 
     async def single(src: str, **kwargs) -> dict:
         if no_sandbox:
@@ -5000,6 +5255,10 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         secrets_masked = 0
         masked_types = []
 
+    if secret_shield and (_has_private_key(masked_prompt) or _has_private_key(masked_system)):
+        return {"ok": False, "error": "private_key_found",
+                "detail": "part of a private key was left after masking; nothing was sent",
+                **_shield_fields(secret_shield, secrets_masked, masked_types)}
     try:
         attachments, attach_masked, attach_types = load_attachments(attach, secret_shield)
     except AttachmentError as exc:
@@ -5084,90 +5343,109 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
             return result
         return None
 
-    # A fallback profile may have answered the last identical call, so look at all of them before
-    # sending to the first one.
-    for idx, (alias, pdir) in enumerate(targets):
-        earlier = already_sent(idx, alias, pdir)
-        if earlier is not None:
-            return earlier
-
-    for idx, (alias, pdir) in enumerate(targets):
-        if idx > 0:  # another process may have sent it while the earlier profile was tried
+    async def send_once() -> dict:
+        nonlocal reason_for_fallback, last_result
+        # A fallback profile may have answered the last identical call, so look at all of them before
+        # sending to the first one.
+        for idx, (alias, pdir) in enumerate(targets):
             earlier = already_sent(idx, alias, pdir)
             if earlier is not None:
                 return earlier
 
-        with _staged_attachments(attachments) as attach_paths:
-            extra: dict = {"attach_paths": attach_paths} if attach_paths else {}
-            if browser_opts is not None:
-                extra["browser_opts"] = browser_opts
-            if keep_level:
-                extra["keep_level"] = True
-            if image_options:
-                extra["image_options"] = image_options
-            result = await _run_source_chain(
-                masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
-                system_instruction=masked_system, mode=mode, save_images=save_images,
-                require_images=require_images, temp_chat=temp_chat, no_sandbox=no_sandbox, **extra)
-        if not isinstance(result, dict):
-            result = {"ok": False, "error": "invalid_result"}
-        result.setdefault("mode", mode)
-        result["profile"] = alias
-        result["used_profile"] = alias
-        if idx > 0:
-            result["profile_fallback_triggered"] = True
-            result["profile_fallback_reason"] = reason_for_fallback
-        else:
-            result["profile_fallback_triggered"] = False
-        result["deduped"] = False
-        result.update(shield)
-        if result.get("ok"):
-            result["request_id"] = _new_request_id()
-            if save_images is not None:
-                reply_cache = REPLY_CACHE_IMAGE_RUN
+        for idx, (alias, pdir) in enumerate(targets):
+            if idx > 0:  # another process may have sent it while the earlier profile was tried
+                earlier = already_sent(idx, alias, pdir)
+                if earlier is not None:
+                    return earlier
+
+            with _staged_attachments(attachments) as attach_paths:
+                extra: dict = {"attach_paths": attach_paths} if attach_paths else {}
+                if browser_opts is not None:
+                    extra["browser_opts"] = browser_opts
+                if keep_level:
+                    extra["keep_level"] = True
+                if image_options:
+                    extra["image_options"] = image_options
+                result = await _run_source_chain(
+                    masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
+                    system_instruction=masked_system, mode=mode, save_images=save_images,
+                    require_images=require_images, temp_chat=temp_chat, no_sandbox=no_sandbox, **extra)
+            if not isinstance(result, dict):
+                result = {"ok": False, "error": "invalid_result"}
+            result.setdefault("mode", mode)
+            result["profile"] = alias
+            result["used_profile"] = alias
+            if idx > 0:
+                result["profile_fallback_triggered"] = True
+                result["profile_fallback_reason"] = reason_for_fallback
             else:
-                cache_file = _reply_cache_file(pdir, prompt_sha256, mode, record_source,
-                                               system_sha256, model=model_key,
-                                               attachments_sha256=attachments_sha256)
-                if _is_cacheable_result(result):
-                    entry, reply_cache = result, REPLY_CACHE_WRITTEN
+                result["profile_fallback_triggered"] = False
+            result["deduped"] = False
+            result.update(shield)
+            if result.get("ok"):
+                result["request_id"] = _new_request_id()
+                if save_images is not None:
+                    reply_cache = REPLY_CACHE_IMAGE_RUN
                 else:
-                    # Not reusable, but the send happened: leave a marker (no reply) so the
-                    # send stays visible to dedupe even if the audit log is lost.
-                    entry = {"ok": False, "reply_cache": REPLY_CACHE_SKIPPED,
-                             "request_id": result["request_id"]}
-                    reply_cache = REPLY_CACHE_SKIPPED
-                _prune_reply_cache(cache_file.parent, dedupe_window)
-                try:
-                    _write_private_json(cache_file, entry)
-                except Exception:
-                    if reply_cache == REPLY_CACHE_WRITTEN:
-                        reply_cache = REPLY_CACHE_FAILED
-                        _record_failure(result, "reply_cache_failed")
+                    cache_file = _reply_cache_file(pdir, prompt_sha256, mode, record_source,
+                                                   system_sha256, model=model_key,
+                                                   attachments_sha256=attachments_sha256)
+                    if _is_cacheable_result(result):
+                        entry, reply_cache = result, REPLY_CACHE_WRITTEN
+                    else:
+                        # Not reusable, but the send happened: leave a marker (no reply) so the
+                        # send stays visible to dedupe even if the audit log is lost.
+                        entry = {"ok": False, "reply_cache": REPLY_CACHE_SKIPPED,
+                                 "request_id": result["request_id"]}
+                        reply_cache = REPLY_CACHE_SKIPPED
+                    _prune_reply_cache(cache_file.parent, dedupe_window)
+                    try:
+                        _write_private_json(cache_file, entry)
+                    except Exception:
+                        if reply_cache == REPLY_CACHE_WRITTEN:
+                            reply_cache = REPLY_CACHE_FAILED
+                            _record_failure(result, "reply_cache_failed")
+                if not _append_audit(pdir, _audit_record(
+                        prompt_sha256=prompt_sha256, prompt_len=prompt_len,
+                        source=record_source, mode=mode, profile=primary_profile,
+                        result=result, secrets_masked=secrets_masked, deduped=False,
+                        model=model, system_sha256=system_sha256, attachments=attachments, reply_cache=reply_cache)):
+                    _add_record_warning(result, "audit_log_failed")
+                return result
+            no_resend = _no_resend_reason(result)
+            if no_resend:
+                result["fallback_skipped_reason"] = no_resend
+            unanswered = None if save_images is not None else _unanswered_reason(result)
+            # Every profile that was tried gets its own record, not only the last one.
             if not _append_audit(pdir, _audit_record(
                     prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                     source=record_source, mode=mode, profile=primary_profile,
                     result=result, secrets_masked=secrets_masked, deduped=False,
-                    model=model, system_sha256=system_sha256, attachments=attachments, reply_cache=reply_cache)):
+                    model=model, system_sha256=system_sha256, attachments=attachments, unanswered=unanswered)):
                 _add_record_warning(result, "audit_log_failed")
-            return result
-        no_resend = _no_resend_reason(result)
-        if no_resend:
-            result["fallback_skipped_reason"] = no_resend
-        # Every profile that was tried gets its own record, not only the last one.
-        if not _append_audit(pdir, _audit_record(
-                prompt_sha256=prompt_sha256, prompt_len=prompt_len,
-                source=record_source, mode=mode, profile=primary_profile,
-                result=result, secrets_masked=secrets_masked, deduped=False,
-                model=model, system_sha256=system_sha256, attachments=attachments)):
-            _add_record_warning(result, "audit_log_failed")
-        last_result = result
-        if no_resend:
-            break
-        reason_for_fallback = _result_reason(result)
-    if last_result is None:
-        return {"ok": False, "error": "no_profile", **shield}
-    return last_result
+                if unanswered:  # without the audit line, a marker keeps the send visible to dedupe
+                    with contextlib.suppress(Exception):
+                        _write_private_json(
+                            _reply_cache_dir(pdir) / f"{key}.json",
+                            {"ok": False, "reply_cache": REPLY_CACHE_SKIPPED, "request_id": _new_request_id()})
+            last_result = result
+            if no_resend:
+                break
+            reason_for_fallback = _result_reason(result)
+        if last_result is None:
+            return {"ok": False, "error": "no_profile", **shield}
+        return last_result
+
+    if save_images is not None:  # image requests are never deduplicated
+        return await send_once()
+    key = _dedupe_cache_key(prompt_sha256, mode, record_source, system_sha256, model=model_key,
+                            attachments_sha256=attachments_sha256)
+    with _request_lock([pdir for _, pdir in targets], key) as free:
+        if not free and not force and dedupe_window > 0:
+            return {"ok": False, "error": "busy", "mode": mode, "sent": False, "deduped": False,
+                    "detail": "the same request is being sent by another call right now; it was not sent again",
+                    **shield}
+        return await send_once()
 
 
 BROWSER_WATCH_S = 1.0
@@ -5437,18 +5715,18 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                             "model_fallback": model_fallback, "url": state.get("url"), **temp_meta}
                 await _try_js(cdp, KEEP_BLOBS_JS)
             _stage_done(progress, "input")
+            progress["send_unclear"] = True  # from the click until the chat shows the prompt
             outcome = await _send_prompt(cdp, prompt, False)
             if outcome == SEND_MISMATCH:
+                progress["send_unclear"] = False
                 return mismatch
-            if outcome == SEND_UNCLEAR:
-                progress["send_unclear"] = True
 
             before_user_turns = int(state.get("user_turns") or 0)
             baseline_responses = int(state.get("response_count") or 0)
             sent_state, sent_err = await _wait_sent(cdp, prompt, before_user_turns)
             if sent_err:
                 detail = ("session expired or login required" if sent_err == "logged_out"
-                          else "the prompt did not appear in the chat; do not assume it was sent")
+                          else "the prompt did not appear in the chat; it may or may not have been sent")
                 return {"ok": False, "error": sent_err, "detail": detail,
                         "selected_model": selected_model, "model_fallback": model_fallback,
                         "url": sent_state.get("url"), **temp_meta}
@@ -5899,7 +6177,7 @@ def run_setup(profile: str = "default", no_sandbox: bool = False, ask=input) -> 
     if not closed.get("ok"):
         return closed
     say("3/3 Checking the login...")
-    result = _call_async_compat(run_status, source="both", profile=profile, no_sandbox=no_sandbox)
+    result = _run_async(run_status, source="both", profile=profile, no_sandbox=no_sandbox)
     ready = [name for name in ("aistudio", "web") if (result.get(name) or {}).get("logged_in")]
     if ready:
         say(f"Ready: {', '.join(ready)}. Try: gemini-web-bridge review-diff")
@@ -6251,17 +6529,10 @@ async def _stop_on_signals(coro):
             loop.remove_signal_handler(signum)
 
 
-def _call_async_compat(func, *args, **kwargs):
-    kw = dict(kwargs)
-    while True:
-        try:
-            return asyncio.run(_stop_on_signals(func(*args, **kw)))
-        except TypeError as exc:
-            match = re.search(r"unexpected keyword argument '([^']+)'", str(exc))
-            if match and match.group(1) in kw:
-                kw.pop(match.group(1))
-                continue
-            raise
+def _run_async(func, *args, **kwargs):
+    """Run one bridge call once. An error in it is never answered with a second run: the first one may
+    already have sent the prompt."""
+    return asyncio.run(_stop_on_signals(func(*args, **kwargs)))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -6297,13 +6568,13 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 fetch_kwargs["no_sandbox"] = True
             fetch_kwargs.update(_browser_options(args))
-            result = _call_async_compat(run_fetch, args.url, **fetch_kwargs)
+            result = _run_async(run_fetch, args.url, **fetch_kwargs)
         elif args.action == "doctor":
             doctor_kwargs = {"profile": args.profile}
             if getattr(args, "no_sandbox", False):
                 doctor_kwargs["no_sandbox"] = True
             doctor_kwargs.update(_browser_options(args))
-            result = _call_async_compat(run_doctor, **doctor_kwargs)
+            result = _run_async(run_doctor, **doctor_kwargs)
         elif args.action == "status":
             status_kwargs = {"source": args.source or "web"}
             if getattr(args, "profile", "default") not in (None, "", "default"):
@@ -6313,7 +6584,7 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 status_kwargs["no_sandbox"] = True
             status_kwargs.update(_browser_options(args))
-            result = _call_async_compat(run_status, **status_kwargs)
+            result = _run_async(run_status, **status_kwargs)
         elif args.action == "review":
             prompt = resolve_prompt(args.prompt, args.prompt_file)
             system_instruction = resolve_system_instruction(
@@ -6350,9 +6621,9 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "attach", None):
                 review_kwargs["attach"] = args.attach
             review_kwargs.update(_browser_options(args))
-            result = _call_async_compat(run_review, prompt, **review_kwargs)
+            result = _run_async(run_review, prompt, **review_kwargs)
         elif args.action == "review-diff":
-            result = _call_async_compat(
+            result = _run_async(
                 run_review_diff, args.repo, base=args.base, staged=args.staged, commit=args.commit,
                 source=args.source, model=args.model, wait=args.wait, lang=args.lang,
                 instructions=args.instructions, profile=args.profile, max_chars=args.max_chars,
@@ -6373,7 +6644,7 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
             review_kwargs.update(_browser_options(args))
-            result = _call_async_compat(run_review, prompt, **review_kwargs)
+            result = _run_async(run_review, prompt, **review_kwargs)
         else:
             result = {"ok": False, "error": "unknown_action"}
     except ProfileError as exc:

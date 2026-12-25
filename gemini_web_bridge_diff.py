@@ -15,8 +15,11 @@ GENERATED_NAMES = (
     "*.min.js", "*.min.css", "*.map",
 )
 LANGUAGES = {"ko": "Korean", "en": "English"}
-_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
-_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+# Loose on purpose (any case, damaged dashes, PGP's "KEY BLOCK"): a marker that is missed is a leaked key.
+# At most 5 dashes, because two blocks without a line break between them share a run of 10.
+_PRIVATE_KEY_MARK = r"-{2,5}[ \t]*%s[ \t][A-Z0-9 \t]*PRIVATE[ \t_-]*KEY(?:[ \t]+BLOCK)?(?:[ \t]*-{1,5})?"
+PRIVATE_KEY_BEGIN_RE = re.compile(_PRIVATE_KEY_MARK % "BEGIN", re.IGNORECASE)
+PRIVATE_KEY_END_RE = re.compile(_PRIVATE_KEY_MARK % "END", re.IGNORECASE)
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.MULTILINE)
 
 
@@ -88,19 +91,41 @@ def _range(repo: Path, base: str | None, staged: bool, commit: str | None) -> tu
     return "uncommitted changes", [head], head
 
 
+def private_key_blocks(text: str) -> list[tuple[int, int]]:
+    """(start, end) of every private key block that has both its BEGIN and its END line."""
+    blocks, pos = [], 0
+    while begin := PRIVATE_KEY_BEGIN_RE.search(text, pos):
+        end = PRIVATE_KEY_END_RE.search(text, begin.end())
+        if end is None:
+            break
+        blocks.append((begin.start(), end.end()))
+        pos = end.end()
+    return blocks
+
+
+def _has_partial_private_key(patch: str) -> bool:
+    """True when a BEGIN or END line is left after taking out the whole blocks."""
+    rest, pos = [], 0
+    for start, end in private_key_blocks(patch):
+        rest.append(patch[pos:start])
+        pos = end
+    left = "\n".join([*rest, patch[pos:]])
+    return bool(PRIVATE_KEY_BEGIN_RE.search(left) or PRIVATE_KEY_END_RE.search(left))
+
+
 def _pem_line_ranges(text: str) -> list[tuple[int, int]]:
     """One-based inclusive line ranges of PEM private key blocks in a file's text."""
     ranges, start = [], None
     for number, line in enumerate(text.split("\n"), 1):
         if start is None:
-            begin = _PRIVATE_KEY_RE.search(line)
+            begin = PRIVATE_KEY_BEGIN_RE.search(line)
             if begin is None:
                 continue
-            if _PRIVATE_KEY_END_RE.search(line, begin.end()):
+            if PRIVATE_KEY_END_RE.search(line, begin.end()):
                 ranges.append((number, number))
             else:
                 start = number
-        elif _PRIVATE_KEY_END_RE.search(line):
+        elif PRIVATE_KEY_END_RE.search(line):
             ranges.append((start, number))
             start = None
     if start is not None:
@@ -146,11 +171,18 @@ def _changed_paths(repo: Path, revisions: list[str]) -> list[tuple[str, ...]]:
     return list(dict.fromkeys(changes))  # an unmerged file is listed twice
 
 
+def is_sensitive_path(path: str, patterns) -> bool:
+    """True when a file or folder name in this /-separated path matches. A pattern with "/" is
+    compared with a name and the folder it is in. Windows ignores trailing dots and spaces."""
+    parts = [part.casefold().rstrip(" .") for part in path.split("/")]
+    pairs = [f"{folder}/{name}" for folder, name in zip(parts, parts[1:])]
+    return any(fnmatch.fnmatchcase(name, pattern)
+               for pattern in patterns for name in (pairs if "/" in pattern else parts))
+
+
 def _exclude_reason(paths: tuple[str, ...], sensitive_names) -> str | None:
-    for path in paths:
-        for part in path.split("/"):
-            if any(fnmatch.fnmatchcase(part.casefold().rstrip(" ."), p) for p in sensitive_names):
-                return "sensitive_name"
+    if any(is_sensitive_path(path, sensitive_names) for path in paths):
+        return "sensitive_name"
     name = paths[-1].rsplit("/", 1)[-1].casefold()
     return "generated" if any(fnmatch.fnmatchcase(name, p) for p in GENERATED_NAMES) else None
 
@@ -181,9 +213,9 @@ def collect_diff(repo, *, base: str | None = None, staged: bool = False, commit:
             elif not patch:
                 reason = "no_patch"  # never drop a changed file without saying so
         if reason is None and mask is not None:
+            partial = _has_partial_private_key(patch)
             patch, count, kinds = mask(patch)
-            if (_PRIVATE_KEY_RE.search(patch) or _PRIVATE_KEY_END_RE.search(patch)
-                    or _hunk_touches_private_key(repo, old_rev, paths[0], patch)):
+            if partial or _hunk_touches_private_key(repo, old_rev, paths[0], patch):
                 # The BEGIN or END line of the key is outside the diff, or the hunk changes
                 # lines inside a key without showing either line, so masking could not catch it.
                 reason = "private_key"

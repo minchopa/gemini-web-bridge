@@ -4,7 +4,7 @@ A CLI and MCP server that gets a second code review from Gemini before you commi
 
 - Masks before sending. API keys, tokens and `.env` values become `[REDACTED]`; credential files are left out. `--dry-run` prints exactly what would be sent.
 - Nothing is dropped silently. Every excluded file is listed, an oversized diff is an error, and a cut-off answer is marked as such.
-- No double sends. An identical request within 60 seconds returns the earlier answer, and a request that may have been answered is not resent automatically.
+- Identical requests are not sent twice in a row. Within 60 seconds you get the earlier answer back, and a request that was sent without an answer, or may have been sent, is reported instead of resent. `--force` sends it again. Image generation and calls killed outright (SIGKILL) are not covered.
 
 ## Quick start
 
