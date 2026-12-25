@@ -1759,7 +1759,8 @@ class TestSecretShield(BridgeTestCase):
         for text in ("ASIA" + "IOSFODNN7EXAMPLE", "GOCSPX" + "-" + v, "ya29" + ".a0" + v, "ghr" + "_" + v,
                      "xapp" + "-1-A0-" + v, "whsec" + "_" + v, "hf" + "_" + v * 2, "glpat" + "-" + v,
                      "gsk" + "_" + v * 2, "토큰은ghp" + "_" + v + "입니다", f"https://{v}@git.example/a/b",
-                     "https://" + "0123456789abcdef" * 2 + "@o12.ingest.example/34"):
+                     "https://" + "0123456789abcdef" * 2 + "@o12.ingest.example/34",
+                     "npm" + "_" + v * 2, "pypi" + "-" + v * 2):
             with self.subTest(text=text):
                 self.assertHidden(text, v, "IOSFODNN7", "0123456789abcdef")
 

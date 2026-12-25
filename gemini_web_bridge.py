@@ -2429,6 +2429,8 @@ _SECRET_PATTERNS = tuple((kind, re.compile(pattern, re.ASCII)) for kind, pattern
     ("OPENAI_KEY", r"\bsk-(?!ant-)[A-Za-z0-9_-]{6,}\b"),
     ("GITHUB_TOKEN", r"\b(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,})\b"),
     ("GITLAB_TOKEN", r"\bglpat-[A-Za-z0-9_-]{10,}"),
+    ("NPM_TOKEN", r"\bnpm_[A-Za-z0-9]{20,}\b"),
+    ("PYPI_TOKEN", r"\bpypi-[A-Za-z0-9_-]{20,}"),
     ("GOOGLE_API_KEY", r"\bAIza[0-9A-Za-z_-]{10,}\b"),
     ("GOOGLE_API_KEY", r"\bAQ\.[0-9A-Za-z_-]{20,}"),
     ("GOOGLE_OAUTH", r"\b(?:GOCSPX-[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z._-]{10,})"),
