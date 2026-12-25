@@ -1,13 +1,24 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-web-bridge"
-version = "1.1.0"
-description = "Drive the Gemini and AI Studio web apps from a CLI with a logged-in Chromium profile"
-requires-python = ">=3.12"
+dynamic = ["version"]
+description = "Second-opinion code review from Gemini: git diff review with secret masking, as a CLI and an MCP server"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
 dependencies = ["websockets>=17.4"]
+keywords = ["gemini", "code-review", "mcp", "cli"]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.4,<3"]
+
+[project.urls]
+Repository = "https://github.com/minchopa/gemini-web-bridge"
+Changelog = "https://github.com/minchopa/gemini-web-bridge/blob/main/CHANGELOG.md"
 
 [project.scripts]
 # On Windows this becomes .venv\Scripts\gemini-web-bridge.exe, which passes arguments straight to
@@ -15,4 +26,7 @@ dependencies = ["websockets>=17.4"]
 gemini-web-bridge = "gemini_web_bridge:cli"
 
 [tool.setuptools]
-py-modules = ["gemini_web_bridge"]
+py-modules = ["gemini_web_bridge", "gemini_web_bridge_api", "gemini_web_bridge_diff", "gemini_web_bridge_mcp"]
+
+[tool.setuptools.dynamic]
+version = { attr = "gemini_web_bridge_api.__version__" }

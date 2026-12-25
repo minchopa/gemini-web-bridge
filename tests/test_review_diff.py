@@ -1,0 +1,433 @@
+"""Tests for the official API backend, review-diff and the MCP server. No network, no browser:
+the API is a local HTTP server and git runs on temporary repositories."""
+import asyncio
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import gemini_web_bridge as g  # noqa: E402
+import gemini_web_bridge_api as api  # noqa: E402
+import gemini_web_bridge_diff as gd  # noqa: E402
+
+KEY = "test-key-123456"
+
+
+def answer(text="좋은 답", finish="STOP"):
+    return {"candidates": [{"finishReason": finish, "content": {"parts": [
+        {"text": "thinking...", "thought": True}, {"text": text}]}}],
+        "modelVersion": "gemini-3.8-flash", "usageMetadata": {"promptTokenCount": 5, "totalTokenCount": 9}}
+
+
+class FakeApi:
+    """Replies with the queued (status, body, headers); the last one repeats."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies) or [(200, answer(), {})]
+        self.requests = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                outer.requests.append((self.path, dict(self.headers.items()), json.loads(raw)))
+                status, body, headers = outer.replies.pop(0) if len(outer.replies) > 1 else outer.replies[0]
+                data = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/models"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.patches = [mock.patch.object(api, "API_BASE", self.url), mock.patch.object(api, "RETRY_DELAYS", (0, 0)),
+                        mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*", api.API_KEY_ENV: KEY})]
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *exc):
+        for patch in reversed(self.patches):
+            patch.stop()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestApi(unittest.TestCase):
+    def test_success_sends_key_in_header_only_and_drops_thoughts(self):
+        with FakeApi() as fake:
+            result = api.call_api("질문", "gemini-3.8-flash high", "규칙", [("a.py", "x=1")])
+        self.assertEqual((result["ok"], result["complete"], result["reply"]), (True, True, "좋은 답"))
+        self.assertEqual(result["usage"], {"prompt_tokens": 5, "total_tokens": 9})
+        path, headers, body = fake.requests[0]
+        self.assertEqual(path, "/models/gemini-3.8-flash:generateContent")
+        self.assertEqual({k.lower(): v for k, v in headers.items()}["x-goog-api-key"], KEY)
+        self.assertEqual(body["generationConfig"], {"thinkingConfig": {"thinkingLevel": "HIGH"}})
+        self.assertEqual(body["systemInstruction"], {"parts": [{"text": "규칙"}]})
+        self.assertIn("a.py", body["contents"][0]["parts"][0]["text"])
+        self.assertEqual(body["contents"][0]["parts"][-1], {"text": "질문"})
+        self.assertNotIn(KEY, json.dumps(result))
+
+    def test_refused_requests_are_retried_then_reported(self):
+        error = {"error": {"message": f"quota for {KEY}"}}
+        with FakeApi((503, error, {}), (200, answer(), {})) as fake:
+            self.assertTrue(api.call_api("p")["ok"])
+            self.assertEqual(len(fake.requests), 2)
+        with FakeApi((429, error, {})) as fake:
+            result = api.call_api("p")
+            self.assertEqual((result["error"], len(fake.requests)), ("api_rate_limited", 3))
+            self.assertNotIn(KEY, json.dumps(result))
+
+    def test_errors_that_are_not_retried(self):
+        for status, body, code in ((400, {"error": {"message": "API key not valid."}}, "api_auth_failed"),
+                                   (400, {"error": {"message": "bad"}}, "api_request_failed"),
+                                   (403, b"<html>", "api_auth_failed"),
+                                   (404, {"error": "x"}, "api_model_not_found"),
+                                   (200, b"not json", "api_request_failed"),
+                                   (200, answer(finish="SAFETY"), "api_blocked"),
+                                   (200, answer(text=" "), "empty_reply"),
+                                   (200, {"promptFeedback": {"blockReason": "SAFETY"}}, "api_blocked")):
+            with self.subTest(status=status, code=code), FakeApi((status, body, {})) as fake:
+                self.assertEqual(api.call_api("p")["error"], code)
+                self.assertEqual(len(fake.requests), 1)
+
+    def test_cut_off_answer_is_not_complete(self):
+        with FakeApi((200, answer(finish="MAX_TOKENS"), {})):
+            result = api.call_api("p")
+        self.assertEqual((result["ok"], result["complete"]), (True, False))
+
+    def test_key_does_not_follow_a_redirect(self):
+        with FakeApi() as other, FakeApi((302, {}, {"Location": "x"})) as fake:
+            fake.replies[0][2]["Location"] = other.url
+            self.assertFalse(api.call_api("p")["ok"])
+            self.assertEqual(other.requests, [])
+
+    def test_timeout_is_not_sent_again(self):
+        with mock.patch.object(api, "_urlopen", side_effect=TimeoutError) as opened:
+            result = api.call_api("p", environ={api.API_KEY_ENV: KEY})
+        self.assertEqual((result["error"], result["sent"], opened.call_count), ("timeout", True, 1))
+
+    def test_missing_key_and_bad_model(self):
+        self.assertEqual(api.call_api("p", environ={})["error"], "api_key_missing")
+        self.assertEqual(api.call_api("p", environ={api.API_KEY_ENV: "a\nb"})["error"], "api_auth_failed")
+        for model in ("네온 하이", "../x", "gemini-3.8-flash:x"):
+            self.assertEqual(api.call_api("p", model, environ={api.API_KEY_ENV: KEY})["error"], "invalid_model")
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        for name, value in (("BRIDGE", self.tmp / "home"),):
+            patch = mock.patch.object(g, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(g.SOURCE_ENV, None)
+        self.git("init", "-q", "-b", "main")
+        self.write("app.py", "a = 1\n")
+        self.commit("first")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+    def write(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message)
+
+    def collect(self, **kwargs):
+        return gd.collect_diff(self.repo, sensitive_names=g.SENSITIVE_ATTACHMENT_NAMES, mask=g.mask_secrets, **kwargs)
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                g.main(["review-diff", "--repo", str(self.repo), *args])
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+
+class TestCollectDiff(RepoCase):
+    def test_targets(self):
+        self.write("app.py", "a = 2\n")
+        self.git("add", "-A")
+        self.write("app.py", "a = 3\n")
+        self.write("new.py", "x\n")
+        diff = self.collect()
+        self.assertIn("+a = 3", diff.text)
+        self.assertEqual(diff.untracked, ["new.py"])
+        self.assertIn("+a = 2", self.collect(staged=True).text)
+        self.git("checkout", "-qb", "feature")
+        self.commit("second")
+        self.assertEqual(self.collect(base="main").files, ["app.py", "new.py"])
+        self.assertEqual(self.collect(commit="HEAD").files, ["app.py", "new.py"])
+        self.assertIn("+a = 1", self.collect(commit="main").text)  # a root commit
+
+    def test_repository_without_commits(self):
+        self.repo = self.tmp / "empty"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.write("한글 파일.py", "x = 1\n")
+        self.git("add", "-A")
+        self.assertEqual(self.collect().files, ["한글 파일.py"])
+
+    def test_bad_revisions_and_no_changes(self):
+        marker = self.tmp / "written"
+        for ref in ("nope", f"--output={marker}", "main:app.py"):
+            with self.subTest(ref=ref), self.assertRaises(gd.DiffError) as ctx:
+                self.collect(base=ref)
+            self.assertEqual(ctx.exception.code, "invalid_revision")
+        self.assertFalse(marker.exists())
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect()
+        self.assertEqual(ctx.exception.code, "no_changes")
+
+    def test_credentials_generated_and_binary_files_are_left_out_and_reported(self):
+        self.write("app.py", "a = 2\n")
+        self.write("conf/.env", "X=topsecretvalue\n")
+        self.write("secrets/prod.yaml", "x: topsecretvalue\n")
+        self.write("uv.lock", "lock\n")
+        self.write("logo.bin", b"\0\1\2")
+        self.git("add", "-A")
+        diff = self.collect()
+        self.assertEqual(diff.files, ["app.py"])
+        self.assertEqual({item["path"]: item["reason"] for item in diff.excluded}, {
+            "conf/.env": "sensitive_name", "secrets/prod.yaml": "sensitive_name",
+            "uv.lock": "generated", "logo.bin": "binary"})
+        self.assertNotIn("topsecretvalue", diff.text)
+
+    def test_renamed_credential_file_is_left_out(self):
+        self.write(".env", "".join(f"LINE{i}=value{i}\n" for i in range(20)))
+        self.commit("env")
+        self.git("mv", ".env", "settings.txt")
+        self.write("settings.txt", "".join(f"LINE{i}=value{i}\n" for i in range(21)))
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect()
+        self.assertEqual(ctx.exception.extra["excluded"], [{"path": "settings.txt", "reason": "sensitive_name"}])
+
+    def test_secrets_on_diff_lines_are_masked(self):
+        self.write("run.sh", "DB_PASSWORD=ab,cdef;ghijkl\nexport API_KEY=x#yzyzyzyzyz\n")
+        self.git("add", "-A")
+        diff = self.collect()
+        self.assertNotRegex(diff.text, "cdef|yzyz")
+        self.assertEqual(diff.masked, 2)
+
+    def test_part_of_a_private_key_is_never_sent(self):
+        body = "".join(f"MIIline{i}\n" for i in range(30))
+        self.write("notes.txt", f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n")
+        self.commit("key")
+        self.write("notes.txt", f"-----BEGIN PRIVATE KEY-----\nCHANGED\n{body}-----END PRIVATE KEY-----\n")
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect()
+        self.assertEqual(ctx.exception.extra["excluded"], [{"path": "notes.txt", "reason": "private_key"}])
+
+    def test_too_large_is_an_error(self):
+        self.write("app.py", "b = 1\n" * 100)
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect(max_chars=50)
+        self.assertEqual((ctx.exception.code, ctx.exception.extra["largest_files"]), ("diff_too_large", ["app.py"]))
+
+    def test_repository_config_cannot_run_a_diff_command(self):
+        marker = self.tmp / "ran"
+        self.git("config", "diff.external", f"touch {marker}")
+        self.git("config", "diff.x.textconv", f"touch {marker}; cat")
+        self.write(".gitattributes", "*.py diff=x\n")
+        self.write("app.py", "a = 2\n")
+        self.collect()
+        self.assertFalse(marker.exists())
+
+
+class TestReviewDiffCli(RepoCase):
+    def test_api_review_and_a_repeat_is_not_sent_again(self):
+        self.write("app.py", "a = 2\nTOKEN_SECRET=abcdefghijkl\n")
+        with FakeApi() as fake, mock.patch.object(g, "_run_single_review") as browser:
+            code, out, err = self.cli("--source", "api")
+            self.assertEqual((code, out), (0, "좋은 답\n"))
+            self.assertIn("1 secret(s) masked, source api", err)
+            result = json.loads(self.cli("--source", "api", "--json")[1])
+            self.assertTrue(result["deduped"])
+            self.assertEqual(len(fake.requests), 1)
+            browser.assert_not_called()
+        sent = json.dumps(fake.requests[0][2])
+        self.assertIn("+a = 2", sent)
+        self.assertNotIn("abcdefghijkl", sent)
+        audit = (g.BRIDGE / "profiles" / "gemini" / "audit.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(KEY, audit)
+
+    def test_failures_exit_with_1(self):
+        self.assertEqual(self.cli()[0], 1)  # nothing to review
+        self.write("app.py", "a = 2\n")
+        with mock.patch.dict(os.environ):
+            os.environ.pop(api.API_KEY_ENV, None)
+            code, out, err = self.cli("--source", "api")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("api_key_missing", err)
+
+    def test_dry_run_sends_nothing(self):
+        self.write("app.py", "a = 2\n")
+        with FakeApi() as fake:
+            code, out, _ = self.cli("--dry-run", "--lang", "en", "--instructions", "Check X")
+        self.assertEqual((code, fake.requests), (0, []))
+        for text in ("+a = 2", "in English", "Check X"):
+            self.assertIn(text, out)
+
+    def test_browser_is_the_default_and_api_must_be_chosen(self):
+        self.write("app.py", "a = 2\n")
+
+        async def fake_review(prompt, **kwargs):
+            return {"ok": True, "source": kwargs["source"], "reply": "r", "complete": True}
+        with mock.patch.object(g, "run_review", side_effect=fake_review) as review:
+            with mock.patch.dict(os.environ, {api.API_KEY_ENV: KEY}):
+                self.cli()  # a key alone does not switch to the API
+            self.assertEqual(review.call_args.kwargs["source"], "auto")
+            with mock.patch.dict(os.environ, {g.SOURCE_ENV: "api"}):
+                self.cli()
+            self.assertEqual(review.call_args.kwargs["source"], "api")
+
+    def test_api_never_turns_into_a_web_call(self):
+        with mock.patch.object(g, "_run_single_review") as browser:
+            for extra in ({"mode": "deep-research"}, {"save_images": str(self.tmp / "img")}):
+                self.assertEqual(asyncio.run(g.run_review("p", source="api", **extra))["error"], "invalid_source")
+            browser.assert_not_called()
+
+    def test_attachments_go_to_the_api(self):
+        self.write("a.txt", "first")
+        with FakeApi() as fake:
+            result = asyncio.run(g.run_review("p", source="api", attach=[self.repo / "a.txt"],
+                                              fallback_profiles="sub1"))
+        self.assertTrue(result["ok"], result)
+        self.assertIn("a.txt", fake.requests[0][2]["contents"][0]["parts"][0]["text"])
+
+
+class TestSetup(RepoCase):
+    def run_setup(self, status, ask=lambda: "", chrome=("/x/chrome",), install=None):
+        async def run_status(**kwargs):
+            return status
+        with mock.patch.object(g, "CHROME_CANDIDATES", [Path(p) for p in chrome]), \
+                mock.patch.object(g, "_find_chrome_candidates", return_value=[]), \
+                mock.patch.object(g, "_install_chromium", return_value=install) as download, \
+                mock.patch.object(g, "login_open", return_value={"ok": True}) as opened, \
+                mock.patch.object(g, "login_close", return_value={"ok": True}) as closed, \
+                mock.patch.object(g, "run_status", side_effect=run_status), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return g.run_setup(ask=ask), download.called, opened.called, closed.called
+
+    def test_login_is_checked(self):
+        yes, no = {"ok": True, "logged_in": True}, {"ok": True, "logged_in": False}
+        result, *calls = self.run_setup({"ok": True, "web": yes, "aistudio": no})
+        self.assertEqual((result["ok"], result["ready_sources"], calls), (True, ["web"], [False, True, True]))
+        result, *_ = self.run_setup({"ok": True, "web": no, "aistudio": no})
+        self.assertEqual((result["ok"], result["error"]), (False, "logged_out"))
+
+    def test_failed_download_does_not_open_a_window(self):
+        for install in ("no network", None):  # None: downloaded, but not a build this tool can run
+            result, _, opened, _ = self.run_setup({}, chrome=(), install=install)
+            self.assertEqual((result["error"], opened), ("chromium_install_failed", False))
+
+    def test_without_a_terminal_the_login_window_stays_open(self):
+        result, _, _, closed = self.run_setup({}, ask=mock.Mock(side_effect=EOFError))
+        self.assertEqual((result["error"], closed), ("interrupted", False))
+
+
+class TestInstall(unittest.TestCase):
+    def test_installed_package_does_not_keep_logins_in_site_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp).resolve()
+            with mock.patch.object(g, "__file__", str(site / "gemini_web_bridge.py")):
+                self.assertEqual(g._default_bridge_home({"XDG_DATA_HOME": str(site / "x")}, windows=False),
+                                 site / "x" / "gemini-web-bridge")
+                self.assertEqual(g._default_bridge_home({}, windows=False),
+                                 g.HOME / ".local" / "share" / "gemini-web-bridge")
+                (site / "profiles" / "gemini").mkdir(parents=True)
+                self.assertEqual(g._default_bridge_home({}, windows=False), site)
+
+    def test_exit_code_option_keeps_the_old_default(self):
+        async def failed(*args, **kwargs):
+            return {"ok": False, "error": "timeout"}
+        with mock.patch.object(g, "run_review", side_effect=failed), contextlib.redirect_stdout(io.StringIO()):
+            g.main(["review", "p"])
+            with self.assertRaises(SystemExit) as ctx:
+                g.main(["review", "p", "--exit-code"])
+        self.assertEqual(ctx.exception.code, 1)
+
+
+try:
+    import mcp  # noqa: F401
+except ImportError:
+    mcp = None
+
+
+@unittest.skipIf(mcp is None, "the mcp extra is not installed")
+class TestMcp(RepoCase):
+    def setUp(self):
+        super().setUp()
+        import gemini_web_bridge_mcp
+        self.tools = gemini_web_bridge_mcp.Tools(self.repo, "api")
+        self.module = gemini_web_bridge_mcp
+
+    def test_paths_outside_the_root_are_refused(self):
+        (self.tmp / "other.txt").write_text("private")
+        paths = ["../other.txt", str(self.tmp / "other.txt")]
+        if os.name != "nt":
+            (self.repo / "link").symlink_to(self.tmp / "other.txt")
+            paths.append("link")
+        for path in paths:
+            result = asyncio.run(self.tools.ask_gemini("p", [path]))
+            self.assertEqual(result["error"], "path_outside_root", path)
+        self.assertEqual(asyncio.run(self.tools.review_diff(".."))["error"], "path_outside_root")
+        (self.repo / "sub").mkdir()
+        self.write("app.py", "a = 2\n")
+        sub = self.module.Tools(self.repo / "sub", "api")
+        self.assertEqual(asyncio.run(sub.review_diff())["error"], "path_outside_root")
+
+    def test_stdio_round_trip(self):
+        from mcp import Client, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        self.write("app.py", "a = 2\n")
+        params = StdioServerParameters(
+            command=sys.executable, args=[g.__file__, "mcp", "--root", str(self.repo)],
+            env={**os.environ, "GEMINI_BRIDGE_HOME": str(self.tmp / "home")})
+
+        async def run():
+            async with Client(stdio_client(params)) as client:
+                tools = await client.list_tools()
+                result = await client.call_tool("review_diff", {"dry_run": True})
+                return sorted(t.name for t in tools.tools), result
+        names, result = asyncio.run(run())
+        self.assertEqual(names, ["ask_gemini", "review_diff"])
+        self.assertIn("+a = 2", result.structured_content["prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3016,8 +3016,9 @@ class TestReviewFixes(BridgeTestCase):
 
     def test_kill_process_tree_windows_uses_taskkill_tree(self):
         proc = FakeProc(pid=1234)
-        expected = str(Path("/fake/windows") / "System32" / "taskkill.exe")
-        with mock.patch.dict(os.environ, {"SystemRoot": "/fake/windows"}), \
+        root = "C:/fake/windows" if os.name == "nt" else "/fake/windows"  # absolute on this system
+        expected = str(Path(root) / "System32" / "taskkill.exe")
+        with mock.patch.dict(os.environ, {"SystemRoot": root}), \
                 mock.patch.object(g.subprocess, "run") as run:
             g._kill_process_tree(proc, windows=True)
         args = run.call_args[0][0]
@@ -3828,18 +3829,18 @@ class TestMemoryLimit(BridgeTestCase):
         cmd = popen.call_args.args[0]
         # With a bus Chromium would move itself to another scope, outside the limit.
         self.assertEqual(cmd[:5], ["systemd-run", "--", "env", "DBUS_SESSION_BUS_ADDRESS=disabled:",
-                                   "/x/chrome"])
+                                   str(Path("/x/chrome"))])
         self.assertEqual((info["memory_limit"], info["memory_max_mb"]), ("applied", 800))
 
     def test_no_systemd_falls_back_to_a_plain_launch(self):
         info, popen, _ = self.launch(None, g.BrowserOptions(memory_max_mb=800))
-        self.assertEqual(popen.call_args.args[0][0], "/x/chrome")
+        self.assertEqual(popen.call_args.args[0][0], str(Path("/x/chrome")))
         self.assertEqual((info["memory_limit"], info["memory_max_mb"]), ("unavailable", None))
 
     def test_zero_disables_the_limit(self):
         info, popen, scope = self.launch(["systemd-run", "--"], g.BrowserOptions(memory_max_mb=0))
         scope.assert_not_called()
-        self.assertEqual(popen.call_args.args[0][0], "/x/chrome")
+        self.assertEqual(popen.call_args.args[0][0], str(Path("/x/chrome")))
         self.assertEqual(info["memory_limit"], "disabled")
 
     def probe(self, results):
@@ -4017,14 +4018,22 @@ class TestAttachments(BridgeTestCase):
                 self.assertEqual(g.load_attachments([self.file(name)])[0][0].name, name)
 
     def test_windows_stream_and_drive_names_are_refused(self):
-        hostile = [".env::$DATA", ".env:stream", "id_rsa::$DATA", "C:evil.txt", "D:evil"]
+        hostile = [".env::$DATA", ".env:stream", "id_rsa::$DATA"]
+        if os.name == "nt":
+            # Real Windows paths split the drive off, so the file's own name is what gets checked.
+            for name in ("C:.env", "D:id_rsa"):
+                with self.subTest(name=name):
+                    self.refused(name, "attachment_sensitive_name")
+        else:
+            hostile += ["C:evil.txt", "D:evil"]
         with mock.patch.object(g, "IS_WINDOWS", True):
             for name in hostile:
                 with self.subTest(name=name):
                     self.refused(self.file(name), "attachment_invalid_name")
-        with mock.patch.object(g, "IS_WINDOWS", False):
-            self.assertEqual(g.load_attachments([self.file("notes:part.txt")])[0][0].name,
-                             "notes:part.txt")
+        if os.name != "nt":  # there ":" would create a stream, not a file
+            with mock.patch.object(g, "IS_WINDOWS", False):
+                self.assertEqual(g.load_attachments([self.file("notes:part.txt")])[0][0].name,
+                                 "notes:part.txt")
 
     def test_windows_canonical_name_is_checked_for_credentials(self):
         path = self.file("NOTES~1.TXT", b"SYNTHETIC=1\n")

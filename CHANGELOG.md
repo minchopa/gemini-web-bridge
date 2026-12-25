@@ -2,6 +2,20 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## 1.2.0 - 2026-12-25
+
+아래의 "Unreleased" 항목도 모두 이 버전에 들어 있습니다.
+
+- `review-diff`: git diff(커밋 전 변경, `--staged`, `--base`, `--commit`)를 리뷰합니다. 비밀값을 가리고 인증 파일·잠금 파일·바이너리를 빼며, 뺀 파일을 알려 줍니다. `--dry-run`은 보낼 내용을 그대로 보여 주고 전송하지 않습니다. 실패하면 종료 코드 1입니다.
+- `--source api`: 브라우저 없이 공식 Gemini API(`GEMINI_API_KEY`)를 씁니다. 직접 고를 때만 쓰며, API와 브라우저 사이에는 자동 폴백이 없습니다. `review-diff`와 `mcp`의 기본값은 `auto`이고 `GEMINI_BRIDGE_SOURCE`로 바꿀 수 있습니다. 기존 `review`의 기본값은 그대로입니다.
+- `setup`: Chromium 설치, 직접 로그인, 로그인 확인을 한 번에 합니다.
+- `mcp`: MCP 서버(도구 `review_diff`, `ask_gemini`). 설치할 때 `[mcp]`가 필요합니다.
+- pip나 uv로 설치하면 로그인 프로필이 `site-packages`에 저장돼 업그레이드 때 지워질 수 있던 문제를 고쳤습니다. 이제 `~/.local/share/gemini-web-bridge`에 둡니다. 저장소를 클론해서 쓰는 경우와 이미 프로필이 있는 경우는 위치가 그대로입니다.
+- diff의 `+`·`-` 줄에 있는 `.env` 값에서 `,`·`;`·`#` 뒤를 가리지 못하던 문제를 고치고, `AQ.`로 시작하는 Google 키를 가립니다.
+- MIT 라이선스를 추가했습니다.
+- `--version`과 `--exit-code`를 추가했습니다. Python 3.11을 지원합니다.
+- README를 새로 쓰고 기존 내용은 `docs/REFERENCE.md`로 옮겼습니다.
+
 ## Unreleased - AI Studio 대기 시간과 가짜 성공
 
 - `--source auto`가 AI Studio를 사고 수준 Low로 돌립니다. High는 답변 대기의 대부분을 실제로 생각하는 데 써서 요청 하나가 몇 분씩 걸렸습니다. 결과에 `requested_thinking_level`을 추가했습니다. `--source aistudio`와 `both`는 요청한 수준을 그대로 씁니다.
