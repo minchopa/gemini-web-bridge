@@ -1,235 +1,83 @@
 # gemini-web-bridge
 
-Gemini 웹(gemini.google.com)과 AI Studio 웹(aistudio.google.com)을 헤드리스 Chromium으로 조종해, 매 호출마다 새 채팅에서 코드리뷰·교차 검수·Deep Research·이미지 생성을 하고 결과를 JSON 한 개로 돌려주는 CLI 브릿지입니다. 종량제 API 키 없이 로그인된 웹 계정(구독·무료 한도)만 씁니다.
+커밋하기 전에 Gemini에게 한 번 더 리뷰받는 CLI이자 MCP 서버입니다. Claude Code 같은 코딩 에이전트가 짠 코드를 다른 회사 모델로 교차 검수할 때 씁니다. [English](README.en.md)
 
-Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 만들었고, 새 PC 세팅 절차는 [docs/SETUP_NEW_MACHINE.md](docs/SETUP_NEW_MACHINE.md)에 있습니다. 변경 이력은 [CHANGELOG.md](CHANGELOG.md)에 따로 둡니다.
+```console
+$ gemini-web-bridge review-diff
+uncommitted changes: 3 file(s), 1 secret(s) masked, source api
+not sent: .env.production (sensitive_name)
+```
 
-## 구성
+리뷰 본문은 표준출력으로, 위와 같은 안내는 표준에러로 나옵니다.
 
-| 파일 | 역할 |
-| --- | --- |
-| `gemini_web_bridge.py` | 브릿지 본체(Python 3.12에서 확인, 외부 의존성은 `websockets`뿐) |
-| `gemini-web-bridge` | 저장소 안 `.venv`의 파이썬으로 본체를 실행하는 래퍼 |
-| `tests/test_gemini_web_bridge.py` | 브라우저 없이 도는 단위 테스트 |
-| `requirements.txt` | 파이썬 의존성 |
+- **보내기 전에 가립니다.** API 키, 토큰, `.env` 값을 `[REDACTED]`로 바꾸고 인증 파일은 아예 뺍니다. `--dry-run`으로 보낼 내용을 그대로 확인할 수 있습니다.
+- **조용히 넘어가지 않습니다.** 뺀 파일을 모두 알려 주고, diff가 너무 크면 자르지 않고 멈추며, 잘린 답은 잘렸다고 표시합니다.
+- **두 번 보내지 않습니다.** 같은 요청을 60초 안에 다시 부르면 이전 답을 돌려주고, 답을 받았는지 불확실한 요청은 자동으로 다시 보내지 않습니다.
 
-실행 중에 만들어지는 `profiles/`(브라우저 프로필·쿠키·감사 로그·응답 캐시)와 `chromium-*/`는 `.gitignore`로 제외되어 저장소에 올라가지 않습니다.
+## 시작하기
 
-## 아키텍처
-
-### 동작 방식
-
-1. 프로필 폴더(`profiles/gemini/browser-profile`, 추가 계정은 `profiles/gemini-<별칭>/browser-profile`)로 Chromium을 헤드리스로 띄우고 CDP(DevTools 프로토콜)로 붙습니다. 로그인 창(`login-open`)이나 `--keep-browser`로 남겨 둔 브라우저가 있으면 거기에 새 탭만 엽니다. 호출이 끝나면 브릿지가 띄운 브라우저를 닫습니다.
-2. 매 호출마다 새 탭에서 빈 새 채팅을 엽니다. 기존 대화를 이어 쓰지 않습니다(컨텍스트 격리).
-3. 모델을 고르고 프롬프트를 한 번에 붙여넣어 보낸 뒤, 생성이 끝나고 답변이 몇 번 연속 같아질 때까지 기다렸다가 JSON으로 출력합니다. AI Studio 답변은 마크다운으로, 공홈 답변은 화면에 보이는 글자 그대로 돌려줍니다.
-4. 같은 계정 폴더 단위로 잠금 파일을 써서 동시 호출을 막습니다(`busy`).
-
-### 폴백 체인
-
-`review --source auto --fallback-profiles sub1` 기준으로 다음 순서로 시도합니다.
-
-1. `default` 프로필의 AI Studio 새 채팅, 사고 수준 Low(`No API key selected` 상태에서만 전송)
-2. 실패하면 같은 프로필의 Gemini 웹(공홈)
-3. 그래도 실패하면 `sub1` 프로필에서 1~2를 다시
-
-`auto`는 `--model "네온 하이"`여도 AI Studio를 사고 수준 Low로 돌립니다. High는 답을 쓰기 전에 몇 분씩 생각하기 때문입니다. 결과의 `thinking_level`이 실제 수준, `requested_thinking_level`이 요청한 수준입니다. High가 필요하면 `--source aistudio`(공홈 폴백은 `--fallback-web` 추가)나 `--source both`를 쓰고 `--wait`를 600초 이상으로 잡으세요. `네온 미디엄`처럼 다른 수준을 적으면 `auto`도 그대로 따릅니다.
-
-이 저장소 코드에 결함을 일부러 심어 비교한 결과입니다(2026-12-25, 입력마다 1~5회, 사이트 상태에 따라 달라질 수 있음).
-
-| 입력(심은 결함) | AI Studio High | AI Studio Low | 공홈(사고 수준 높음) |
-| --- | --- | --- | --- |
-| 21KB(6개) | 162초, 6개 | 42~49초, 6개 | 18초, 5~6개 |
-| 44KB(8개) | 193~200초, 8개 | 45~49초(5회 중 1회는 122초), 7개 | 17~19초, 4개 |
-| 86KB(18개) | 214초, 17개 | 59~71초, 15~16개 | 20~22초, 7~8개 |
-
-이미 전송된 뒤의 타임아웃(`sent_timeout_no_duplicate`)이나 그 밖의 실패(`sent_no_duplicate`), 이미지 요청 실패처럼 다시 보내면 중복 전송이 되는 경우에는 폴백하지 않고 그대로 보고합니다. AI Studio에 유료 API 키가 선택되어 있으면 `paid_api_key_selected`로 전송을 막습니다.
-
-### 공홈 임시채팅 기본화
-
-Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 계정의 최근 채팅 목록에 기록이 쌓이지 않고, 이전 대화 개인화도 섞이지 않습니다.
-
-- 결과 JSON의 `temporary_chat`이 실제 사용 여부, `temporary_chat_fallback_reason`이 일반채팅으로 바꾼 사유입니다.
-- Deep Research는 임시채팅 도구 메뉴에 없으므로 자동으로 일반 새 채팅에서 실행됩니다(`deep_research_unavailable_in_temporary_chat`).
-- 이미지 생성은 보내기 전에 도구 메뉴에서 이미지 만들기를 확인하고, 없으면 일반 새 채팅으로 바꿉니다.
-- 임시채팅에는 `/app/<id>` 주소가 없어서 `conversation_url`은 `null`, `conversation_fetchable`은 `false`입니다. 나중에 `fetch`로 다시 받아야 하는 긴 작업은 `--no-temp-chat`을 쓰세요.
-- Google 안내에 따르면 임시채팅도 Google 쪽에 약 2개월 보관됩니다.
-- AI Studio는 저장하지 않으면 기록이 남지 않으므로 이 동작과 무관합니다.
-
-### Secret Shield
-
-전송 직전에 프롬프트와 시스템 지시문에서 비밀값처럼 보이는 문자열을 `[REDACTED:종류]`로 바꿉니다. 대상은 OpenAI·Anthropic·GitHub·Google·AWS·Slack·Stripe 키, JWT, PEM 개인키, `.env` 형식의 `KEY=값`, URL 안 자격증명, Bearer 헤더 등입니다. 기본으로 켜져 있고 `--no-secret-shield`로 끌 수 있습니다. 결과 JSON에 `secrets_masked`(개수)와 `masked_types`가 붙습니다. 이것은 안전망일 뿐이니 보내기 전에 직접 비밀값을 빼는 것이 원칙입니다.
-
-### 파일 첨부
-
-`review --attach <파일>`은 긴 코드·문서를 입력창에 붙여넣지 않고 파일로 올립니다. 여러 개면 `--attach`를 반복합니다(최대 10개, 파일당 20MB). AI Studio와 공홈 모두 페이지의 파일 입력에 CDP `DOM.setFileInputFiles`로 넣고, 모든 파일의 업로드가 끝난 것을 확인한 뒤에만 프롬프트를 보냅니다.
-
-- UTF-8 텍스트·코드 파일만 됩니다. 이미지·PDF 같은 바이너리는 안의 비밀값을 가릴 수 없어서 `attachment_not_text`로 막습니다(`--no-secret-shield`여도 같습니다).
-- 첨부에도 Secret Shield를 적용합니다. 원본은 올리지도 고치지도 않고, 가린 사본(권한 0600, 원래 파일 이름)을 임시 폴더에 만들어 올린 뒤 성공·실패와 관계없이 지웁니다. 강제 종료(SIGKILL)로 남은 사본은 다음 첨부 때 지웁니다.
-- 파일을 못 쓰면 전송 전에 멈춥니다: `attachment_not_found`, `attachment_not_a_file`, `attachment_unreadable`, `attachment_too_large`, `attachment_empty`, `attachment_not_text`, `attachment_invalid_name`, `attachment_sensitive_name`, `attachment_symlink`, `too_many_attachments`. 오류에는 파일 이름만 나오고 내용은 나오지 않습니다.
-- 인증 정보가 든 파일로 보이는 이름은 `--no-secret-shield`여도 `attachment_sensitive_name`으로 막습니다: `.env`, `.env.*`, `*.env`, `id_rsa` 같은 SSH 개인 키, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `cookies.json`, `session.json`, `secrets*`, `*cookies*`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`. 대소문자는 가리지 않습니다. `secrets.py`, `cookies.ts`, `.env.example`도 막히므로 필요하면 다른 이름으로 복사해 첨부하세요.
-- 이름에 줄바꿈 같은 제어문자가 있으면 `attachment_invalid_name`, 심볼릭 링크면 `attachment_symlink`로 막습니다. 상위 폴더가 링크인 것은 괜찮습니다. 일반 파일인지는 연 파일에서 확인하고 바로 그 파일에서 읽으므로, 검사 뒤에 경로를 바꿔치기해도 다른 파일이 올라가지 않습니다(Windows에는 링크를 따라가지 않고 여는 옵션이 없어 열기 직전에만 링크를 검사합니다).
-- 사이트가 파일을 안 받으면 `attachment_rejected`, `attachment_upload_timeout`, `attachment_input_missing`입니다. 아직 보내기 전이므로 폴백 체인은 다음 순서로 넘어갑니다.
-- AI Studio는 계정에서 처음 파일을 올릴 때 업로드 권리와 데이터 활용에 대한 확인 창을 띄웁니다. 계정 주인이 판단할 동의라서 브릿지는 누르지 않고 `attachment_consent_required`를 돌려줍니다. 쓰려면 `login-open`으로 AI Studio를 열어 아무 파일이나 한 번 첨부하고 내용을 읽은 뒤 직접 확인하세요. `--source auto`면 그 전에도 공홈으로 넘어갑니다.
-
-### 브라우저 수명과 메모리 상한
-
-- 헤드리스 Chromium은 호출이 끝나면 자식 프로세스와 crashpad까지 닫습니다. `timeout` 같은 도구가 보내는 SIGTERM, SIGHUP, Ctrl+C를 받아도 닫고 임시 파일을 지운 뒤 `interrupted`와 종료 코드 128+신호 번호로 끝냅니다(Linux·macOS). Linux에서는 브릿지가 SIGKILL로 죽어도 브라우저가 같이 종료됩니다.
-- 예전 버전이나 비정상 종료가 남긴 헤드리스 브라우저를 발견하면 재사용하지 않고 닫은 뒤 새로 띄웁니다. 로그인 창은 닫지 않습니다.
-- 남은 브라우저를 강제 종료할 때는 소유자와 시작 시간이 기록과 같은 프로세스에만 신호를 보냅니다. Linux에서는 pidfd로 대상을 고정해, 그사이 같은 PID를 받은 다른 프로세스를 건드리지 않습니다. 시작 시간 기록이 없으면 강제 종료하지 않습니다. macOS는 시작 시간을 기록하지 않으므로 CDP로 닫기만 하고, Windows는 저장해 둔 브라우저 id가 응답할 때만 `taskkill`을 씁니다.
-- 연속 호출에서 시작 시간을 아끼려면 `--keep-browser`를 씁니다. 마지막 호출 뒤 `--idle-timeout`초(기본 300) 동안 쓰지 않으면 저절로 닫힙니다. 바로 닫으려면 `login-close`를 실행합니다. 남아 있는 동안에는 `--keep-browser` 없는 호출도 그 브라우저를 씁니다.
-- Linux에서 systemd 사용자 세션이 있으면 `systemd-run --user --scope`로 메모리 상한을 겁니다. 기본 2500MB이고 `--memory-max-mb` 또는 `GEMINI_BRIDGE_MEMORY_MAX_MB`로 바꾸며 `0`이면 끕니다. 상한을 스왑으로 우회하지 못하게 스왑도 막습니다. 넘으면 브라우저만 종료되고 호출은 기다리지 않고 `browser_memory_limit`로 끝납니다.
-- 상한을 걸 수 없는 환경에서는 그냥 실행하고 결과의 `browser_memory_limit`에 `unavailable`로 알립니다. Chromium은 세션 버스가 있으면 자기 scope로 옮겨 가 상한을 벗어나므로, 상한을 걸 때는 Chromium에만 버스 주소를 막고 실행 뒤 실제 적용 여부를 확인합니다.
-- 헤드리스 실행에는 V8 힙 상한(1024MB), 렌더러 프로세스 수 제한, 확장·백그라운드 통신·동기화 끄기 플래그를 씁니다. 로그인 창에는 쓰지 않습니다.
-
-### 감사 로그와 중복 전송 방지
-
-- 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 첨부는 개수, 파일 이름, 크기, 가린 뒤 내용의 SHA-256을 남깁니다. 답변은 길이와 완료 확인 여부만, 폴백은 사유와 단계별 소요 시간을 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
-- 같은 프롬프트, 같은 시스템 지시(마스킹 후 해시), 같은 첨부 파일(이름과 가린 뒤 내용), 같은 모드·백엔드, 같은 요청 모델(`--model`, 대소문자·공백·기호 차이는 무시)로 짧은 시간 안에 다시 부르면 브라우저를 띄우지 않고 캐시된 성공 결과를 돌려줍니다(`deduped: true`). 기본 창은 일반 60초, Deep Research 3600초이고 `--dedupe-window 0` 또는 `--force`로 끕니다. 캐시 저장에 실패해도 응답은 그대로 반환하고 자동 재전송하지 않으며 stderr와 `record_warnings`로 알립니다.
-- 성공한 전송마다 `request_id`를 만들어 감사 기록과 캐시 파일에 같이 남깁니다. 중복 판정 때는 창 안의 가장 최근 성공 기록과 캐시의 `request_id`가 일치할 때만 캐시 답변을 돌려줍니다. 캐시가 없거나 손상됐거나 다른 요청의 것이면(예: 캐시 교체 실패 뒤 옛 캐시가 남은 경우) 이전 답을 돌려주지도, 자동으로 다시 보내지도 않고 `dedupe_cache_unverified` 오류와 `reason`(`missing`, `corrupt`, `mismatch`, `cache_legacy`, `audit_legacy`, `skipped`, `audit_missing`, `audit_corrupt`, `audit_unmatched`)을 반환합니다. 이전 대화를 확인한 뒤 다시 보내려면 `--force`를 씁니다.
-- 감사 로그가 없거나 손상됐거나 해당 기록이 빠졌는데 창 안에 쓰인 캐시 파일이 있으면, 이미 보낸 요청을 대조할 수 없으므로 다시 보내지 않고 같은 오류(`audit_missing`, `audit_corrupt`, `audit_unmatched`)로 멈춥니다.
-- 빈 답·오류성 답·`complete: false`인 답처럼 재사용할 수 없는 성공(`source both`에서 한쪽 답만 그런 경우 포함)도 실제로 전송된 것이므로 창 안에서는 다시 보내지 않고 `skipped`로 멈춥니다. 이때 캐시에는 답 없이 전송 사실만 남깁니다. 창이 지나면 다시 보낼 수 있습니다. `--save-images` 요청은 중복 판정을 하지 않으며 일반 텍스트 요청의 판정에도 쓰이지 않습니다.
-- 이전 버전이 만든 `request_id`나 `model` 없는 캐시·감사 기록은 모델과 상관없이 재사용도 재전송도 하지 않고 같은 오류(`cache_legacy`, `audit_legacy`)로 처리합니다. 창이 지나면 저절로 풀립니다.
-
-## 설치
+[uv](https://docs.astral.sh/uv/), git, 그리고 [Gemini API 키](https://aistudio.google.com/apikey)가 필요합니다.
 
 ```bash
-git clone <저장소 주소> ~/Projects/gemini-web-bridge
-cd ~/Projects/gemini-web-bridge
-uv venv .venv --python 3.12
-uv pip install -p .venv -r requirements.txt
-uv pip install -p .venv playwright
-.venv/bin/python -m playwright install chromium
+uv tool install "gemini-web-bridge[mcp] @ git+https://github.com/minchopa/gemini-web-bridge"
+export GEMINI_API_KEY=발급받은_키
+
+gemini-web-bridge review-diff --dry-run   # 보낼 내용만 확인
+gemini-web-bridge review-diff             # 커밋 전 변경 리뷰
+```
+
+| 명령 | 리뷰 대상 |
+| --- | --- |
+| `review-diff` | 커밋하지 않은 변경(`git add` 안 한 새 파일은 제외하고 이름을 알려 줌) |
+| `review-diff --staged` | 스테이징한 변경 |
+| `review-diff --base main` | 현재 브랜치가 `main`에 더한 커밋 |
+| `review-diff --commit HEAD` | 커밋 하나 |
+
+자주 쓰는 옵션: `--lang en`, `--instructions "동시성 위주로"`, `--model "gemini-3.8-flash high"`, `--json`. 리뷰에 실패하면 종료 코드가 1입니다. 문제를 찾았다는 이유로 1이 되지는 않습니다.
+
+## 코딩 에이전트에 연결하기(MCP)
+
+프로젝트 폴더에서 실행합니다.
+
+```bash
+claude mcp add gemini-review --env GEMINI_API_KEY=발급받은_키 -- gemini-web-bridge mcp --root "$PWD"
+```
+
+다른 MCP 클라이언트는 명령 `gemini-web-bridge`, 인자 `["mcp", "--root", "/프로젝트/경로"]`로 등록합니다.
+
+| 도구 | 하는 일 |
+| --- | --- |
+| `review_diff` | 위의 `review-diff`와 같음 |
+| `ask_gemini` | 질문과 프로젝트 파일(최대 10개)을 새 대화로 보냄 |
+
+에이전트는 `--root` 밖의 파일을 보낼 수 없고 백엔드도 바꿀 수 없습니다. 답변이 몇 분 걸릴 수 있으니 클라이언트의 도구 제한 시간을 5분 이상으로 잡으세요.
+
+## 백엔드 고르기
+
+| | `api`(기본) | `auto`, `aistudio`, `web` |
+| --- | --- | --- |
+| 방식 | 공식 Gemini API | 로그인된 Chromium 창을 자동 조작 |
+| 필요한 것 | `GEMINI_API_KEY` | Google 로그인, Chromium |
+| 비용 | 키의 무료 한도 또는 종량제 | 웹 계정의 구독·무료 한도 |
+| 지원 | Linux, macOS, Windows | Linux x86_64, Windows 11 |
+| 안정성 | 공개된 API | Google이 화면을 바꾸면 멈출 수 있음 |
+
+> **브라우저 방식은 Google 약관에 걸릴 수 있습니다.** [Google 약관](https://policies.google.com/terms)은 robots.txt 같은 기계 판독 지침을 어기는 자동 접근을 금지하고, [gemini.google.com의 robots.txt](https://gemini.google.com/robots.txt)는 `/app/`을 막고 있습니다(2026-12-25 확인). 계정이 제한될 수 있으니 위험을 이해한 경우에만 본인 계정으로 쓰세요. 여러 계정을 돌려 가며 사용 한도를 피하는 용도로 쓰지 마세요.
+
+브라우저 방식은 `--source auto`나 환경변수 `GEMINI_BRIDGE_SOURCE=auto`로 직접 골라야만 쓰입니다. API 호출이 실패해도 브라우저로 넘어가지 않습니다. 단, 예전부터 있던 `review` 명령은 기본값이 `aistudio`이므로 API로 쓰려면 `--source api`를 붙이세요. 설치, 로그인, Deep Research, 이미지 생성은 [참조 문서](docs/REFERENCE.md)에 있습니다.
+
+## 보내는 데이터
+
+- 가린 diff나 프롬프트는 Google로 전송됩니다. 이 도구가 쓰는 별도 서버나 사용 통계 수집은 없습니다.
+- **API 무료 한도로 보낸 내용은 Google이 제품 개선에 쓸 수 있습니다.** 회사 코드나 비공개 코드는 유료 키로 보내세요([요금 문서](https://ai.google.dev/gemini-api/docs/pricing)). 기본 모델은 무료 한도가 있는 `gemini-3.8-flash`입니다.
+- 가리기는 안전망일 뿐입니다. 알려진 키 형식과 `이름=값` 꼴을 찾으며, JSON·YAML에 적힌 일반 비밀번호나 개인정보는 놓칩니다. 중요한 저장소는 `--dry-run`으로 먼저 확인하세요.
+- 로컬에는 요청 기록(프롬프트 원문 대신 해시)과 중복 방지용 최근 답변이 남습니다. 위치는 저장소를 클론해서 쓰면 그 폴더의 `profiles/`, 설치해서 쓰면 `~/.local/share/gemini-web-bridge`(Windows는 `%LOCALAPPDATA%\gemini-web-bridge`)입니다.
+
+## 개발
+
+```bash
+uv venv && uv pip install -e ".[mcp]"
 .venv/bin/python -m unittest discover -s tests
 ```
 
-Chromium은 다음 순서로 찾습니다.
-
-1. 환경변수 `GEMINI_BRIDGE_CHROME`에 적은 실행 파일
-2. 데이터 폴더(기본은 저장소 폴더) 안의 `chromium-*/chrome-linux64/chrome`
-3. Playwright 캐시(`PLAYWRIGHT_BROWSERS_PATH` 또는 `~/.cache/ms-playwright`)의 `chromium-*/chrome-linux64/chrome`
-
-프로필·감사 로그를 저장소 밖에 두려면 `GEMINI_BRIDGE_HOME`에 폴더를 지정합니다. Linux x86_64와 Windows 11(x64)에서 확인했습니다.
-
-Linux에서는 Chromium 샌드박스를 기본으로 켭니다. 호스트가 샌드박스를 지원하지 않아 시작에 실패하면(`login-open`은 브라우저가 실행 직후 종료되는 경우도 감지합니다) 오류 메시지에 해결 방법이 나오며, 신뢰하는 환경에서만 `--no-sandbox` 또는 `GEMINI_BRIDGE_NO_SANDBOX=1`로 명시적으로 끌 수 있습니다. 이 옵션은 Linux에서만 적용되고, 이미 켜져 있거나 Linux가 아니면 다시 권하지 않습니다.
-
-### Windows
-
-Windows에서는 `pip install -e .`로 만들어지는 실행 파일 `gemini-web-bridge.exe`를 씁니다. 배치 파일(`.cmd`) 래퍼는 두지 않습니다. cmd.exe가 인자를 다시 해석해서 프롬프트 속 `"`·`&`·`|`·`%VAR%`가 명령 실행이나 환경변수 치환으로 바뀌기 때문입니다. `.exe`는 인자를 그대로 파이썬에 넘깁니다.
-
-저장소가 Google Drive·OneDrive 같은 동기화 폴더에 있어도 쿠키와 가상환경이 클라우드로 올라가지 않도록, 기본 위치가 Linux와 다릅니다.
-
-- 데이터 폴더(프로필·감사 로그·응답 캐시): `GEMINI_BRIDGE_HOME`이 없으면 `%LOCALAPPDATA%\gemini-web-bridge`, `LOCALAPPDATA`도 없으면 `%USERPROFILE%\AppData\Local\gemini-web-bridge`입니다. 저장소 폴더로는 내려가지 않습니다.
-- Chromium: `chromium-*\chrome-win*\chrome.exe`를 데이터 폴더, 저장소 폴더, Playwright 캐시(`PLAYWRIGHT_BROWSERS_PATH` 또는 `%LOCALAPPDATA%\ms-playwright`) 순서로 찾습니다.
-- 헤드리스 User-Agent는 설치된 Chromium 버전(`chrome-win64\<버전>.manifest`)으로 만듭니다.
-- 잠금은 `msvcrt`로 합니다. 권한 0600 대신 `%LOCALAPPDATA%`의 기본 NTFS ACL(본인만 접근)에 맡깁니다. `doctor`의 `audit`은 감사 로그가 `%LOCALAPPDATA%` 안이면 `windows-acl`·`ok: true`이고, 밖이면 `windows-acl-unchecked`·`ok: false`입니다(ACL 자체는 읽지 않습니다).
-- `login-open`에는 DISPLAY가 필요 없습니다.
-- 프롬프트 파일과 표준입력은 UTF-8로 읽고 BOM은 지웁니다. UTF-8이 아니면 `invalid_prompt`로 멈춥니다. PowerShell 5.1에서 파이프로 넘길 때는 먼저 `$OutputEncoding = [Text.UTF8Encoding]::new($false)`를 실행하세요. 긴 프롬프트는 `--prompt-file`이 가장 안전합니다.
-
-```powershell
-py -3 -m venv "$env:LOCALAPPDATA\gemini-web-bridge\.venv"
-$py = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\python.exe"
-& $py -m pip install -r requirements.txt playwright
-& $py -m pip install -e .
-& $py -m playwright install chromium
-& $py -m unittest discover -s tests
-$gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
-& $gwb profiles
-```
-
-다른 프로그램에서 부를 때는 `gemini-web-bridge.exe`나 `python.exe gemini_web_bridge.py`를 인자 배열로 직접 실행하세요(셸을 거치지 않게).
-
-## 로그인(계정마다 1회)
-
-```bash
-./gemini-web-bridge login-open --profile default
-# 열린 Chromium 창에서 Google 계정에 직접 로그인하고 gemini.google.com, aistudio.google.com을 한 번씩 엽니다.
-./gemini-web-bridge login-close --profile default
-./gemini-web-bridge status --source both --profile default
-```
-
-Windows(PowerShell)에서는 이렇게 합니다.
-
-```powershell
-$gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
-& $gwb login-open --profile default
-& $gwb login-close --profile default
-& $gwb status --source both --profile default
-```
-
-보조 계정은 `--profile sub1`처럼 별칭을 바꿔 같은 절차를 반복합니다. Linux에서 `login-open`은 화면(DISPLAY)이 있는 데스크톱 세션에서 실행해야 합니다.
-
-`login-open`은 브라우저를 띄운 뒤 2초 동안 곧바로 종료되는지 확인합니다. 바로 종료되면 `ok: false`, `error: browser_start_failed`와 함께 `reason`(`sandbox_unavailable`, `missing_libraries`, `no_display`, `profile_in_use`, `exited_immediately`), `exit_code`, 조치 안내를 돌려줍니다. Chromium의 stderr는 원인 판별에만 쓰고 결과에는 원문·경로·쿠키를 넣지 않습니다. 샌드박스 문제면 신뢰하는 환경에서만 `--no-sandbox` 또는 `GEMINI_BRIDGE_NO_SANDBOX=1`로 다시 실행하세요.
-
-## 사용법
-
-```bash
-# 기본 코드리뷰: AI Studio → 공홈 → 보조 계정 순 폴백
-./gemini-web-bridge review --source auto --fallback-profiles sub1 --prompt-file /tmp/review.txt --model "네온 하이" --wait 180
-
-# 백엔드 지정, 교차 검수
-./gemini-web-bridge review --source aistudio --prompt-file /tmp/review.txt --wait 600
-./gemini-web-bridge review --source web --prompt-file /tmp/review.txt
-./gemini-web-bridge review --source both --prompt-file /tmp/review.txt --wait 600
-
-# 긴 코드·문서는 파일로 첨부
-./gemini-web-bridge review "첨부한 코드를 리뷰해 주세요." --source auto --attach src/main.py --attach docs/spec.md
-
-# 메모리 상한 변경, 브라우저를 10분 유휴까지 남겨 두고 연속 호출
-./gemini-web-bridge review --prompt-file /tmp/review.txt --memory-max-mb 3000 --keep-browser --idle-timeout 600
-
-# 공홈을 일반(저장되는) 채팅으로
-./gemini-web-bridge review --source web --no-temp-chat --prompt-file /tmp/review.txt
-
-# Deep Research(공홈, 기본 대기 600초)
-./gemini-web-bridge review --mode deep-research --prompt-file /tmp/research.txt --wait 600
-
-# 이미지 생성 후 저장
-./gemini-web-bridge image "흰 배경의 파란 원 아이콘" --out-dir ./out
-
-# 프로필 목록, 상태, 전송 없는 자가 진단, 저장된 대화 다시 받기
-./gemini-web-bridge profiles
-./gemini-web-bridge status --source web
-./gemini-web-bridge doctor --profile default
-./gemini-web-bridge fetch "https://gemini.google.com/app/<대화ID>" --wait 30
-```
-
-프롬프트는 인자, `--prompt-file`, 또는 `-`(표준입력)로 줄 수 있습니다. `--wait`의 기본값은 180초이고, `--source aistudio`(생략 시 기본)·`both`와 Deep Research는 600초입니다. AI Studio에는 `--system-instruction` 또는 `--system-file`로 시스템 지시문을 넣을 수 있습니다.
-
-## 결과 JSON 읽기
-
-| 필드 | 뜻 |
-| --- | --- |
-| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research와 이미지 모드는 끝 표시를 확인하지 않고 `true`를 주며, `fetch`의 `complete`는 생성 중도 중단 상태도 아니라는 뜻 |
-| `reply` | 답변 본문 |
-| `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
-| `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
-| `fallback_partial_reply_len` | AI Studio가 답을 쓰다가 실패해 공홈으로 넘어갔을 때, 버린 부분 답의 글자 수 |
-| `used_source`, `fallback_triggered`, `fallback_reason` | 실제 쓴 백엔드와 폴백 여부, 사유 코드(원문 오류는 넣지 않음) |
-| `used_profile`, `profile_fallback_triggered` | 실제 쓴 계정 프로필 |
-| `selected_model`, `model_fallback`, `thinking_level`, `requested_thinking_level` | 실제 고른 모델과 사고 수준, `auto`가 수준을 낮췄으면 원래 요청한 수준 |
-| `temporary_chat`, `temporary_chat_fallback_reason` | 공홈 임시채팅 사용 여부와 사유 |
-| `conversation_url`, `conversation_fetchable` | 대화 주소(임시채팅이면 `null`) |
-| `deduped` | 캐시된 결과를 돌려줬는지 |
-| `request_id` | 이 답을 만든 전송의 식별자(중복 판정 때 감사 기록·캐시와 대조) |
-| `record_warnings` | 감사 로그·캐시 저장 실패 코드 목록(응답은 이미 처리됨) |
-| `secrets_masked`, `masked_types` | Secret Shield가 가린 개수와 종류 |
-| `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
-| `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
-| `send_unclear` | 전송 버튼이 눌렸는지 알 수 없음. 보냈을 수 있으므로 다른 백엔드나 프로필로 다시 보내지 않음 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `aistudio_rate_limited`(AI Studio 사용 한도 초과, `auto`면 공홈으로 넘어감), `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
-
-## 테스트
-
-```bash
-.venv/bin/python -m py_compile gemini_web_bridge.py
-.venv/bin/python -m unittest discover -s tests -v
-```
-
-단위 테스트는 가짜 CDP 세션으로 돌아서 브라우저나 계정이 필요 없습니다. 실제 웹 화면은 Google이 수시로 바꾸므로, 화면이 바뀌면 `doctor`로 선택자 상태를 먼저 확인하세요.
-
-## 주의
-
-- 이 도구는 사용자가 직접 로그인한 본인 계정의 웹 화면을 자동으로 조작합니다. 각 서비스의 이용 약관과 사용 한도를 지켜 쓰세요.
-- 계정 비밀번호나 쿠키를 코드·설정 파일에 넣지 마세요. 로그인은 항상 `login-open` 창에서 직접 합니다.
-- `profiles/` 폴더에는 로그인 세션이 들어 있으니 다른 사람과 공유하거나 저장소에 올리지 마세요.
-- 여러 사람이 각자 계정으로 나눠 쓰는 PC에서는 쓰지 마세요. 브라우저가 켜져 있는 동안 같은 PC의 다른 계정 사용자로부터 로그인 세션을 보호하지 못합니다. 혼자 쓰는 PC에서 쓰세요.
+바뀐 내용은 [CHANGELOG.md](CHANGELOG.md)에 있습니다. Google과 관련 없는 비공식 프로젝트입니다.

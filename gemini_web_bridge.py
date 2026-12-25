@@ -55,6 +55,11 @@ from urllib.parse import urlparse
 
 import websockets
 
+import gemini_web_bridge_api as gemini_api
+import gemini_web_bridge_diff as git_diff
+
+__version__ = gemini_api.__version__
+
 IS_WINDOWS = os.name == "nt"
 # The Chromium sandbox opt-out and its diagnostics only apply to the Linux sandbox.
 IS_LINUX = sys.platform.startswith("linux")
@@ -79,7 +84,9 @@ def _windows_local_appdata(environ) -> Path:
 
 def _default_bridge_home(environ=None, windows: bool | None = None) -> Path:
     """Folder for profiles/, the audit log and bundled chromium-*. GEMINI_BRIDGE_HOME wins.
-    Linux/macOS default to the install folder. Windows defaults to %LOCALAPPDATA%\\gemini-web-bridge
+    Linux/macOS default to the install folder when it is a source checkout, and to
+    $XDG_DATA_HOME/gemini-web-bridge (~/.local/share) when the package was installed with pip or uv,
+    because site-packages is replaced on upgrade. Windows defaults to %LOCALAPPDATA%\\gemini-web-bridge
     so browser cookies never land in a cloud-synced checkout (e.g. a Google Drive folder)."""
     environ = os.environ if environ is None else environ
     windows = IS_WINDOWS if windows is None else windows
@@ -88,7 +95,12 @@ def _default_bridge_home(environ=None, windows: bool | None = None) -> Path:
         return Path(explicit).expanduser()
     if windows:
         return _windows_local_appdata(environ) / "gemini-web-bridge"
-    return Path(__file__).resolve().parent
+    install = Path(__file__).resolve().parent
+    # An older version installed with pip kept logins next to the module: keep using them.
+    if (install / "pyproject.toml").is_file() or (install / "profiles" / "gemini").is_dir():
+        return install
+    base = Path(environ.get("XDG_DATA_HOME") or "")
+    return (base if base.is_absolute() else HOME / ".local" / "share") / "gemini-web-bridge"
 
 
 BRIDGE = _default_bridge_home()
@@ -138,7 +150,13 @@ AI_STUDIO_DEFAULT_THINKING = "High"
 # source=auto is for everyday requests. High thinks for 2 to 7 minutes before it writes, Low for about
 # half a minute; on code with planted defects Low found nearly as many, Gemini web about half (README).
 AI_STUDIO_AUTO_THINKING = "Low"
-DEFAULT_MODEL = "네온 하이"
+
+
+class _DefaultModel(str):
+    """Tells "no --model given" apart from the same name typed by the user."""
+
+
+DEFAULT_MODEL = _DefaultModel("네온 하이")
 DEFAULT_WAIT = 180.0
 DEEP_RESEARCH_WAIT = 600.0
 # AI Studio at the High level mostly thinks for 2 to 7 minutes (measured 2026-12).
@@ -2314,6 +2332,7 @@ _SECRET_PATTERNS = (
     ("GITHUB_TOKEN", re.compile(
         r"\b(?:gh[pous]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,})\b")),
     ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z_-]{10,}\b")),
+    ("GOOGLE_API_KEY", re.compile(r"\bAQ\.[0-9A-Za-z_-]{20,}")),
     ("AWS_ACCESS_KEY", re.compile(r"\bAKIA[0-9A-Z]{8,}\b")),
     ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{6,}\b")),
     ("STRIPE_KEY", re.compile(r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{6,}\b")),
@@ -2325,9 +2344,9 @@ _URL_CREDENTIALS_RE = re.compile(
     r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]*):([^\s/\"'<>]*)@")
 _BEARER_HEADER_RE = re.compile(
     r"(?i)(\bAuthorization[\"']?\s*:\s*[\"']?Bearer\s+)([^\s\"',;]+)")
-# A whole .env line: the value runs to the next space, so "," ";" "#" inside it are masked too.
+# A whole .env line, also as an added or removed line of a diff: the value runs to the next space, so "," ";" "#" inside it are masked too.
 _ENV_LINE_RE = re.compile(
-    r"(?im)^([ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
+    r"(?im)^([+-]?[ \t]*(?:export[ \t]+)?(?=[A-Z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
     r"ACCESS_KEY|PRIVATE_KEY|AUTH_KEY))[A-Z0-9_]++)(=)([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
 _ENV_ASSIGN_RE = re.compile(
     r"(?i)\b((?=[A-Za-z0-9_]*?(?:API_KEY|SECRET|PASSWORD|PASSWD|TOKEN|"
@@ -4645,6 +4664,8 @@ async def _existing_or_new_page(port: int, prefix: str, url: str) -> tuple[str, 
 # Every error code this bridge returns. Reasons kept in a later success or in the audit log are taken
 # from this list only: a detail can hold the model's words, a local path or a secret.
 ERROR_CODES = frozenset("""
+api_auth_failed api_blocked api_key_missing api_model_not_found api_payment_required api_rate_limited
+api_request_failed api_unreachable diff_too_large git_failed invalid_model invalid_revision no_changes
 aistudio_model_error aistudio_rate_limited attachment_consent_required attachment_empty attachment_input_missing
 attachment_invalid_name attachment_not_a_file attachment_not_found attachment_not_text attachment_rejected
 attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
@@ -4677,6 +4698,12 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             temp_chat: bool = True, no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
                             keep_level: bool = False) -> dict:
+    if source == "api":
+        files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
+        return await gemini_api.run_api(
+            prompt, model=None if isinstance(model, _DefaultModel) else model,
+            system_instruction=system_instruction, files=files, wait=wait)
+
     async def single(src: str, **kwargs) -> dict:
         if no_sandbox:
             kwargs["no_sandbox"] = True
@@ -4748,6 +4775,11 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
     if mode not in ("standard", "deep-research"):
         return {"ok": False, "error": "invalid_mode", "detail": f"unknown mode: {mode}",
                 **_shield_fields(secret_shield)}
+    if source == "api" and (mode != "standard" or save_images is not None):
+        # These run on Gemini web only. Never switch from the API to the web unasked.
+        return {"ok": False, "error": "invalid_source",
+                "detail": "deep research and image saving need --source web",
+                **_shield_fields(secret_shield)}
     if save_images is not None:
         if mode != "standard":
             return {"ok": False, "error": "invalid_mode",
@@ -4767,7 +4799,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         source = "auto"
     # The Low answer of a plain auto call must not be reused for a call that asked for High.
     record_source = "aistudio+web" if keep_level else source
-    if source not in ("web", "aistudio", "both", "auto"):
+    if source not in ("api", "web", "aistudio", "both", "auto"):
         return {"ok": False, "error": "invalid_source", "detail": f"unknown source: {source}",
                 **_shield_fields(secret_shield)}
     try:
@@ -4775,6 +4807,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
     except ProfileError as exc:
         return {"ok": False, "error": "invalid_profile", "detail": str(exc)[:200],
                 **_shield_fields(secret_shield)}
+    if source == "api":
+        targets = targets[:1]  # one API key: another browser profile would only send it again
 
     if secret_shield:
         masked_prompt, prompt_masked, prompt_types = mask_secrets(prompt)
@@ -5601,6 +5635,67 @@ async def run_doctor(profile_dir: Path | None = None,
             lock.close()
 
 
+SOURCE_ENV = "GEMINI_BRIDGE_SOURCE"
+SOURCES = ("api", "aistudio", "web", "both", "auto")
+
+
+async def run_review_diff(repo=".", base: str | None = None, staged: bool = False,
+                          commit: str | None = None, source: str | None = None,
+                          model: str = DEFAULT_MODEL, wait: float | None = None, lang: str = "ko",
+                          instructions: str | None = None, profile: str | None = "default",
+                          max_chars: int = git_diff.MAX_DIFF_CHARS, force: bool = False,
+                          dry_run: bool = False, no_sandbox: bool = False, root: Path | None = None) -> dict:
+    """Review a git diff. The source is --source, then GEMINI_BRIDGE_SOURCE, then the official API;
+    browser automation is only used when it was chosen."""
+    source = source or os.environ.get(SOURCE_ENV) or "api"
+    if source not in SOURCES or source == "both":
+        return {"ok": False, "error": "invalid_source", "detail": f"not usable for review-diff: {source}"}
+    if lang not in git_diff.LANGUAGES:
+        return {"ok": False, "error": "invalid_prompt", "detail": f"unknown language: {lang}"}
+    try:
+        diff = await asyncio.to_thread(
+            git_diff.collect_diff, repo, base=base, staged=staged, commit=commit, max_chars=max_chars,
+            sensitive_names=SENSITIVE_ATTACHMENT_NAMES, mask=mask_secrets, root=root)
+    except git_diff.DiffError as exc:
+        return {"ok": False, "error": exc.code, "detail": str(exc)[:300], **exc.extra}
+    prompt = git_diff.build_prompt(diff, lang, instructions)
+    if dry_run:
+        prompt, count, kinds = mask_secrets(prompt)
+        result = {"ok": True, "dry_run": True, "source": source, "prompt": prompt,
+                  **_shield_fields(True, count, kinds)}
+    else:
+        if wait is None:
+            wait = {"api": gemini_api.API_WAIT, "aistudio": AI_STUDIO_WAIT}.get(source, DEFAULT_WAIT)
+        result = await run_review(prompt, model=model, wait=wait, source=source, profile=profile,
+                                  force=force, no_sandbox=no_sandbox)
+    # The diff was masked before run_review saw it, so add those counts here.
+    result["secrets_masked"] = result.get("secrets_masked", 0) + diff.masked
+    result["masked_types"] = list(dict.fromkeys([*diff.masked_types, *result.get("masked_types", [])]))
+    result["diff"] = diff.summary()
+    return result
+
+
+def _diff_text_output(result: dict) -> tuple[str, str]:
+    """(stdout, stderr) for people. --json gives everything."""
+    diff = result.get("diff") or result
+    notes = []
+    if diff.get("target"):
+        notes.append(f"{diff['target']}: {len(diff.get('files') or [])} file(s), "
+                     f"{result.get('secrets_masked', 0)} secret(s) masked"
+                     + (f", source {result['source']}" if result.get("source") else ""))
+    notes += [f"not sent: {item['path']} ({item['reason']})" for item in diff.get("excluded") or []]
+    if diff.get("untracked_not_reviewed"):
+        notes.append(f"untracked, not reviewed (git add them first): {', '.join(diff['untracked_not_reviewed'][:10])}")
+    if not result.get("ok"):
+        notes.append(f"error: {result.get('error')}: {result.get('detail') or ''}")
+        if result.get("largest_files"):
+            notes.append(f"largest files: {', '.join(result['largest_files'])}")
+    elif result.get("complete") is False:
+        notes.append("warning: the end of the answer was not confirmed; it may be cut off")
+    body = result.get("prompt") if result.get("dry_run") else result.get("reply") or result.get("partial_reply")
+    return body or "", "\n".join(notes)
+
+
 class _DefaultWait(float):
     pass
 
@@ -5658,7 +5753,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gemini-web-bridge",
         description="Drive Gemini web in a persistent Chromium profile and run fresh-chat code reviews.")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="action", required=True)
+
+    def add_exit_code(parser):
+        parser.add_argument("--exit-code", dest="exit_code", action="store_true", default=False,
+                            help="exit with 1 when the result is not ok (by default only the JSON says so)")
 
     def add_no_sandbox(parser):
         parser.add_argument(
@@ -5717,8 +5817,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="upload a UTF-8 text or code file with the prompt; repeat for more files "
                           f"(up to {MAX_ATTACHMENTS}, {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB each; "
                           "secrets are masked in the uploaded copy)")
-    rev.add_argument("--source", choices=("aistudio", "web", "both", "auto"), default="aistudio",
-                     help="backend to use (default: aistudio). auto: aistudio at the Low thinking level, "
+    rev.add_argument("--source", choices=("aistudio", "web", "both", "auto", "api"), default="aistudio",
+                     help="backend to use (default: aistudio). api: the official Gemini API with "
+                          f"{gemini_api.API_KEY_ENV}, no browser. auto: aistudio at the Low thinking level, "
                           "which answers in about a minute, then web; aistudio and both use the level in "
                           "--model, and High takes 3 to 8 minutes")
     rev.add_argument("--fallback-web", dest="fallback_web", action="store_true",
@@ -5729,7 +5830,8 @@ def build_parser() -> argparse.ArgumentParser:
     rev.add_argument("--fallback-profiles", dest="fallback_profiles", default=None,
                      help="comma-separated profile aliases to try in order after the primary profile")
     rev.add_argument("--model", default=DEFAULT_MODEL,
-                     help=f'requested model name (default: {DEFAULT_MODEL})')
+                     help=f'requested model name (default: {DEFAULT_MODEL}; with --source api: '
+                          f'{gemini_api.DEFAULT_API_MODEL}, optionally followed by a thinking level)')
     rev.add_argument("--wait", type=float, default=_DefaultWait(DEFAULT_WAIT),
                      action=_WaitAction,
                      help=f"seconds to wait for a stable reply (default: {DEFAULT_WAIT:g}; "
@@ -5757,6 +5859,36 @@ def build_parser() -> argparse.ArgumentParser:
     add_no_sandbox(rev)
     add_memory(rev)
     add_keep(rev)
+    add_exit_code(rev)
+    rd = sub.add_parser("review-diff", help="review a git diff; exits with 1 when the review failed")
+    rd.add_argument("--repo", default=".", help="folder inside the git repository (default: current folder)")
+    what = rd.add_mutually_exclusive_group()
+    what.add_argument("--base", help="review what the current branch adds to this branch or commit")
+    what.add_argument("--staged", action="store_true", help="review staged changes only")
+    what.add_argument("--commit", help="review one commit")
+    rd.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
+                    help=f"backend (default: ${SOURCE_ENV} or api). api is the official Gemini API with "
+                         f"{gemini_api.API_KEY_ENV}; the others automate a logged-in browser")
+    rd.add_argument("--model", default=DEFAULT_MODEL,
+                    help=f"model name (default with api: {gemini_api.DEFAULT_API_MODEL}); "
+                         f"for example \"{gemini_api.DEFAULT_API_MODEL} high\"")
+    rd.add_argument("--wait", type=_positive_float, default=None, help="seconds to wait for the answer")
+    rd.add_argument("--lang", choices=tuple(git_diff.LANGUAGES), default="ko",
+                    help="language of the review (default: ko)")
+    rd.add_argument("--instructions", help="extra instructions for the reviewer")
+    rd.add_argument("--profile", default="default", help="browser profile alias (default: default)")
+    rd.add_argument("--max-chars", dest="max_chars", type=_non_negative_int, default=git_diff.MAX_DIFF_CHARS,
+                    help=f"refuse a larger diff (default: {git_diff.MAX_DIFF_CHARS})")
+    rd.add_argument("--dry-run", dest="dry_run", action="store_true",
+                    help="print exactly what would be sent, after masking, and send nothing")
+    rd.add_argument("--json", dest="as_json", action="store_true", help="print the full result as JSON")
+    rd.add_argument("--force", action="store_true", help="send again even if the same review just ran")
+    add_no_sandbox(rd)
+    mcp_p = sub.add_parser("mcp", help="run as an MCP server on stdio (needs the mcp extra)")
+    mcp_p.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
+                       help=f"backend for every tool call (default: ${SOURCE_ENV} or api)")
+    mcp_p.add_argument("--root", default=".",
+                       help="tools can only read files and repositories in this folder (default: current folder)")
     img = sub.add_parser(
         "image", help="generate image(s) in a new Gemini web chat and save them to a local directory")
     img.add_argument("prompt", nargs="?", default=None, help='prompt text, or "-" to read stdin')
@@ -5780,6 +5912,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_no_sandbox(img)
     add_memory(img)
     add_keep(img)
+    for parser in (img, status, doctor_p, fetch_p):
+        add_exit_code(parser)
     return ap
 
 
@@ -5843,6 +5977,14 @@ def main(argv: list[str] | None = None) -> None:
         return
     _stop_signal = None
     args = build_parser().parse_args(argv)
+    if args.action == "mcp":
+        try:
+            import gemini_web_bridge_mcp
+        except ImportError as exc:
+            sys.exit(f"gemini-web-bridge mcp needs the mcp package ({exc.name} is missing): "
+                     'install "gemini-web-bridge[mcp]"')
+        gemini_web_bridge_mcp.serve(root=args.root, source=args.source)
+        return
     try:
         if args.action == "login-open":
             login_kwargs = {"profile_dir": profile_dir_for(args.profile)}
@@ -5883,6 +6025,8 @@ def main(argv: list[str] | None = None) -> None:
             if (isinstance(wait, _DefaultWait) and args.source in ("aistudio", "both")
                     and not getattr(args, "save_images", None)):  # images always come from web
                 wait = AI_STUDIO_WAIT
+            elif isinstance(wait, _DefaultWait) and args.source == "api":
+                wait = gemini_api.API_WAIT
             review_kwargs = {"source": args.source or "aistudio", "model": args.model,
                              "wait": max(1.0, float(wait)),
                              "mode": getattr(args, "mode", "standard") or "standard"}
@@ -5909,6 +6053,12 @@ def main(argv: list[str] | None = None) -> None:
                 review_kwargs["attach"] = args.attach
             review_kwargs.update(_browser_options(args))
             result = _call_async_compat(run_review, prompt, **review_kwargs)
+        elif args.action == "review-diff":
+            result = _call_async_compat(
+                run_review_diff, args.repo, base=args.base, staged=args.staged, commit=args.commit,
+                source=args.source, model=args.model, wait=args.wait, lang=args.lang,
+                instructions=args.instructions, profile=args.profile, max_chars=args.max_chars,
+                force=args.force, dry_run=args.dry_run, no_sandbox=args.no_sandbox)
         elif args.action == "image":
             prompt = resolve_prompt(args.prompt, args.prompt_file)
             review_kwargs = {"source": "web", "model": args.model,
@@ -5934,10 +6084,19 @@ def main(argv: list[str] | None = None) -> None:
         result = {"ok": False, "error": "invalid_prompt", "detail": str(exc)[:300]}
     except Exception as exc:
         result = {"ok": False, "error": "bridge_failed", "detail": str(exc)[:300]}
-    print(json.dumps(result, ensure_ascii=False, indent=1))
+    if args.action == "review-diff" and not args.as_json:
+        body, notes = _diff_text_output(result)
+        if notes:
+            print(notes, file=sys.stderr)
+        if body:
+            print(body)
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+    sys.stdout.flush()
     if _stop_signal is not None:
-        sys.stdout.flush()
         sys.exit(128 + int(_stop_signal))
+    if not result.get("ok") and (args.action == "review-diff" or getattr(args, "exit_code", False)):
+        sys.exit(1)
 
 
 def _force_utf8_stdio() -> None:

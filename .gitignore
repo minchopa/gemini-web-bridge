@@ -59,3 +59,4 @@ test-images/
 # Editable-install metadata
 *.egg-info/
 build/
+dist/
