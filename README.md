@@ -80,4 +80,4 @@ uv venv && uv pip install -e ".[mcp]"
 .venv/bin/python -m unittest discover -s tests
 ```
 
-바뀐 내용은 [CHANGELOG.md](CHANGELOG.md)에 있습니다. Google과 관련 없는 비공식 프로젝트입니다.
+바뀐 내용은 [CHANGELOG.md](CHANGELOG.md)에 있습니다. 라이선스는 [MIT](LICENSE)입니다. Google과 관련 없는 비공식 프로젝트입니다.

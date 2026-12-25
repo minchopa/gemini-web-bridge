@@ -48,4 +48,4 @@ To use the official Gemini API instead, set `GEMINI_API_KEY` and pass `--source 
 - Masking is a safety net. It finds known key formats and `NAME=value` pairs, and misses plain passwords in JSON or YAML and personal data.
 - A local log keeps a hash of each prompt, not its text. Recent answers are cached to prevent double sends.
 
-This is an unofficial project, not affiliated with Google.
+This is an unofficial project, not affiliated with Google. Licensed under [MIT](LICENSE).

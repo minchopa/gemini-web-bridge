@@ -12,6 +12,7 @@
 - `mcp`: MCP 서버(도구 `review_diff`, `ask_gemini`). 설치할 때 `[mcp]`가 필요합니다.
 - pip나 uv로 설치하면 로그인 프로필이 `site-packages`에 저장돼 업그레이드 때 지워질 수 있던 문제를 고쳤습니다. 이제 `~/.local/share/gemini-web-bridge`에 둡니다. 저장소를 클론해서 쓰는 경우와 이미 프로필이 있는 경우는 위치가 그대로입니다.
 - diff의 `+`·`-` 줄에 있는 `.env` 값에서 `,`·`;`·`#` 뒤를 가리지 못하던 문제를 고치고, `AQ.`로 시작하는 Google 키를 가립니다.
+- MIT 라이선스를 추가했습니다.
 - `--version`과 `--exit-code`를 추가했습니다. Python 3.11을 지원합니다.
 - README를 새로 쓰고 기존 내용은 `docs/REFERENCE.md`로 옮겼습니다.
 

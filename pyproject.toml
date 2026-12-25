@@ -7,6 +7,8 @@ name = "gemini-web-bridge"
 dynamic = ["version"]
 description = "Second-opinion code review from Gemini: git diff review with secret masking, as a CLI and an MCP server"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["websockets>=17.4"]
 keywords = ["gemini", "code-review", "mcp", "cli"]
