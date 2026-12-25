@@ -243,6 +243,20 @@ class TestCollectDiff(RepoCase):
         self.assertNotRegex(diff.text, "cdef|yzyz")
         self.assertEqual(diff.masked, 2)
 
+    def test_one_line_json_and_yaml_blocks_are_masked_in_diffs_and_attachments(self):
+        secrets = ["dXNlcjpvbmUx" + "MjM0", "dXNlcjp0d28y" + "MzQ1", "sid-one-" + "1234", "sid-two-" + "5678",
+                   "block-one-" + "1234", "block-two-" + "5678"]
+        config = ('[{"Authorization": "Basic %s"}, {"Authorization": "Basic %s"}]\n'
+                  '[{"Cookie": "sid=%s"}, {"Cookie": "sid=%s"}]\n'
+                  'password: |\n  %s\n\n  %s\nuser: bob\n') % tuple(secrets)
+        self.write("notes.txt", config)
+        self.git("add", "-A")
+        attached = g.load_attachments([str(self.repo / "notes.txt")])[0][0]
+        for sent in (self.collect(staged=True).text, attached.data.decode()):
+            self.assertIn("user: bob", sent)
+            for secret in secrets:
+                self.assertNotIn(secret, sent)
+
     def test_a_cut_or_lower_case_key_is_never_sent(self):
         for name, text in (("a.txt", "-----begin " + "private key-----\n" + "A" * 64 + "\n"),
                            ("b.txt", "A" * 64 + "\n-----end " + "rsa private key-----\n")):

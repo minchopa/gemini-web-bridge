@@ -502,7 +502,9 @@ def _resolve_memory_max_mb(value: int | None = None, environ=None) -> int:
 
 def _without_secrets(environ) -> dict:
     """The environment for a browser, which needs no keys: no GEMINI_API_KEY, AWS_SECRET_ACCESS_KEY..."""
-    return {name: value for name, value in environ.items() if not _SECRET_NAME_RE.search(name)}
+    return {name: value for name, value in environ.items()
+            if not _SECRET_ENV_RE.search(name)
+            and (name.lower().endswith("_proxy") or not _URL_CREDENTIALS_RE.search(value))}
 
 
 def _systemd_env(environ=None) -> dict:
@@ -2448,17 +2450,24 @@ _URL_TOKEN_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]{8,}
 _BEARER_HEADER_RE = re.compile(
     r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*\\*[\"']?Bearer\s+)([^\s\"',;\\]+)", re.ASCII)
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*)(\\*[\"'])?([^\s\"'\\][^\r\n]*)", re.ASCII)
+    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*)(\\*[\"'])?(?=[^\s\"'\\])", re.ASCII)
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)((?:Basic|Digest|Token|ApiKey|Api-Key|Key|Negotiate|NTLM|Hawk|OAuth|SSWS|GenieKey|AWS4-HMAC-SHA256|"
-    r"SharedKey(?:Lite)?|SharedAccessSignature)\s+)(.+)")
+    r"SharedKey(?:Lite)?|SharedAccessSignature)\s+)(?=\S)")
 _COOKIE_HEADER_RE = re.compile(
-    r"(?i)(\b(?:Set-)?Cookie2?\\*[\"']?\s*:\s*)(\\*[\"'])?([^\s=;,\"'(){}\\]+=[^\s=][^\r\n]*)", re.ASCII)
+    r"(?i)(\b(?:Set-)?Cookie2?\\*[\"']?\s*:\s*)(\\*[\"'])?(?=[^\s=;,\"'(){}\\]+=[^\s=])", re.ASCII)
+
+_LINE_RE = re.compile(r"[^\r\n]*")
+_WORD_RE = re.compile(r"[^ ]+")
+_QUOTE_BEFORE_RE = re.compile(r"(?:\\*[\"'])?\Z")
 
 # Names whose value is a secret. TOKEN(?!IZ): a tokenizer is not one.
 _SECRET_WORDS = (r"API[_-]?KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|TOKEN(?!IZ)|[_-](?:PASS|PWD)(?![A-Z])|"
                  r"(?:ACCESS|PRIVATE|AUTH|ENCRYPTION|SIGNING|ACCOUNT)[_-]?KEY|SESSION[_-]?COOKIE|AMZ-SIGNATURE")
-_SECRET_NAME_RE = re.compile(_SECRET_WORDS, re.IGNORECASE)
+# Variables a browser is not given: the names above, cookies and addresses that usually hold a password.
+_SECRET_ENV_RE = re.compile(
+    rf"{_SECRET_WORDS}|COOKIE|CREDENTIAL|CONNECTION_?STRING|(?:^|_)DSN$|"
+    r"(?:DATABASE|DB|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|MONGO(?:DB)?|REDIS|AMQP|RABBITMQ|BROKER)_?(?:URL|URI)", re.IGNORECASE)
 _NAME = rf"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:{_SECRET_WORDS}))[A-Za-z0-9_-]++"
 _NAME_END = r"\\*[\"'`]?\]?"  # {"name": ...}, {\"name\": ...}, environ["NAME"] = ...
 # A whole .env or .properties line, also as an added or removed line of a diff: the value runs to the
@@ -2478,9 +2487,10 @@ _QUOTED_SECRET_RE = re.compile(
 _YAML_LINE_RE = re.compile(
     rf"(?im)^([+-]?[ \t]*(?:-[ ]+)?[\"']?(?:[A-Z0-9_-]+\.)*{_NAME}[\"']?)([ \t]*:[ \t]+)"
     r"([^\s\"'][^\s]*)(?=[ \t]*(?:#.*)?\r?$)")
+# The lines under "name: |", blank ones included. Group 1 is the first column, which is the sign in a diff.
 _YAML_BLOCK_RE = re.compile(
-    rf"(?im)^([+ -]?)([ \t]*)((?:-[ ]+)?[\"']?{_NAME}[\"']?[ \t]*:[ \t]*[|>][+-]?\d?[ \t]*\r?\n)"
-    r"((?:[+ -]?\2[ \t]+\S[^\n]*(?:\n|\Z))+)")
+    rf"(?im)^([+ -])?([ \t]*)((?:-[ ]+)?[\"']?{_NAME}[\"']?[ \t]*:[ \t]*[|>][+-]?\d?[+-]?[ \t]*(?:#[^\n]*)?\r?\n)"
+    r"((?:(?:[+ -]?[ \t]*\r?\n)*(?(1)[+ -]|[+ -]?)\2[ \t]+\S[^\n]*(?:\n|\Z))+)")
 # The same inside a line. Without quotes it may be code, so only a value with a digit counts.
 _INLINE_SECRET_RE = re.compile(
     rf"(?i)({_NAME}{_NAME_END})([ \t]*:[ \t]*)((?:\[REDACTED:[^\]\s]*\]|[^\s\"'#;,(){{}}\[\]`\\])++)(?!\()")
@@ -2536,33 +2546,39 @@ def _mask_bearer_header(match) -> str | None:
     return f"{match.group(1)}{_redacted('BEARER_TOKEN')}"
 
 
-def _header_value(match) -> tuple[str, str, str]:
-    """(text before the value, value, text after it) of a header that may be inside a string."""
-    head, quote, value = match.group(1), match.group(2) or "", match.group(3)
-    before = match.string[match.start() - 1:match.start()]
-    end = quote or (before if before in ("'", '"') else "")
-    at = value.find(end) if end else -1
-    return (head + quote, value, "") if at < 0 else (head + quote, value[:at], value[at:])
+def _mask_headers(text: str, regex, kind: str, find_secret) -> tuple[str, int]:
+    """Mask the value of every such header, also several in one line of JSON.
+
+    A value in quotes, or in a header that is itself in quotes, ends at that quote. Any other value runs
+    to the end of the line."""
+    parts, done, pos, line_end = [], 0, 0, -1
+    while match := regex.search(text, pos):
+        start = match.end()
+        if line_end < start:
+            line_end = _LINE_RE.match(text, start).end()
+        quote = match.group(2) or _QUOTE_BEFORE_RE.search(text[max(0, match.start() - 8):match.start()]).group(0)
+        end = text.find(quote, start, line_end) if quote else -1
+        while end > 0 and text[end - 1] == "\\":  # an escaped quote inside the value
+            end = text.find(quote, end + 1, line_end)
+        start, pos, secret = find_secret(text, start, line_end if end < 0 else end)
+        if secret:
+            parts += [text[done:start], _redacted(kind)]
+            done = pos
+    return "".join([*parts, text[done:]]), len(parts) // 2
 
 
-def _mask_auth_header(match) -> str | None:
-    head, value, after = _header_value(match)
-    scheme = _AUTH_SCHEME_RE.fullmatch(value)
+def _auth_secret(text: str, start: int, end: int) -> tuple[int, int, bool]:
+    scheme = _AUTH_SCHEME_RE.match(text, start, end)
     if scheme:
-        head, value = head + scheme.group(1), scheme.group(2)
-        if len(value) < 4 or _is_masked(value):
-            return None
-    else:
-        value, space, rest = value.partition(" ")
-        after = space + rest + after
-        if not _is_secret_value(value) or not re.search(r"\d", value):
-            return None
-    return f"{head}{_redacted('AUTH_HEADER')}{after}"
+        start = scheme.end()
+        return start, end, end - start >= 4 and not _is_masked(text[start:end])
+    end = _WORD_RE.match(text, start, end).end()
+    word = text[start:end]
+    return start, end, _is_secret_value(word) and bool(re.search(r"\d", word))
 
 
-def _mask_cookie_header(match) -> str | None:
-    head, value, after = _header_value(match)
-    return f"{head}{_redacted('COOKIE')}{after}" if _is_secret_value(value) else None
+def _cookie_secret(text: str, start: int, end: int) -> tuple[int, int, bool]:
+    return start, end, _is_secret_value(text[start:end])
 
 
 def _key_body_length(lines) -> int:
@@ -2667,7 +2683,8 @@ def _mask_yaml_block(match) -> str | None:
     if not _is_secret_value(match.group(4).strip()):
         return None
     end = "\n" if match.group(4).endswith("\n") else ""
-    return f"{match.group(1)}{match.group(2)}{match.group(3)}{match.group(1)}{match.group(2)}  {_redacted('ENV_SECRET')}{end}"
+    indent = (match.group(1) or "") + match.group(2)
+    return f"{indent}{match.group(3)}{indent}  {_redacted('ENV_SECRET')}{end}"
 
 
 def _mask_with_callback(text: str, regex, callback) -> tuple[str, int]:
@@ -2685,9 +2702,6 @@ def _mask_with_callback(text: str, regex, callback) -> tuple[str, int]:
 
 
 _SECRET_RULES = (
-    ("BEARER_TOKEN", _BEARER_HEADER_RE, _mask_bearer_header),
-    ("AUTH_HEADER", _AUTH_HEADER_RE, _mask_auth_header),
-    ("COOKIE", _COOKIE_HEADER_RE, _mask_cookie_header),
     ("ENV_SECRET", _YAML_BLOCK_RE, _mask_yaml_block),
     ("ENV_SECRET", _ENV_LINE_RE, _mask_env_assignment),
     ("ENV_SECRET", _QUOTED_SECRET_RE, _mask_quoted_secret),
@@ -2721,6 +2735,13 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
 
     for kind, regex in _SECRET_PATTERNS:
         masked, count = regex.subn(_redacted(kind), masked)
+        note(kind, count)
+
+    masked, count = _mask_with_callback(masked, _BEARER_HEADER_RE, _mask_bearer_header)
+    note("BEARER_TOKEN", count)
+    for kind, regex, find_secret in (("AUTH_HEADER", _AUTH_HEADER_RE, _auth_secret),
+                                     ("COOKIE", _COOKIE_HEADER_RE, _cookie_secret)):
+        masked, count = _mask_headers(masked, regex, kind, find_secret)
         note(kind, count)
 
     for kind, regex, callback in _SECRET_RULES:

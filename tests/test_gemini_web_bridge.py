@@ -1829,11 +1829,47 @@ class TestSecretShield(BridgeTestCase):
             before = old_assign.sub(r"\1\2", old_pem.sub("", text)).count("abcd1234efgh")
             self.assertLessEqual(masked.count("abcd1234efgh"), before, repr(text))
 
+    def test_every_header_in_one_line_of_json_is_masked(self):
+        one, two = "dXNlcjpvbmUx" + "MjM0NTY=", "dXNlcjp0d28y" + "MzQ1Njc="
+        for name, first, second in (("Authorization", f"Basic {one}", f"Basic {two}"),
+                                    ("Cookie", f"sid={one}", f"sid={two}"),
+                                    ("Set-Cookie", f'a="x"; sid={one}', f"sid={two}"),
+                                    ("Authorization", f'Digest username="u", response="{one}"', f"Basic {two}"),
+                                    ("Authorization", f"Bearer {one}", f"Basic {two}"),
+                                    ("Authorization", "none", f"Basic {two}")):
+            line = json.dumps([{"headers": {name: first}, "id": 1}, {"headers": {name: second}, "id": 2}])
+            for text in (line, json.dumps(line), "+" + line, f"-H '{name}: {first}' -H '{name}: {second}' /end",
+                         json.dumps([f"{name}: {first}", f"{name}: {second}"])):
+                with self.subTest(text=text):
+                    masked = g.mask_secrets(text)[0]
+                    self.assertNotIn(one, masked)
+                    self.assertNotIn(two, masked)
+                    self.assertEqual(g.mask_secrets(masked)[0], masked)
+            self.assertEqual([item["id"] for item in json.loads(g.mask_secrets(line)[0])], [1, 2])
+        mixed = f'[{{Authorization: auth}}, {{"Authorization": "Basic {two}"}}]'
+        self.assertNotIn(two, g.mask_secrets(mixed)[0])
+
+    def test_yaml_block_with_blank_lines_is_masked_whole(self):
+        for sign in ("", "+", " ", "-"):
+            for mark in ("|", ">", "|-", ">2-", "|  # note"):
+                for blank in ("", "  ", "\t"):
+                    for eol in ("\n", "\r\n"):
+                        lines = ["db:", f"  password: {mark}", blank, "    first-line", blank, blank,
+                                 "    second-line", "      third-line", blank, "  user: bob", ""]
+                        text = eol.join(sign + line for line in lines)
+                        with self.subTest(text=text):
+                            masked = g.mask_secrets(text)[0]
+                            for word in ("first", "second", "third"):
+                                self.assertNotIn(word, masked)
+                            self.assertIn("user: bob", masked)
+
     def test_hostile_inputs_do_not_stall_masking(self):
         begin = "-----BEGIN " + "PRIVATE KEY-----"
         hostile = ("SECRET" * 8000, "SECRET-" * 8000, begin * 5000, (begin + "\n") * 5000, "-" * 50000,
                    "-----BEGIN " + " " * 30000, 'token="' + "\\" * 50000, "token: " * 20000, "Authorization: " * 10000,
-                   'Cookie: a=b"' * 10000, "secret: |\n" + "  a\n" * 20000, "https://" + "a" * 50000)
+                   'Cookie: a=b"' * 10000, '{"Cookie": "a=b"}, ' * 20000, '"Authorization": "x", ' * 20000,
+                   '"Cookie": "a=' + '\\"' * 50000, "password: |\n" + "\n" * 50000, "password: |\n" * 20000,
+                   "secret: |\n" + "  a\n" * 20000, "https://" + "a" * 50000)
         for text in hostile:
             started = time.monotonic()
             masked = g.mask_secrets(text)[0]
@@ -1997,8 +2033,10 @@ class TestSendOnlyOnce(BridgeTestCase):
 
 
 class TestBrowserSurroundings(BridgeTestCase):
-    KEYS = {"GEMINI_API_KEY": "a", "AWS_SECRET_ACCESS_KEY": "b", "GITHUB_TOKEN": "c", "DB_PASS": "d"}
-    KEPT = {"PATH": "/bin", "HOME": "/h", "XAUTHORITY": "/x", "DISPLAY": ":0", "HTTPS_PROXY": "http://p:1",
+    KEYS = {"GEMINI_API_KEY": "a", "AWS_SECRET_ACCESS_KEY": "b", "GITHUB_TOKEN": "c", "DB_PASS": "d",
+            "DATABASE_URL": "e", "COOKIE": "f", "SESSION_COOKIES": "g", "REDIS_URL": "h", "SENTRY_DSN": "i",
+            "GOOGLE_APPLICATION_CREDENTIALS": "j", "SERVICE_ADDRESS": "amqp://user:" + "pw@host/"}
+    KEPT = {"PATH": "/bin", "HOME": "/h", "XAUTHORITY": "/x", "DISPLAY": ":0", "HTTPS_PROXY": "http://u:p@p:1",
             "GEMINI_BRIDGE_HOME": "/g", "DBUS_SESSION_BUS_ADDRESS": "unix:", "SSH_AUTH_SOCK": "/s"}
 
     def test_browsers_do_not_get_keys(self):
