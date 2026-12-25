@@ -2,9 +2,9 @@
 
 A CLI and MCP server that gets a second code review from Gemini before you commit. Use it to have another vendor's model check what a coding agent such as Claude Code wrote. [한국어](README.md)
 
-- **Masks before sending.** API keys, tokens and `.env` values become `[REDACTED]`; credential files are left out. `--dry-run` prints exactly what would be sent.
-- **Nothing is dropped silently.** Every excluded file is listed, an oversized diff is an error, and a cut-off answer is marked as such.
-- **No double sends.** An identical request within 60 seconds returns the earlier answer, and a request that may have been answered is not resent automatically.
+- Masks before sending. API keys, tokens and `.env` values become `[REDACTED]`; credential files are left out. `--dry-run` prints exactly what would be sent.
+- Nothing is dropped silently. Every excluded file is listed, an oversized diff is an error, and a cut-off answer is marked as such.
+- No double sends. An identical request within 60 seconds returns the earlier answer, and a request that may have been answered is not resent automatically.
 
 ## Quick start
 
@@ -37,14 +37,14 @@ The tools are `review_diff` and `ask_gemini`. An agent cannot send files from ou
 
 The default, `auto`, automates a logged-in Chromium: AI Studio first, then Gemini web if that gives no answer. `aistudio` and `web` use only one of them.
 
-> **Browser automation may break Google's terms.** The [Google Terms of Service](https://policies.google.com/terms) prohibit automated access that violates machine-readable instructions such as robots.txt, and [gemini.google.com/robots.txt](https://gemini.google.com/robots.txt) disallows `/app/` (checked 2026-12-25). Your account could be restricted. Use it only with your own account and only if you accept that risk, and do not rotate accounts to get around usage limits.
+> Browser automation may break Google's terms. The [Google Terms of Service](https://policies.google.com/terms) prohibit automated access that violates machine-readable instructions such as robots.txt, and [gemini.google.com/robots.txt](https://gemini.google.com/robots.txt) disallows `/app/` (checked 2026-12-25). Your account could be restricted. Use it only with your own account and only if you accept that risk, and do not rotate accounts to get around usage limits.
 
 To use the official Gemini API instead, set `GEMINI_API_KEY` and pass `--source api`, or set `GEMINI_BRIDGE_SOURCE=api` for `review-diff` and `mcp`. It needs no browser and also works on macOS. A key is never used unless you choose the API, and neither backend falls back to the other. Details are in the [reference](docs/REFERENCE.md) (Korean).
 
 ## Your data
 
 - The masked diff or prompt goes to Google. There is no other server and no telemetry.
-- **Google may use what you send through AI Studio or the free API tier to improve its products** ([terms](https://ai.google.dev/gemini-api/terms), [pricing](https://ai.google.dev/gemini-api/docs/pricing)). The default, `auto`, uses AI Studio. For private code, use a paid key with `--source api`.
+- Google may use what you send through AI Studio or the free API tier to improve its products ([terms](https://ai.google.dev/gemini-api/terms), [pricing](https://ai.google.dev/gemini-api/docs/pricing)). The default, `auto`, uses AI Studio. For private code, use a paid key with `--source api`.
 - Masking is a safety net. It finds known key formats and `NAME=value` pairs, and misses plain passwords in JSON or YAML and personal data.
 - A local log keeps a hash of each prompt, not its text. Recent answers are cached to prevent double sends.
 

@@ -55,10 +55,26 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 - 결과 JSON의 `temporary_chat`이 실제 사용 여부, `temporary_chat_fallback_reason`이 일반채팅으로 바꾼 사유입니다.
 - Deep Research는 임시채팅 도구 메뉴에 없으므로 자동으로 일반 새 채팅에서 실행됩니다(`deep_research_unavailable_in_temporary_chat`).
-- 이미지 생성은 보내기 전에 도구 메뉴에서 이미지 만들기를 확인하고, 없으면 일반 새 채팅으로 바꿉니다.
+- 이미지 생성은 도구 메뉴의 이미지 만들기를 켜고 보냅니다. 임시채팅에서 켤 수 없으면 일반 새 채팅으로 바꿔 다시 켭니다(`image_tool_unavailable_in_temporary_chat`).
 - 임시채팅에는 `/app/<id>` 주소가 없어서 `conversation_url`은 `null`, `conversation_fetchable`은 `false`입니다. 나중에 `fetch`로 다시 받아야 하는 긴 작업은 `--no-temp-chat`을 쓰세요.
 - Google 안내에 따르면 임시채팅도 Google 쪽에 약 2개월 보관됩니다.
 - AI Studio는 저장하지 않으면 기록이 남지 않으므로 이 동작과 무관합니다.
+
+### 이미지 도구와 옵션
+
+`image`와 `review --save-images`는 공홈의 `+`(업로드 및 도구) → 이미지 만들기를 켜고, 입력창에 이미지 칩이 보이는 것을 확인한 뒤에만 보냅니다. 한국어와 영어 화면을 지원합니다.
+
+| 옵션 | 값 | 공홈 이름 |
+| --- | --- | --- |
+| `--aspect-ratio` | `1:1`, `9:16`, `3:4`, `4:3`, `16:9` | 가로세로 비율 |
+| `--image-format` | `image`, `gif` | 형식 |
+| `--resolution` | `1k`, `2k` | 해상도 |
+
+- 생략한 옵션은 건드리지 않으므로 공홈 기본값을 씁니다.
+- 공홈은 GIF를 고르면 해상도와 일부 비율(2026-12-25 기준 `1:1` 포함)을 막습니다. 이런 조합은 보내지 않고 오류로 끝냅니다.
+- 전송 직전에 도구와 옵션을 화면에서 다시 읽습니다. 결과의 `image_tool_active`와 `image_options`가 그 값이며, `null`은 공홈 기본값입니다.
+- 도구를 켜지 못하면 `image_tool_unavailable`(`reason`에 이유), 옵션을 고르지 못하면 `image_option_unavailable`(`image_option`에 옵션 이름, 알 수 있으면 `available`에 지금 고를 수 있는 값)로 끝냅니다. 둘 다 전송 전이라 `--fallback-profiles`가 있으면 다음 프로필로 넘어갑니다.
+- 이미지를 저장하지 않는 호출에 옵션을 주면 `invalid_image_option`입니다.
 
 ### Secret Shield
 
@@ -190,6 +206,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 
 # 이미지 생성 후 저장
 ./gemini-web-bridge image "흰 배경의 파란 원 아이콘" --out-dir ./out
+./gemini-web-bridge image "해 질 녘 바다" --out-dir ./out --aspect-ratio 16:9 --resolution 2k
 
 # 프로필 목록, 상태, 전송 없는 자가 진단, 저장된 대화 다시 받기
 ./gemini-web-bridge profiles
@@ -213,6 +230,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `used_profile`, `profile_fallback_triggered` | 실제 쓴 계정 프로필 |
 | `selected_model`, `model_fallback`, `thinking_level`, `requested_thinking_level` | 실제 고른 모델과 사고 수준, `auto`가 수준을 낮췄으면 원래 요청한 수준 |
 | `temporary_chat`, `temporary_chat_fallback_reason` | 공홈 임시채팅 사용 여부와 사유 |
+| `image_tool_active`, `image_options` | 이미지 요청에서 전송 직전에 확인한 이미지 도구 상태와 선택된 옵션(`null`은 공홈 기본값) |
 | `conversation_url`, `conversation_fetchable` | 대화 주소(임시채팅이면 `null`) |
 | `usage`, `finish_reason`, `http_status` | `--source api`의 토큰 수, 생성이 끝난 이유, 실패한 HTTP 상태 코드 |
 | `diff` | `review-diff`가 보낸 파일(`files`), 뺀 파일과 이유(`excluded`), 리뷰하지 않은 새 파일(`untracked_not_reviewed`) |
@@ -223,7 +241,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `attachments` | 올린 첨부의 이름, 크기, SHA-256(가린 뒤 기준) |
 | `browser_memory_limit`, `browser_memory_max_mb` | 메모리 상한 적용 여부(`applied`, `disabled`, `unavailable`, `not_applied`)와 값 |
 | `send_unclear` | 전송 버튼이 눌렸는지 알 수 없음. 보냈을 수 있으므로 다른 백엔드나 프로필로 다시 보내지 않음 |
-| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `aistudio_rate_limited`(AI Studio 사용 한도 초과, `auto`면 공홈으로 넘어감), `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `attachment_*` 등)와 세부 원인 |
+| `error`, `reason`, `detail` | 실패 사유(`logged_out`, `busy`, `paid_api_key_selected`, `aistudio_rate_limited`(AI Studio 사용 한도 초과, `auto`면 공홈으로 넘어감), `timeout`, `empty_reply`(생각만 하고 본문 없이 생성이 끝난 경우 포함), `reply_stopped`(공홈이 답을 중간에 멈췄다고 표시함, 쓰다 만 글은 `partial_reply`), `input_mismatch`(입력창이 원문과 달라 보내지 않음), `browser_start_failed`, `dedupe_cache_unverified`, `browser_memory_limit`, `browser_crashed`, `interrupted`, `image_tool_unavailable`, `image_option_unavailable`, `attachment_*` 등)와 세부 원인 |
 
 ### 종료 코드
 

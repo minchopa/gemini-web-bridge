@@ -2,6 +2,13 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - 이미지 도구
+
+- `image`와 `review --save-images`가 공홈의 이미지 만들기 도구를 실제로 켜고 보냅니다. 전에는 메뉴에 있는지만 보고 일반 채팅으로 보내, 이미지를 만들지는 Gemini의 판단에 달려 있었습니다. 도구를 켜지 못하면 보내지 않고 `image_tool_unavailable`로 끝냅니다.
+- `--aspect-ratio`, `--image-format`, `--resolution`을 추가했습니다. 생략하면 공홈 기본값입니다. 고를 수 없거나 다른 선택 때문에 풀린 옵션이 있으면 보내지 않고 `image_option_unavailable`로 끝냅니다.
+- GIF가 정지 PNG로 저장되던 문제를 고쳤습니다. `--image-format gif`인데 GIF로 저장하지 못하면 `image_save_failed`로 알립니다.
+- 결과에 `image_tool_active`와 `image_options`를 추가했습니다.
+
 ## 1.2.0 - 2026-12-25
 
 아래의 "Unreleased" 항목도 모두 이 버전에 들어 있습니다.

@@ -2394,6 +2394,201 @@ class TestProductionHardening(BridgeTestCase):
 
 
 
+class FakeImageMode:
+    """The tools menu and the option chips of Gemini web, as seen on 2026-12-25."""
+
+    CHIPS = {"format": {"이미지": "image", "GIF": "gif"},
+             "aspect_ratio": {r: r for r in ("1:1", "9:16", "3:4", "4:3", "16:9")},
+             "resolution": {"1K": "1k", "2K": "2k"}}
+
+    def __init__(self, click="clicked", activates=True, chips=None, accepts=True, tools=True):
+        self.click, self.activates, self.accepts, self.tools = click, activates, accepts, tools
+        self.chips = self.CHIPS if chips is None else chips
+        self.active = False
+        self.chosen = {}
+        self.clicks = 0
+        self.picked = []
+
+    def _click(self):
+        answer = self.click() if callable(self.click) else self.click
+        if answer == "clicked":
+            self.clicks += 1
+            self.active = self.activates
+        return answer
+
+    def _disabled(self, name):
+        return name == "resolution" and self.chosen.get("format") == "GIF"
+
+    def _pick(self, name, value):
+        items = self.chips[name]
+        label = next((text for text, key in items.items() if key == value), None)
+        if label is None:
+            return {"result": "missing", "available": list(items)}
+        self.picked.append(name)
+        if self.accepts:
+            self.chosen[name] = label
+            if label == "GIF":
+                self.chosen.pop("resolution", None)
+        return {"result": "clicked", "available": list(items)}
+
+    def state(self):
+        return {"active": self.active, "options": {
+            name: {"value": self.chosen.get(name), "disabled": self._disabled(name)}
+            for name in self.chips} if self.active else {}}
+
+    def replies(self):
+        out = {g.KEEP_BLOBS_JS: True, g.DEEP_RESEARCH_TOOLS_OPEN_JS: self.tools, g.DEEP_RESEARCH_MORE_TOOLS_JS: False,
+               g.IMAGE_TOOL_CLICK_JS: self._click, g.IMAGE_MODE_STATE_JS: self.state}
+        for name, values in g.IMAGE_OPTION_VALUES.items():
+            out[g.image_option_open_js(name)] = lambda n=name: self.active and n in self.chips and not self._disabled(n)
+            for value in values:
+                out[g.image_option_pick_js(name, value)] = lambda n=name, v=value: self._pick(n, v)
+        return out
+
+
+class TestImageTool(BridgeTestCase):
+    """Create image is really on, with the options asked for, before anything is sent."""
+
+    def run_image(self, mode, options=None, replies=None, images=(), **kw):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            base = {g.MODEL_OPEN_JS: True, g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+                    g.model_click_js(0): True, g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: True,
+                    g.TEMP_CHAT_STATE_JS: {"found": False}, **mode.replies(), **(replies or {})}
+            sent = fresh_state(turns=1, user_turns=1, user_texts=["review this"], stop_visible=True)
+            final = fresh_state(turns=2, user_turns=1, user_texts=["review this"], response_count=1,
+                                last_response="그릴 수 없습니다", images=list(images))
+            result, cdp, *_ = flow.run_flow([fresh_state(), sent, final], replies=base,
+                                            save_images=tempfile.mkdtemp(), image_options=options, **kw)
+            return result, cdp
+        finally:
+            flow.tearDown()
+
+    def assertNotSent(self, result, cdp):
+        self.assertFalse(result["ok"], result)
+        self.assertNotIn("sent", result)
+        self.assertNotIn(g.CLICK_SEND_JS, cdp.js_exprs)
+
+    def test_tool_and_options_are_on_before_sending(self):
+        mode = FakeImageMode()
+        wanted = {"resolution": "2k", "aspect_ratio": "16:9", "format": "image"}
+        result, cdp = self.run_image(mode, wanted)
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["image_tool_active"], True)
+        self.assertEqual(result["image_options"], wanted)
+        self.assertEqual(mode.picked, ["format", "aspect_ratio", "resolution"])
+        self.assertEqual(mode.clicks, 1)
+        order = cdp.js_exprs
+        self.assertLess(order.index(g.IMAGE_TOOL_CLICK_JS), order.index(g.CLICK_SEND_JS))
+        self.assertEqual(result["error"] if "error" in result else result["image_error"], "no_images_found")
+
+    def test_a_still_image_is_not_a_gif(self):
+        shown = {"index": 0, "source_kind": "blob", "loaded": True, "width": 640, "height": 360, "mime": ""}
+        for data, ok in ((TestImageSaving.PNG_BYTES, False), (b"GIF89a" + bytes(64), True)):
+            with self.subTest(ok=ok):
+                fetched = {"ok": True, "size": len(data), "b64": base64.b64encode(data).decode("ascii")}
+                result, cdp = self.run_image(FakeImageMode(), {"format": "gif"}, images=[shown],
+                                             replies={g._image_fetch_js(0): fetched})
+                self.assertIs(result["ok"], ok, result)
+                self.assertEqual(result["images_saved"], 1)
+                self.assertEqual(result.get("error"), None if ok else "image_save_failed")
+                self.assertLess(cdp.js_exprs.index(g.KEEP_BLOBS_JS), cdp.js_exprs.index(g.CLICK_SEND_JS))
+
+    def test_no_options_leaves_the_site_defaults(self):
+        mode = FakeImageMode()
+        result, _ = self.run_image(mode)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(mode.picked, [])
+        self.assertEqual(result["image_options"], {"format": None, "aspect_ratio": None, "resolution": None})
+
+    def test_a_tool_that_cannot_be_turned_on_sends_nothing(self):
+        for mode, reason in ((FakeImageMode(tools=False), "tools_menu_missing"),
+                             (FakeImageMode(click=""), "image_tool_missing"),
+                             (FakeImageMode(click="disabled"), "image_tool_disabled"),
+                             (FakeImageMode(activates=False), "image_tool_not_activated")):
+            with self.subTest(reason=reason):
+                result, cdp = self.run_image(mode)
+                self.assertNotSent(result, cdp)
+                self.assertEqual((result["error"], result["reason"]), ("image_tool_unavailable", reason))
+                self.assertIs(result["image_tool_active"], False)
+
+    def test_tool_in_the_more_tools_submenu(self):
+        opened = []
+        mode = FakeImageMode(click=lambda: "clicked" if opened else "")
+        result, _ = self.run_image(mode, replies={g.DEEP_RESEARCH_MORE_TOOLS_JS: lambda: opened.append(1) or True})
+        self.assertTrue(result["ok"], result)
+        self.assertIs(result["image_tool_active"], True)
+
+    def test_options_the_page_does_not_offer_send_nothing(self):
+        cases = ((FakeImageMode(chips={}), {"aspect_ratio": "1:1"}, None),
+                 (FakeImageMode(chips={"aspect_ratio": {"1:1": "1:1"}}), {"aspect_ratio": "16:9"}, ["1:1"]),
+                 (FakeImageMode(accepts=False), {"aspect_ratio": "16:9"}, None),
+                 (FakeImageMode(), {"format": "gif", "resolution": "2k"}, None))
+        for mode, wanted, available in cases:
+            with self.subTest(wanted=wanted):
+                result, cdp = self.run_image(mode, wanted)
+                self.assertNotSent(result, cdp)
+                self.assertEqual(result["error"], "image_option_unavailable")
+                self.assertEqual(result.get("available"), available)
+
+    def test_a_choice_undone_by_the_page_sends_nothing(self):
+        mode = FakeImageMode()
+
+        def pick_ratio():
+            mode.chosen.pop("format", None)
+            return mode._pick("aspect_ratio", "1:1")
+        result, cdp = self.run_image(mode, {"format": "gif", "aspect_ratio": "1:1"},
+                                     replies={g.image_option_pick_js("aspect_ratio", "1:1"): pick_ratio})
+        self.assertNotSent(result, cdp)
+        self.assertEqual((result["error"], result["image_option"]), ("image_option_unavailable", "format"))
+
+    def test_a_tool_that_goes_off_again_sends_nothing(self):
+        mode = FakeImageMode()
+
+        def pick_ratio():
+            answer = mode._pick("aspect_ratio", "1:1")
+            mode.active = False
+            return answer
+        states = []
+
+        def state():
+            states.append(1)
+            answer = mode.state()
+            return answer if mode.active else {"active": False, "options": {"aspect_ratio": {"value": "1:1"}}}
+        result, cdp = self.run_image(mode, {"aspect_ratio": "1:1"}, replies={
+            g.image_option_pick_js("aspect_ratio", "1:1"): pick_ratio, g.IMAGE_MODE_STATE_JS: state})
+        self.assertNotSent(result, cdp)
+        self.assertEqual((result["error"], result["reason"]), ("image_tool_unavailable", "image_tool_turned_off"))
+        self.assertIs(result["image_tool_active"], False)
+
+    def test_bad_options_never_start_a_browser(self):
+        _, profile = make_profile()
+        with mock.patch.object(g, "_launch_headless", side_effect=AssertionError("launched")):
+            for kw in ({"image_options": {"aspect_ratio": "2:1"}, "save_images": tempfile.mkdtemp()},
+                       {"image_options": {"style": "x"}, "save_images": tempfile.mkdtemp()},
+                       {"image_options": {"aspect_ratio": "1:1"}}):
+                result = asyncio.run(g.run_review("draw", profile_dir=profile, source="web", **kw))
+                self.assertEqual(result["error"], "invalid_image_option", result)
+
+    def test_cli_options(self):
+        seen = []
+
+        async def fake_review(prompt, **kwargs):
+            seen.append(kwargs)
+            return {"ok": True}
+        flags = ["--aspect-ratio", "9:16", "--image-format", "GIF", "--resolution", "2K"]
+        with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
+            g.main(["image", "x", "--out-dir", "out", *flags])
+            g.main(["review", "x", "--save-images", "out", "--resolution", "1k"])
+            g.main(["image", "x", "--out-dir", "out"])
+        self.assertEqual(seen[0]["image_options"], {"format": "gif", "aspect_ratio": "9:16", "resolution": "2k"})
+        self.assertEqual(seen[1]["image_options"], {"resolution": "1k"})
+        self.assertNotIn("image_options", seen[2])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            g.build_parser().parse_args(["image", "x", "--out-dir", "out", "--aspect-ratio", "2:1"])
+
+
 class TestImageSaving(BridgeTestCase):
     PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 
@@ -2458,6 +2653,7 @@ class TestImageSaving(BridgeTestCase):
             g.FOCUS_INPUT_JS: True,
             g._image_fetch_js(0): {"ok": True, "mime": "image/png",
                                    "size": len(self.PNG_BYTES), "b64": b64},
+            **FakeImageMode().replies(),
         }
         proc = FakeProc()
         cdp = FakeCdp(states=[initial, sent, stream, final], replies=replies)
@@ -2493,6 +2689,8 @@ class TestImageSaving(BridgeTestCase):
                 source="aistudio", save_images=out_dir, require_images=True))
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["source"], "web")
+        self.assertIs(result["image_tool_active"], True)
+        self.assertEqual(result["image_options"], {"format": None, "aspect_ratio": None, "resolution": None})
         self.assertEqual(result["images_found"], 1)
         self.assertEqual(result["images_saved"], 1)
         saved = result["saved_images"][0]
@@ -2581,6 +2779,7 @@ class TestTemporaryChat(BridgeTestCase):
             flow.tearDown()
 
     def _branch_replies(self, box, toggles_off=True, image_tool=True, dr_in_temp=False):
+        self.image_mode = FakeImageMode(click=lambda: "clicked" if image_tool or not box["active"] else "")
         def toggle():
             if box["active"] and not toggles_off:
                 return True
@@ -2598,10 +2797,10 @@ class TestTemporaryChat(BridgeTestCase):
             g.FOCUS_INPUT_JS: False,  # stop right after tool/temp-chat decisions
             g.TEMP_CHAT_STATE_JS: lambda: {"found": True, "active": box["active"]},
             g.TEMP_CHAT_TOGGLE_JS: toggle,
+            **self.image_mode.replies(),
             g.DEEP_RESEARCH_TOOLS_OPEN_JS: True,
             g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
             g.DEEP_RESEARCH_SELECT_JS: dr_select,
-            g.IMAGE_TOOL_PRESENT_JS: image_tool,
         }
 
     def _run_branch(self, replies, **kw):
@@ -2641,6 +2840,8 @@ class TestTemporaryChat(BridgeTestCase):
         self.assertFalse(result["temporary_chat"])
         self.assertEqual(result["temporary_chat_fallback_reason"],
                          "image_tool_unavailable_in_temporary_chat")
+        self.assertIs(result["image_tool_active"], True)  # turned on in the normal chat
+        self.assertEqual(self.image_mode.clicks, 1)
 
     def test_image_tool_present_stays_temporary(self):
         box = {"active": False}
@@ -2649,6 +2850,7 @@ class TestTemporaryChat(BridgeTestCase):
                                      save_images=str(out))
         self.assertTrue(result["temporary_chat"], result)
         self.assertNotIn("temporary_chat_fallback_reason", result)
+        self.assertIs(result["image_tool_active"], True)
 
     def test_image_tool_missing_exit_failed(self):
         box = {"active": False}
@@ -4561,11 +4763,15 @@ const build = (n, parent) => {
   Object.defineProperty(el, 'textContent', {get: () => el.childNodes.map(c => c.textContent).join('')});
   Object.defineProperty(el, 'innerText', {get: () => el.textContent});
   el.querySelectorAll = sel => all(el, sel);
+  el.click = () => { (globalThis.clicked ??= []).push(el.textContent || el.getAttribute('aria-label')); };
   return el;
 };
-const all = (el, sel) => el.childNodes.flatMap(c => c.nodeType !== 1 ? []
-  : [...((sel[0] === '.' ? c.classList.contains(sel.slice(1)) : c.tagName === sel.toUpperCase()) ? [c] : []),
-     ...all(c, sel)]);
+const matches = (el, sel) => {
+  if (sel[0] === '.') return el.classList.contains(sel.slice(1));
+  const [, tag, attr, value] = /^([\w-]*)(?:\[([\w-]+)="(.*)"\])?$/.exec(sel);
+  return (!tag || el.tagName === tag.toUpperCase()) && (!attr || el.getAttribute(attr) === value);
+};
+const all = (el, sel) => el.childNodes.flatMap(c => c.nodeType !== 1 ? [] : [...(matches(c, sel) ? [c] : []), ...all(c, sel)]);
 globalThis.getComputedStyle = () => ({visibility: 'visible', display: 'block', opacity: '1'});
 """
 
@@ -4582,6 +4788,73 @@ class TestPageScripts(BridgeTestCase):
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_the_image_item_of_the_tools_menu(self):
+        def item(name, attrs='aria-checked="false"', role="menuitemcheckbox"):
+            return f'<gem-menu-item role="{role}" {attrs}>{name}</gem-menu-item>'
+        cases = [(item("Google 검색") + item("이미지 만들기"), "clicked", ["이미지 만들기"]),
+                 (item("Create image"), "clicked", ["Create image"]),
+                 (item("이미지"), "clicked", ["이미지"]),
+                 (item("Images", role="menuitem"), "clicked", ["Images"]),
+                 (item("이미지 만들기", 'aria-checked="true"'), "checked", []),
+                 (item("이미지 만들기", 'aria-disabled="true"'), "disabled", []),
+                 (item("이미지 만들기", 'hidden="1"'), "", []),
+                 (item("동영상 만들기") + item("이미지 및 파일 업로드", role="menuitem"), "", [])]
+        for html, expected, clicked in cases:
+            with self.subTest(html=html):
+                self.assertEqual(self.node(html, f"[{g.IMAGE_TOOL_CLICK_JS}, globalThis.clicked ?? []]"),
+                                 [expected, clicked])
+
+    def test_the_image_chip_and_the_options_under_the_box(self):
+        def chip(label="", text="", extra=""):
+            name = f'aria-label="{label}"' if label else ""
+            return f'<button aria-haspopup="menu" {name} {extra}>{text}</button>'
+        ko = ('<button aria-label="이미지 선택 해제">이미지</button>' + chip("업로드 및 도구")
+              + chip("가로세로 비율, 16:9") + chip("형식, GIF", "GIF") + chip("해상도", extra='aria-disabled="true"'))
+        en = '<button aria-label="Deselect Images">Images</button>' + chip("Aspect ratio") + chip(text="Format") + chip("Resolution, 2K")
+        self.assertEqual(self.node(ko, g.IMAGE_MODE_STATE_JS), {"active": True, "options": {
+            "format": {"value": "GIF", "disabled": False}, "aspect_ratio": {"value": "16:9", "disabled": False},
+            "resolution": {"value": None, "disabled": True}}})
+        self.assertEqual(self.node(en, g.IMAGE_MODE_STATE_JS), {"active": True, "options": {
+            "format": {"value": None, "disabled": False}, "aspect_ratio": {"value": None, "disabled": False},
+            "resolution": {"value": "2K", "disabled": False}}})
+        for other in ('<button aria-label="Canvas 선택 해제"></button>', '<button aria-label="Deselect Canvas"></button>',
+                      '<button aria-label="이미지 삭제"></button>', '<button hidden="1" aria-label="Deselect Images"></button>'):
+            with self.subTest(other=other):
+                self.assertIs(self.node(other, g.IMAGE_MODE_STATE_JS)["active"], False)
+        self.assertEqual(self.node(ko, f'[{g.image_option_open_js("resolution")}, globalThis.clicked ?? []]'), [False, []])
+        self.assertIs(self.node(ko, g.image_option_open_js("aspect_ratio")), True)
+
+    def test_a_gif_is_read_from_the_kept_blob(self):
+        script = ("globalThis.window = globalThis; const root = {src: ''};"
+                  "globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };"
+                  f"{g.KEEP_BLOBS_JS}; {g.KEEP_BLOBS_JS};"
+                  "const run = async (bytes) => { const src = URL.createObjectURL(new Blob([bytes]));"
+                  "  const img = {src, className: '', naturalWidth: 640, naturalHeight: 360, complete: true, closest: () => null};"
+                  "  globalThis.document = {querySelectorAll: () => [{querySelectorAll: () => [img]}],"
+                  "    createElement: () => ({getContext: () => null})};"
+                  f"  return await {g._image_fetch_js(0)}; }};"
+                  "(async () => console.log(JSON.stringify([await run('GIF89a-frames'), await run('other')])))();")
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        gif, other = json.loads(out.stdout)
+        self.assertEqual((gif["method"], base64.b64decode(gif["b64"])), ("kept", b"GIF89a-frames"))
+        self.assertEqual(other, {"ok": False, "error": "canvas_unavailable"})
+
+    def test_an_option_is_picked_from_its_own_menu(self):
+        def menu(name, *items):
+            return f'<div role="menu" aria-label="{name}">' + "".join(
+                f'<input-companion-item role="menuitemradio" aria-label="{i}">{i}</input-companion-item>' for i in items) + "</div>"
+        html = menu("형식", "이미지", "GIF") + menu("Aspect ratio", "1:1", "16:9")
+
+        def pick(name, value):
+            return self.node(html, f"[{g.image_option_pick_js(name, value)}, globalThis.clicked ?? []]")
+        self.assertEqual(pick("format", "image"), [{"result": "clicked", "available": ["이미지", "GIF"]}, ["이미지"]])
+        self.assertEqual(pick("aspect_ratio", "16:9"), [{"result": "clicked", "available": ["1:1", "16:9"]}, ["16:9"]])
+        self.assertEqual(pick("aspect_ratio", "4:3"), [{"result": "missing", "available": ["1:1", "16:9"]}, []])
+        self.assertEqual(pick("resolution", "2k"), [None, []])
+        html = html.replace('aria-label="1:1"', 'aria-label="1:1" aria-disabled="true"')  # as after choosing GIF
+        self.assertEqual(pick("aspect_ratio", "1:1"), [{"result": "disabled", "available": ["16:9"]}, []])
 
     FOOTER = ('<div class="actions-container"><button>edit</button></div>'
               '<span class="turn-action-strip-feedback"><button>thumb_up</button></span>'

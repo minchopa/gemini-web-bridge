@@ -1954,18 +1954,96 @@ TEMP_CHAT_TOGGLE_JS = "(() => {" + JS_HELPERS + r"""
   return false;
 })()""" % (TEMP_CHAT_LABEL_RE,)
 
-IMAGE_TOOL_PRESENT_JS = "(() => {" + JS_HELPERS + r"""
+# Clicks "Create image" in the open tools menu. An item that is already checked is left alone: a click
+# would turn the tool off again.
+IMAGE_TOOL_CLICK_JS = "(() => {" + JS_HELPERS + r"""
+  const re = /이미지\s*(만들기|생성)|(create|generate)\s*(an?\s*)?images?|image\s*generation|^(이미지|images?)$/i;
   for (const sel of ['[role="menuitemcheckbox"]', '[role="menuitem"]']) {
     for (const el of document.querySelectorAll(sel)) {
       if (!__visible(el)) continue;
-      if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-      const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || ''))
-        .replace(/\s+/g, ' ').trim();
-      if (/(이미지\s*(만들기|생성)|create\s*image|generate\s*image|image\s*generation)/i.test(t)) return true;
+      const names = [el.innerText || '', el.getAttribute('aria-label') || ''].map(t => t.replace(/\s+/g, ' ').trim());
+      if (!names.some(t => re.test(t))) continue;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+      if (el.getAttribute('aria-checked') === 'true') return 'checked';
+      el.click();
+      return 'clicked';
     }
   }
-  return false;
+  return '';
 })()"""
+
+# The controls Gemini web shows under the prompt box in image mode, once the box holds text. A chip is
+# named "Aspect ratio" until something is chosen and "Aspect ratio, 16:9" afterwards.
+IMAGE_OPTION_LABELS = {
+    "format": r"형식|format",
+    "aspect_ratio": r"(?:가로세로|화면)\s*비율|aspect\s*ratio",
+    "resolution": r"해상도|화질|resolution|quality",
+}
+# Value on the command line -> its names on the page, in lower case.
+IMAGE_OPTION_VALUES = {
+    "format": {"image": ("이미지", "image"), "gif": ("gif",)},
+    "aspect_ratio": {ratio: (ratio,) for ratio in ("1:1", "9:16", "3:4", "4:3", "16:9")},
+    "resolution": {"1k": ("1k",), "2k": ("2k",)},
+}
+
+_IMAGE_CHIP_JS = r"""
+  const __labels = %s;
+  const __chip = (name) => {
+    const re = new RegExp('^(?:' + __labels[name] + ')(?:\\s*,\\s*(.+))?$', 'i');
+    for (const el of document.querySelectorAll('button[aria-haspopup="menu"]')) {
+      if (!__visible(el)) continue;
+      const hit = re.exec((el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim());
+      if (hit) return {el, value: hit[1] || null,
+        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'};
+    }
+    return null;
+  };
+""" % json.dumps(IMAGE_OPTION_LABELS, ensure_ascii=False)
+
+# The tool is on when the prompt box shows its chip, a button named "Deselect Images".
+IMAGE_MODE_STATE_JS = "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + r"""
+  const re = /^이미지.*선택\s*해제$|^deselect\s.*images?$/i;
+  const active = [...document.querySelectorAll('button')].some(el =>
+    __visible(el) && re.test((el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()));
+  const options = {};
+  for (const name of Object.keys(__labels)) {
+    const chip = __chip(name);
+    if (chip) options[name] = {value: chip.value, disabled: chip.disabled};
+  }
+  return {active, options};
+})()"""
+
+
+def image_option_open_js(name: str) -> str:
+    return "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + r"""
+  const chip = __chip(%s);
+  if (!chip || chip.disabled) return false;
+  if (chip.el.getAttribute('aria-expanded') !== 'true') chip.el.click();
+  return true;
+})()""" % json.dumps(name)
+
+
+def image_option_pick_js(name: str, value: str) -> str:
+    """Click one entry of the open menu of this option; null while that menu is not there."""
+    return "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + r"""
+  const re = new RegExp('^(?:' + __labels[%s] + ')$', 'i');
+  const wanted = %s;
+  const text = (el) => (el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim();
+  for (const menu of document.querySelectorAll('[role="menu"]')) {
+    if (!__visible(menu) || !re.test((menu.getAttribute('aria-label') || '').trim())) continue;
+    const items = [...menu.querySelectorAll('[role="menuitemradio"]')].filter(__visible);
+    if (!items.length) continue;
+    const off = (el) => !!el.disabled || el.getAttribute('aria-disabled') === 'true';
+    const available = items.filter(el => !off(el)).map(text);  // GIF turns some ratios off
+    const item = items.find(el => wanted.includes(text(el).toLowerCase()));
+    if (!item) return {result: 'missing', available};
+    if (off(item)) return {result: 'disabled', available};
+    item.click();
+    return {result: 'clicked', available};
+  }
+  return null;
+})()""" % (json.dumps(name), json.dumps(IMAGE_OPTION_VALUES[name][value], ensure_ascii=False))
+
 
 DEEP_RESEARCH_START_JS = "(() => {" + JS_HELPERS + r"""
   const re = /(리서치\s*시작|연구\s*시작|조사\s*시작|start\s*research)/i;
@@ -3420,22 +3498,94 @@ async def set_temporary_chat(cdp: Cdp, enabled: bool, timeout: float | None = No
     return bool(st.get("active")), "temporary_chat_toggle_failed"
 
 
-async def web_image_tool_available(cdp: Cdp) -> bool:
-    """Check (without selecting) whether the tools menu offers image creation."""
+async def _try_js(cdp: Cdp, script: str):
     try:
-        opened = await cdp.js(DEEP_RESEARCH_TOOLS_OPEN_JS)
+        return await cdp.js(script)
     except Exception:
-        opened = False
-    if not opened:
-        return False
-    await asyncio.sleep(0.5)
-    try:
-        present = bool(await cdp.js(IMAGE_TOOL_PRESENT_JS))
-    except Exception:
-        present = False
-    await _press_escape(cdp)
-    await asyncio.sleep(0.3)
-    return present
+        return None
+
+
+async def _poll_js(cdp: Cdp, script: str, tries: int = 12):
+    """Run a page script until it answers with something true, for about 3 seconds."""
+    for attempt in range(tries):
+        if attempt:
+            await asyncio.sleep(0.25)
+        answer = await _try_js(cdp, script)
+        if answer:
+            return answer
+    return None
+
+
+async def _image_mode(cdp: Cdp) -> tuple[bool, dict]:
+    """(image tool is on, {option: chosen value}). None as a value means the site's own default."""
+    state = await _try_js(cdp, IMAGE_MODE_STATE_JS)
+    state = state if isinstance(state, dict) else {}
+    chosen = {}
+    for name, values in IMAGE_OPTION_VALUES.items():
+        shown = ((state.get("options") or {}).get(name) or {}).get("value")
+        chosen[name] = next((key for key, names in values.items() if str(shown).lower() in names), shown)
+    return bool(state.get("active")), chosen
+
+
+async def select_web_image_tool(cdp: Cdp) -> str | None:
+    """Turn on "Create image" in the tools menu. Returns None once its chip is seen, else the reason."""
+    if (await _image_mode(cdp))[0]:
+        return None
+    if not await _try_js(cdp, DEEP_RESEARCH_TOOLS_OPEN_JS):
+        return "tools_menu_missing"
+    found = await _poll_js(cdp, IMAGE_TOOL_CLICK_JS)
+    if not found and await _try_js(cdp, DEEP_RESEARCH_MORE_TOOLS_JS):
+        found = await _poll_js(cdp, IMAGE_TOOL_CLICK_JS)
+    if found in ("clicked", "checked"):
+        for _ in range(40):  # a page that is still loading takes several seconds
+            await asyncio.sleep(0.25)
+            if (await _image_mode(cdp))[0]:
+                if found == "checked":  # nothing was clicked, so the menu is still open
+                    await _press_escape(cdp)
+                return None
+    for _ in range(2):  # the menu and its submenu; a menu left open would be closed by the next try
+        await _press_escape(cdp)
+        await asyncio.sleep(0.3)
+    return {"clicked": "image_tool_not_activated", "checked": "image_tool_not_activated",
+            "disabled": "image_tool_disabled"}.get(found, "image_tool_missing")
+
+
+async def select_image_options(cdp: Cdp, wanted: dict) -> dict | None:
+    """Choose the options under the prompt box, which must already hold the prompt. Returns None or a
+    failure. The format goes first, because GIF takes the resolution away."""
+    def failed(name: str, why: str, available=None) -> dict:
+        extra = {"available": available} if available else {}
+        return {"ok": False, "error": "image_option_unavailable", "image_option": name,
+                "detail": f"{name}={wanted[name]}: {why}; nothing was sent", **extra}
+
+    for name in IMAGE_OPTION_VALUES:
+        value = wanted.get(name)
+        if value is None:
+            continue
+        if not await _poll_js(cdp, image_option_open_js(name)):
+            return failed(name, "the page does not offer this option now")
+        picked = await _poll_js(cdp, image_option_pick_js(name, value)) or {}
+        if picked.get("result") != "clicked":
+            await _press_escape(cdp)
+            return failed(name, "the page does not offer this value now", picked.get("available"))
+        for _ in range(12):
+            await asyncio.sleep(0.25)
+            if (await _image_mode(cdp))[1][name] == value:
+                break
+        else:
+            return failed(name, "the page did not take the choice")
+    return None
+
+
+def _check_image_options(options, save_images) -> tuple[dict, str | None]:
+    """(the options that were given, error)."""
+    wanted = {name: value for name, value in (options or {}).items() if value is not None}
+    if wanted and save_images is None:
+        return wanted, "image options need the image command or --save-images"
+    for name, value in wanted.items():
+        if value not in IMAGE_OPTION_VALUES.get(name, ()):
+            return wanted, f"unknown image option: {name}={value}"
+    return wanted, None
 
 
 async def select_web_deep_research(cdp: Cdp) -> bool:
@@ -3981,6 +4131,21 @@ def _write_image_file(path: Path, data: bytes) -> None:
         raise
 
 
+# A generated GIF is shown from a blob: URL that cannot be fetched again, and a canvas copy of it is one
+# still frame. So the page's blobs are kept from before the prompt is sent.
+KEEP_BLOBS_JS = r"""(() => {
+  if (window.__bridgeBlobs) return true;
+  const kept = window.__bridgeBlobs = new Map();
+  const create = URL.createObjectURL;
+  URL.createObjectURL = function (source) {
+    const url = create.call(URL, source);
+    if (source instanceof Blob) kept.set(url, source);
+    return url;
+  };
+  return true;
+})()"""
+
+
 def _image_fetch_js(index: int) -> str:
     return "(async () => {" + JS_HELPERS + r"""
   const el = __imageElements()[%d];
@@ -4009,22 +4174,24 @@ def _image_fetch_js(index: int) -> str:
       return {ok: false, error: 'canvas_failed', detail: String(e).slice(0, 120)};
     }
   };
+  const pack = async (blob, method) => {
+    if (blob.size > %d) return {ok: false, error: 'image_too_large', size: blob.size};
+    if (!blob.size) return {ok: false, error: 'empty_image'};
+    const ab = await blob.arrayBuffer();
+    const u8 = new Uint8Array(ab);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return {ok: true, mime: blob.type || '', size: blob.size, b64: btoa(bin), method};
+  };
   if (!src) return tryCanvas();
   try {
+    const kept = window.__bridgeBlobs && window.__bridgeBlobs.get(src);
+    if (kept && await kept.slice(0, 4).text() === 'GIF8') return await pack(kept, 'kept');
     const resp = await fetch(src, {credentials: 'include'});
-    if (resp.ok) {
-      const blob = await resp.blob();
-      if (blob.size > %d) return {ok: false, error: 'image_too_large', size: blob.size};
-      if (!blob.size) return {ok: false, error: 'empty_image'};
-      const ab = await blob.arrayBuffer();
-      const u8 = new Uint8Array(ab);
-      let bin = '';
-      const chunk = 0x8000;
-      for (let i = 0; i < u8.length; i += chunk) {
-        bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
-      }
-      return {ok: true, mime: blob.type || '', size: blob.size, b64: btoa(bin), method: 'fetch'};
-    }
+    if (resp.ok) return await pack(await resp.blob(), 'fetch');
   } catch (e) {
   }
   return tryCanvas();
@@ -4672,8 +4839,9 @@ attachment_invalid_name attachment_not_a_file attachment_not_found attachment_no
 attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
 attachment_upload_timeout bridge_failed browser_already_running browser_crashed browser_memory_limit
 browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
-deep_research_unavailable doctor_failed empty_reply image_save_failed input_mismatch input_missing interrupted
-invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
+deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
+image_tool_unavailable input_mismatch input_missing interrupted
+invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
 logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected reply_stopped
 send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
 """.split())
@@ -4698,7 +4866,7 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             save_images=None, require_images: bool = False,
                             temp_chat: bool = True, no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
-                            keep_level: bool = False) -> dict:
+                            keep_level: bool = False, image_options: dict | None = None) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
         return await gemini_api.run_api(
@@ -4712,6 +4880,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
             kwargs["attach_paths"] = attach_paths
         if browser_opts is not None:
             kwargs["browser_opts"] = browser_opts
+        if image_options:
+            kwargs["image_options"] = image_options
         return await _run_single_review(prompt, model=model, wait=wait,
                                         profile_dir=profile_dir, source=src, **kwargs)
 
@@ -4769,7 +4939,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      dedupe_window: float | None = None, force: bool = False,
                      save_images=None, require_images: bool = False,
                      temp_chat: bool = True, no_sandbox: bool = False,
-                     attach=None, browser_opts: BrowserOptions | None = None) -> dict:
+                     attach=None, browser_opts: BrowserOptions | None = None,
+                     image_options: dict | None = None) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty",
                 **_shield_fields(secret_shield)}
@@ -4780,6 +4951,10 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         # These run on Gemini web only. Never switch from the API to the web unasked.
         return {"ok": False, "error": "invalid_source",
                 "detail": "deep research and image saving need --source web",
+                **_shield_fields(secret_shield)}
+    image_options, options_err = _check_image_options(image_options, save_images)
+    if options_err:
+        return {"ok": False, "error": "invalid_image_option", "detail": options_err,
                 **_shield_fields(secret_shield)}
     if save_images is not None:
         if mode != "standard":
@@ -4928,6 +5103,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 extra["browser_opts"] = browser_opts
             if keep_level:
                 extra["keep_level"] = True
+            if image_options:
+                extra["image_options"] = image_options
             result = await _run_source_chain(
                 masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
                 system_instruction=masked_system, mode=mode, save_images=save_images,
@@ -5083,7 +5260,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               require_images: bool = False, temp_chat: bool = True,
                               no_sandbox: bool = False, progress: dict | None = None,
                               attach_paths=None, thinking: str | None = None,
-                              browser_opts: BrowserOptions | None = None) -> dict:
+                              browser_opts: BrowserOptions | None = None,
+                              image_options: dict | None = None) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -5175,17 +5353,27 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             else:
                 temp_meta["temporary_chat_fallback_reason"] = "disabled_by_flag"
 
-            if temp_meta["temporary_chat"] and save_images is not None:
-                if not await web_image_tool_available(cdp):
+            # Before the image tool: turning that on hides the model button until text is entered.
+            selected_model, model_fallback = await select_model(cdp, model, state)
+            if save_images is not None:
+                tool_error = await select_web_image_tool(cdp)
+                if tool_error and temp_meta["temporary_chat"]:
                     off_active, off_err = await set_temporary_chat(cdp, False)
                     if off_active:
                         return {"ok": False, "error": "temporary_chat_exit_failed", "source": "web",
                                 "detail": "image tool unavailable in temporary chat and it could not be turned off",
-                                "mode": mode, "url": state.get("url"), **temp_meta}
+                                "mode": mode, "url": state.get("url"), "image_tool_active": False, **temp_meta}
                     temp_meta["temporary_chat"] = False
                     temp_meta["temporary_chat_fallback_reason"] = "image_tool_unavailable_in_temporary_chat"
-
-            selected_model, model_fallback = await select_model(cdp, model, state)
+                    await asyncio.sleep(0.5)
+                    selected_model, model_fallback = await select_model(cdp, model, state)
+                    tool_error = await select_web_image_tool(cdp)
+                temp_meta["image_tool_active"] = tool_error is None
+                if tool_error:
+                    return {"ok": False, "error": "image_tool_unavailable", "source": "web", "reason": tool_error,
+                            "detail": "could not turn on Create image in the Gemini web tools menu; nothing was sent",
+                            "selected_model": selected_model, "model_fallback": model_fallback,
+                            "mode": mode, "url": state.get("url"), **temp_meta}
             if mode == "deep-research":
                 activated = await select_web_deep_research(cdp)
                 if not activated and temp_meta["temporary_chat"]:
@@ -5228,6 +5416,26 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             if not await _enter_prompt(cdp, prompt, False):
                 return mismatch
             await asyncio.sleep(0.5)
+            if save_images is not None:
+                wanted = image_options or {}
+                option_error = await select_image_options(cdp, wanted)
+                # Read everything back: one choice can undo another (GIF clears the resolution), and
+                # without the tool the prompt would go out as an ordinary chat message.
+                active, chosen = await _image_mode(cdp)
+                temp_meta["image_tool_active"] = active
+                temp_meta["image_options"] = chosen
+                if option_error is None and not active:
+                    option_error = {"ok": False, "error": "image_tool_unavailable", "reason": "image_tool_turned_off",
+                                    "detail": "Create image was off again before sending; nothing was sent"}
+                lost = [name for name, value in wanted.items() if chosen[name] != value]
+                if option_error is None and lost:
+                    option_error = {"ok": False, "error": "image_option_unavailable", "image_option": lost[0],
+                                    "detail": f"{lost[0]}={wanted[lost[0]]} was cleared by another choice; "
+                                              "nothing was sent"}
+                if option_error:
+                    return {**option_error, "source": "web", "mode": mode, "selected_model": selected_model,
+                            "model_fallback": model_fallback, "url": state.get("url"), **temp_meta}
+                await _try_js(cdp, KEEP_BLOBS_JS)
             _stage_done(progress, "input")
             outcome = await _send_prompt(cdp, prompt, False)
             if outcome == SEND_MISMATCH:
@@ -5310,6 +5518,10 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     result["error"] = "image_save_failed" if errors else "no_images_found"
                     result["detail"] = (errors[0][:200] if errors
                                         else f"no generated image was produced within {wait:g}s")
+                elif (image_options or {}).get("format") == "gif" and any(
+                        item["mime"] != "image/gif" for item in saved):
+                    result.update({"ok": False, "error": "image_save_failed",
+                                   "detail": "a GIF was asked for but a still image was saved"})
             return result
     finally:
         if isinstance(sys.exc_info()[1], Exception):
@@ -5811,6 +6023,14 @@ def _browser_options(args) -> dict:
         idle_timeout=getattr(args, "idle_timeout", DEFAULT_IDLE_TIMEOUT))}
 
 
+def _image_options(args) -> dict:
+    """image_options keyword for run_review, only when an option was given."""
+    given = {"format": getattr(args, "image_format", None), "aspect_ratio": getattr(args, "aspect_ratio", None),
+             "resolution": getattr(args, "resolution", None)}
+    given = {name: value for name, value in given.items() if value is not None}
+    return {"image_options": given} if given else {}
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gemini-web-bridge",
@@ -5843,6 +6063,13 @@ def build_parser() -> argparse.ArgumentParser:
             default=DEFAULT_IDLE_TIMEOUT, metavar="SECONDS",
             help=f"with --keep-browser: close it after this long without a call "
                  f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
+
+    def add_image_options(parser):
+        for flag, name, what in (("--aspect-ratio", "aspect_ratio", "aspect ratio"),
+                                 ("--image-format", "format", "still image or animated GIF"),
+                                 ("--resolution", "resolution", "resolution (not available for gif)")):
+            parser.add_argument(flag, type=str.lower, choices=tuple(IMAGE_OPTION_VALUES[name]), default=None,
+                                help=f"generated images: {what} (default: left to Gemini)")
 
     setup_p = sub.add_parser(
         "setup", help="first-time setup: download Chromium if needed, log in by hand, check the login")
@@ -5921,6 +6148,7 @@ def build_parser() -> argparse.ArgumentParser:
     rev.add_argument("--save-images", dest="save_images", default=None, metavar="DIR",
                      help="download generated images from the web reply into DIR "
                           "(forces --source web and skips cached reply reuse for this call)")
+    add_image_options(rev)
     rev.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
                      help="Gemini web: use a normal (saved) new chat instead of the default Temporary Chat")
     add_no_sandbox(rev)
@@ -5962,6 +6190,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help='read the prompt from a file, or "-" for stdin')
     img.add_argument("--out-dir", dest="out_dir", required=True,
                      help="directory where generated image files are saved")
+    add_image_options(img)
     img.add_argument("--profile", default="default", help="profile alias (default: default)")
     img.add_argument("--fallback-profiles", dest="fallback_profiles", default=None,
                      help="comma-separated profile aliases to try in order after the primary profile")
@@ -6113,6 +6342,7 @@ def main(argv: list[str] | None = None) -> None:
                 review_kwargs["force"] = True
             if getattr(args, "save_images", None):
                 review_kwargs["save_images"] = args.save_images
+            review_kwargs.update(_image_options(args))
             if not getattr(args, "temp_chat", True):
                 review_kwargs["temp_chat"] = False
             if getattr(args, "no_sandbox", False):
@@ -6132,7 +6362,7 @@ def main(argv: list[str] | None = None) -> None:
             review_kwargs = {"source": "web", "model": args.model,
                              "wait": max(1.0, float(args.wait)),
                              "mode": "standard", "save_images": args.out_dir,
-                             "require_images": True}
+                             "require_images": True, **_image_options(args)}
             if getattr(args, "profile", "default") not in (None, "", "default"):
                 review_kwargs["profile"] = args.profile
             if getattr(args, "fallback_profiles", None):
