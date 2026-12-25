@@ -269,13 +269,13 @@ class TestCollectDiff(RepoCase):
 
 
 class TestReviewDiffCli(RepoCase):
-    def test_api_is_the_default_and_a_repeat_is_not_sent_again(self):
+    def test_api_review_and_a_repeat_is_not_sent_again(self):
         self.write("app.py", "a = 2\nTOKEN_SECRET=abcdefghijkl\n")
         with FakeApi() as fake, mock.patch.object(g, "_run_single_review") as browser:
-            code, out, err = self.cli()
+            code, out, err = self.cli("--source", "api")
             self.assertEqual((code, out), (0, "좋은 답\n"))
             self.assertIn("1 secret(s) masked, source api", err)
-            result = json.loads(self.cli("--json")[1])
+            result = json.loads(self.cli("--source", "api", "--json")[1])
             self.assertTrue(result["deduped"])
             self.assertEqual(len(fake.requests), 1)
             browser.assert_not_called()
@@ -290,7 +290,7 @@ class TestReviewDiffCli(RepoCase):
         self.write("app.py", "a = 2\n")
         with mock.patch.dict(os.environ):
             os.environ.pop(api.API_KEY_ENV, None)
-            code, out, err = self.cli()
+            code, out, err = self.cli("--source", "api")
         self.assertEqual((code, out), (1, ""))
         self.assertIn("api_key_missing", err)
 
@@ -302,17 +302,18 @@ class TestReviewDiffCli(RepoCase):
         for text in ("+a = 2", "in English", "Check X"):
             self.assertIn(text, out)
 
-    def test_browser_source_must_be_chosen(self):
+    def test_browser_is_the_default_and_api_must_be_chosen(self):
         self.write("app.py", "a = 2\n")
 
         async def fake_review(prompt, **kwargs):
             return {"ok": True, "source": kwargs["source"], "reply": "r", "complete": True}
         with mock.patch.object(g, "run_review", side_effect=fake_review) as review:
-            self.cli("--source", "auto")
+            with mock.patch.dict(os.environ, {api.API_KEY_ENV: KEY}):
+                self.cli()  # a key alone does not switch to the API
             self.assertEqual(review.call_args.kwargs["source"], "auto")
-            with mock.patch.dict(os.environ, {g.SOURCE_ENV: "web"}):
+            with mock.patch.dict(os.environ, {g.SOURCE_ENV: "api"}):
                 self.cli()
-            self.assertEqual(review.call_args.kwargs["source"], "web")
+            self.assertEqual(review.call_args.kwargs["source"], "api")
 
     def test_api_never_turns_into_a_web_call(self):
         with mock.patch.object(g, "_run_single_review") as browser:
@@ -327,6 +328,36 @@ class TestReviewDiffCli(RepoCase):
                                               fallback_profiles="sub1"))
         self.assertTrue(result["ok"], result)
         self.assertIn("a.txt", fake.requests[0][2]["contents"][0]["parts"][0]["text"])
+
+
+class TestSetup(RepoCase):
+    def run_setup(self, status, ask=lambda: "", chrome=("/x/chrome",), install=None):
+        async def run_status(**kwargs):
+            return status
+        with mock.patch.object(g, "CHROME_CANDIDATES", [Path(p) for p in chrome]), \
+                mock.patch.object(g, "_find_chrome_candidates", return_value=[]), \
+                mock.patch.object(g, "_install_chromium", return_value=install) as download, \
+                mock.patch.object(g, "login_open", return_value={"ok": True}) as opened, \
+                mock.patch.object(g, "login_close", return_value={"ok": True}) as closed, \
+                mock.patch.object(g, "run_status", side_effect=run_status), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return g.run_setup(ask=ask), download.called, opened.called, closed.called
+
+    def test_login_is_checked(self):
+        yes, no = {"ok": True, "logged_in": True}, {"ok": True, "logged_in": False}
+        result, *calls = self.run_setup({"ok": True, "web": yes, "aistudio": no})
+        self.assertEqual((result["ok"], result["ready_sources"], calls), (True, ["web"], [False, True, True]))
+        result, *_ = self.run_setup({"ok": True, "web": no, "aistudio": no})
+        self.assertEqual((result["ok"], result["error"]), (False, "logged_out"))
+
+    def test_failed_download_does_not_open_a_window(self):
+        for install in ("no network", None):  # None: downloaded, but not a build this tool can run
+            result, _, opened, _ = self.run_setup({}, chrome=(), install=install)
+            self.assertEqual((result["error"], opened), ("chromium_install_failed", False))
+
+    def test_without_a_terminal_the_login_window_stays_open(self):
+        result, _, _, closed = self.run_setup({}, ask=mock.Mock(side_effect=EOFError))
+        self.assertEqual((result["error"], closed), ("interrupted", False))
 
 
 class TestInstall(unittest.TestCase):

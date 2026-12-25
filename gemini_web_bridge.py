@@ -35,6 +35,7 @@ import contextlib
 import errno
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -4665,7 +4666,7 @@ async def _existing_or_new_page(port: int, prefix: str, url: str) -> tuple[str, 
 # from this list only: a detail can hold the model's words, a local path or a secret.
 ERROR_CODES = frozenset("""
 api_auth_failed api_blocked api_key_missing api_model_not_found api_payment_required api_rate_limited
-api_request_failed api_unreachable diff_too_large git_failed invalid_model invalid_revision no_changes
+api_request_failed api_unreachable chromium_install_failed diff_too_large git_failed invalid_model invalid_revision no_changes
 aistudio_model_error aistudio_rate_limited attachment_consent_required attachment_empty attachment_input_missing
 attachment_invalid_name attachment_not_a_file attachment_not_found attachment_not_text attachment_rejected
 attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
@@ -5635,8 +5636,69 @@ async def run_doctor(profile_dir: Path | None = None,
             lock.close()
 
 
+def _install_chromium() -> str | None:
+    """Download Chromium with Playwright. Returns an error message, or None when it worked."""
+    if importlib.util.find_spec("playwright"):
+        cmd = [sys.executable, "-m", "playwright"]
+    elif shutil.which("uvx"):
+        cmd = [shutil.which("uvx"), "playwright"]
+    else:
+        return "install uv (https://docs.astral.sh/uv/) or the playwright package, then run setup again"
+    try:
+        done = subprocess.run([*cmd, "install", "chromium"], stdin=subprocess.DEVNULL, stdout=sys.stderr)
+    except OSError as exc:
+        return f"could not run Playwright: {exc.strerror}"
+    return None if done.returncode == 0 else "Playwright could not download Chromium; its message is above"
+
+
+def run_setup(profile: str = "default", no_sandbox: bool = False, ask=input) -> dict:
+    """Chromium, manual login, check. The user logs in in the window; nothing is typed for them.
+    Messages go to stderr, because stdout holds the JSON result."""
+    global CHROME_CANDIDATES
+    profile_dir = profile_dir_for(profile)
+
+    def say(text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+
+    if not CHROME_CANDIDATES:
+        say("1/3 Downloading Chromium...")
+        problem = _install_chromium()
+        CHROME_CANDIDATES = _find_chrome_candidates()
+        if problem or not CHROME_CANDIDATES:
+            return {"ok": False, "error": "chromium_install_failed",
+                    "detail": problem or "no supported Chromium for this system (Linux x86_64 and Windows only); "
+                                         "set GEMINI_BRIDGE_CHROME to use another one"}
+    else:
+        say("1/3 Chromium: found")
+    opened = login_open(profile_dir, no_sandbox=no_sandbox)
+    if not opened.get("ok"):
+        return opened
+    say(f"2/3 In the window that opened: log in to Google, then open {AI_STUDIO_PREFIX} once.\n"
+        "    Leave the window open and press Enter here when you are done.")
+    try:
+        ask()
+    except EOFError:
+        return {"ok": False, "error": "interrupted",
+                "detail": "setup needs a terminal; log in in the open window, then run login-close and status"}
+    except KeyboardInterrupt:
+        login_close(profile_dir)
+        return {"ok": False, "error": "interrupted", "detail": "setup was stopped"}
+    closed = login_close(profile_dir)
+    if not closed.get("ok"):
+        return closed
+    say("3/3 Checking the login...")
+    result = _call_async_compat(run_status, source="both", profile=profile, no_sandbox=no_sandbox)
+    ready = [name for name in ("aistudio", "web") if (result.get(name) or {}).get("logged_in")]
+    if ready:
+        say(f"Ready: {', '.join(ready)}. Try: gemini-web-bridge review-diff")
+        return {**result, "ok": True, "ready_sources": ready}
+    return {**result, "ok": False, "error": "logged_out", "ready_sources": [],
+            "detail": "no login was found; run setup again and finish logging in before pressing Enter"}
+
+
 SOURCE_ENV = "GEMINI_BRIDGE_SOURCE"
 SOURCES = ("api", "aistudio", "web", "both", "auto")
+DEFAULT_DIFF_SOURCE = "auto"
 
 
 async def run_review_diff(repo=".", base: str | None = None, staged: bool = False,
@@ -5645,9 +5707,9 @@ async def run_review_diff(repo=".", base: str | None = None, staged: bool = Fals
                           instructions: str | None = None, profile: str | None = "default",
                           max_chars: int = git_diff.MAX_DIFF_CHARS, force: bool = False,
                           dry_run: bool = False, no_sandbox: bool = False, root: Path | None = None) -> dict:
-    """Review a git diff. The source is --source, then GEMINI_BRIDGE_SOURCE, then the official API;
-    browser automation is only used when it was chosen."""
-    source = source or os.environ.get(SOURCE_ENV) or "api"
+    """Review a git diff. The source is --source, then GEMINI_BRIDGE_SOURCE, then auto (the logged-in
+    browser). The official API can be billed, so it is only used when it was chosen."""
+    source = source or os.environ.get(SOURCE_ENV) or DEFAULT_DIFF_SOURCE
     if source not in SOURCES or source == "both":
         return {"ok": False, "error": "invalid_source", "detail": f"not usable for review-diff: {source}"}
     if lang not in git_diff.LANGUAGES:
@@ -5782,6 +5844,11 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"with --keep-browser: close it after this long without a call "
                  f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
 
+    setup_p = sub.add_parser(
+        "setup", help="first-time setup: download Chromium if needed, log in by hand, check the login")
+    setup_p.add_argument("--profile", default="default", help="profile alias (default: default)")
+    add_no_sandbox(setup_p)
+    add_exit_code(setup_p)
     open_p = sub.add_parser("login-open", help="open a visible Chromium window for one-time manual login")
     open_p.add_argument("--profile", default="default", help="profile alias (default: default)")
     add_no_sandbox(open_p)
@@ -5867,11 +5934,10 @@ def build_parser() -> argparse.ArgumentParser:
     what.add_argument("--staged", action="store_true", help="review staged changes only")
     what.add_argument("--commit", help="review one commit")
     rd.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
-                    help=f"backend (default: ${SOURCE_ENV} or api). api is the official Gemini API with "
-                         f"{gemini_api.API_KEY_ENV}; the others automate a logged-in browser")
+                    help=f"backend (default: ${SOURCE_ENV} or {DEFAULT_DIFF_SOURCE}). auto, aistudio and web use the "
+                         f"logged-in browser; api is the official Gemini API with {gemini_api.API_KEY_ENV}")
     rd.add_argument("--model", default=DEFAULT_MODEL,
-                    help=f"model name (default with api: {gemini_api.DEFAULT_API_MODEL}); "
-                         f"for example \"{gemini_api.DEFAULT_API_MODEL} high\"")
+                    help=f"model name (default: {DEFAULT_MODEL}; with --source api: {gemini_api.DEFAULT_API_MODEL})")
     rd.add_argument("--wait", type=_positive_float, default=None, help="seconds to wait for the answer")
     rd.add_argument("--lang", choices=tuple(git_diff.LANGUAGES), default="ko",
                     help="language of the review (default: ko)")
@@ -5886,7 +5952,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_no_sandbox(rd)
     mcp_p = sub.add_parser("mcp", help="run as an MCP server on stdio (needs the mcp extra)")
     mcp_p.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
-                       help=f"backend for every tool call (default: ${SOURCE_ENV} or api)")
+                       help=f"backend for every tool call (default: ${SOURCE_ENV} or {DEFAULT_DIFF_SOURCE})")
     mcp_p.add_argument("--root", default=".",
                        help="tools can only read files and repositories in this folder (default: current folder)")
     img = sub.add_parser(
@@ -5986,7 +6052,9 @@ def main(argv: list[str] | None = None) -> None:
         gemini_web_bridge_mcp.serve(root=args.root, source=args.source)
         return
     try:
-        if args.action == "login-open":
+        if args.action == "setup":
+            result = run_setup(args.profile, no_sandbox=args.no_sandbox)
+        elif args.action == "login-open":
             login_kwargs = {"profile_dir": profile_dir_for(args.profile)}
             if getattr(args, "no_sandbox", False):
                 login_kwargs["no_sandbox"] = True

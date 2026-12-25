@@ -7,7 +7,8 @@
 아래의 "Unreleased" 항목도 모두 이 버전에 들어 있습니다.
 
 - `review-diff`: git diff(커밋 전 변경, `--staged`, `--base`, `--commit`)를 리뷰합니다. 비밀값을 가리고 인증 파일·잠금 파일·바이너리를 빼며, 뺀 파일을 알려 줍니다. `--dry-run`은 보낼 내용을 그대로 보여 주고 전송하지 않습니다. 실패하면 종료 코드 1입니다.
-- `--source api`: 브라우저 없이 공식 Gemini API(`GEMINI_API_KEY`)를 씁니다. `review-diff`와 `mcp`의 기본 백엔드이며, API와 브라우저 사이에는 자동 폴백이 없습니다. 기존 `review`의 기본값은 그대로입니다.
+- `--source api`: 브라우저 없이 공식 Gemini API(`GEMINI_API_KEY`)를 씁니다. 직접 고를 때만 쓰며, API와 브라우저 사이에는 자동 폴백이 없습니다. `review-diff`와 `mcp`의 기본값은 `auto`이고 `GEMINI_BRIDGE_SOURCE`로 바꿀 수 있습니다. 기존 `review`의 기본값은 그대로입니다.
+- `setup`: Chromium 설치, 직접 로그인, 로그인 확인을 한 번에 합니다.
 - `mcp`: MCP 서버(도구 `review_diff`, `ask_gemini`). 설치할 때 `[mcp]`가 필요합니다.
 - pip나 uv로 설치하면 로그인 프로필이 `site-packages`에 저장돼 업그레이드 때 지워질 수 있던 문제를 고쳤습니다. 이제 `~/.local/share/gemini-web-bridge`에 둡니다. 저장소를 클론해서 쓰는 경우와 이미 프로필이 있는 경우는 위치가 그대로입니다.
 - diff의 `+`·`-` 줄에 있는 `.env` 값에서 `,`·`;`·`#` 뒤를 가리지 못하던 문제를 고치고, `AQ.`로 시작하는 Google 키를 가립니다.

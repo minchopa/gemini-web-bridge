@@ -18,7 +18,7 @@ import gemini_web_bridge as bridge
 class Tools:
     def __init__(self, root, source: str | None = None):
         self.root = Path(root).expanduser().resolve()
-        self.source = source or os.environ.get(bridge.SOURCE_ENV) or "api"
+        self.source = source or os.environ.get(bridge.SOURCE_ENV) or bridge.DEFAULT_DIFF_SOURCE
 
     def _inside(self, path: str) -> Path | None:
         """The resolved path (links followed) if it is in the root folder."""
