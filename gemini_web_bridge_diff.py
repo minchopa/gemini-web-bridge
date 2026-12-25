@@ -16,6 +16,8 @@ GENERATED_NAMES = (
 )
 LANGUAGES = {"ko": "Korean", "en": "English"}
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", re.MULTILINE)
 
 
 class DiffError(ValueError):
@@ -63,12 +65,12 @@ def _commit(repo: Path, ref: str) -> str:
         raise DiffError("invalid_revision", f"not a commit in this repository: {ref}") from None
 
 
-def _range(repo: Path, base: str | None, staged: bool, commit: str | None) -> tuple[str, list[str]]:
+def _range(repo: Path, base: str | None, staged: bool, commit: str | None) -> tuple[str, list[str], str]:
     if sum(map(bool, (base, staged, commit))) > 1:
         raise DiffError("invalid_revision", "use only one of --base, --staged and --commit")
     if base:
         start = _git(repo, "merge-base", _commit(repo, base), _commit(repo, "HEAD")).strip()
-        return f"{base}...HEAD", [start, _commit(repo, "HEAD")]
+        return f"{base}...HEAD", [start, _commit(repo, "HEAD")], start
     empty_tree = _git(repo, "hash-object", "-t", "tree", "--stdin").strip()
     if commit:
         sha = _commit(repo, commit)
@@ -76,12 +78,60 @@ def _range(repo: Path, base: str | None, staged: bool, commit: str | None) -> tu
             parent = _commit(repo, f"{sha}^1")
         except DiffError:
             parent = empty_tree
-        return f"commit {sha[:12]}", [parent, sha]
+        return f"commit {sha[:12]}", [parent, sha], parent
     try:
         head = _commit(repo, "HEAD")
     except DiffError:
         head = empty_tree
-    return ("staged changes", ["--cached", head]) if staged else ("uncommitted changes", [head])
+    if staged:
+        return "staged changes", ["--cached", head], head
+    return "uncommitted changes", [head], head
+
+
+def _pem_line_ranges(text: str) -> list[tuple[int, int]]:
+    """One-based inclusive line ranges of PEM private key blocks in a file's text."""
+    ranges, start = [], None
+    for number, line in enumerate(text.split("\n"), 1):
+        if start is None:
+            begin = _PRIVATE_KEY_RE.search(line)
+            if begin is None:
+                continue
+            if _PRIVATE_KEY_END_RE.search(line, begin.end()):
+                ranges.append((number, number))
+            else:
+                start = number
+        elif _PRIVATE_KEY_END_RE.search(line):
+            ranges.append((start, number))
+            start = None
+    if start is not None:
+        ranges.append((start, 10**18))
+    return ranges
+
+
+def _hunk_old_ranges(patch: str) -> list[tuple[int, int]]:
+    """Old-file line ranges each hunk covers. A pure insertion also covers the line it follows."""
+    ranges = []
+    for match in _HUNK_RE.finditer(patch):
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        if count:
+            ranges.append((start, start + count - 1))
+        elif start:
+            ranges.append((start, start + 1))
+    return ranges
+
+
+def _hunk_touches_private_key(repo: Path, rev: str, path: str, patch: str) -> bool:
+    """True when a hunk edits a file's PEM private key block, which the hunk may not show whole."""
+    hunks = _hunk_old_ranges(patch)
+    if not hunks:
+        return False
+    try:
+        content = _git(repo, "show", f"{rev}:{path}", errors="surrogateescape")
+    except DiffError:
+        return False
+    return any(a[0] <= b[1] and b[0] <= a[1]
+               for a in hunks for b in _pem_line_ranges(content))
 
 
 def _changed_paths(repo: Path, revisions: list[str]) -> list[tuple[str, ...]]:
@@ -116,7 +166,7 @@ def collect_diff(repo, *, base: str | None = None, staged: bool = False, commit:
     repo = Path(_git(repo, "rev-parse", "--show-toplevel").rstrip("\r\n"))
     if root is not None and not repo.resolve().is_relative_to(root):
         raise DiffError("path_outside_root", "the repository's top folder is outside the server's --root folder")
-    target, revisions = _range(repo, base, staged, commit)
+    target, revisions, old_rev = _range(repo, base, staged, commit)
     diff = Diff(target)
     sizes, patches = [], []
     for paths in _changed_paths(repo, revisions):
@@ -132,7 +182,10 @@ def collect_diff(repo, *, base: str | None = None, staged: bool = False, commit:
                 reason = "no_patch"  # never drop a changed file without saying so
         if reason is None and mask is not None:
             patch, count, kinds = mask(patch)
-            if _PRIVATE_KEY_RE.search(patch):  # the END line is outside the diff, so it was not masked
+            if (_PRIVATE_KEY_RE.search(patch) or _PRIVATE_KEY_END_RE.search(patch)
+                    or _hunk_touches_private_key(repo, old_rev, paths[0], patch)):
+                # The BEGIN or END line of the key is outside the diff, or the hunk changes
+                # lines inside a key without showing either line, so masking could not catch it.
                 reason = "private_key"
             else:
                 diff.masked += count

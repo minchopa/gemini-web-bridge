@@ -252,6 +252,42 @@ class TestCollectDiff(RepoCase):
             self.collect()
         self.assertEqual(ctx.exception.extra["excluded"], [{"path": "notes.txt", "reason": "private_key"}])
 
+    def test_key_tail_without_begin_marker_is_never_sent(self):
+        self.write("tail.txt", "MIIE" + "A" * 60 + "\n" + "-----END " + "OPENSSH PRIVATE KEY-----" + "\n")
+        self.git("add", "-A")
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect()
+        self.assertEqual(ctx.exception.extra["excluded"], [{"path": "tail.txt", "reason": "private_key"}])
+
+    def test_key_material_in_a_middle_hunk_is_never_sent(self):
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        body = [f"MIIEline{i:03d}" + "A" * 56 for i in range(30)]
+        self.write("deploy_notes.txt", "\n".join([begin, *body, end]) + "\n")
+        self.commit("key")
+        changed = list(body)
+        changed[15] = "MIIEchanged" + "B" * 56
+        self.write("deploy_notes.txt", "\n".join([begin, *changed, end]) + "\n")
+        self.write("app.py", "a = 2\n")
+        self.commit("edit")
+        diff = self.collect(commit="HEAD")
+        self.assertEqual(diff.files, ["app.py"])
+        self.assertIn({"path": "deploy_notes.txt", "reason": "private_key"}, diff.excluded)
+        self.assertNotIn("MIIEchanged", diff.text)
+
+    def test_unrelated_change_in_a_file_with_a_key_is_still_reviewed(self):
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        end = "-----END " + "RSA PRIVATE KEY-----"
+        lines = [begin, "MIIE" + "A" * 60, end] + [f"line{i} = {i}" for i in range(10)]
+        self.write("notes.txt", "\n".join(lines) + "\n")
+        self.commit("key")
+        lines[-1] = "last = 2"
+        self.write("notes.txt", "\n".join(lines) + "\n")
+        diff = self.collect()
+        self.assertEqual(diff.files, ["notes.txt"])
+        self.assertIn("+last = 2", diff.text)
+        self.assertNotIn("MIIE", diff.text)
+
     def test_too_large_is_an_error(self):
         self.write("app.py", "b = 1\n" * 100)
         with self.assertRaises(gd.DiffError) as ctx:
