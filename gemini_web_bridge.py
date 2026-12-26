@@ -2722,15 +2722,87 @@ def _mask_env_assignment(match) -> str | None:
     return f"{match.group(1)}{match.group(2)}{_redacted('ENV_SECRET')}"
 
 
-def _mask_unless_code(match) -> str | None:
-    return None if _is_code(match.group(1), match.group(3)) else _mask_env_assignment(match)
+_ENV_ASSIGN_PREFIX_RE = re.compile(
+    r"(?i)(?:^|[\s;&|])(?:export|set|env|ENV|ARG)\s*$"
+    r"|(?:^|\s)(?:-e|--env=?)\s*$"
+    r"|(?:^|[\s;&|])(?:Environment|environment)=$")
+_CODE_ACCESS_RE = re.compile(r"[A-Za-z_]\w*(?:(?:\??\.|::|->)[A-Za-z_]\w*)+[(\[]")
+_CODE_RECEIVER_RE = re.compile(
+    r"(?i)(?:self|this|cls|super|os|sys|env|process|settings|config|cfg|conf|options|opts|args|kwargs|params"
+    r"|request|req|ctx|context|app|secrets|vault|client)\.")
+
+
+def _is_config_assignment(match) -> bool:
+    """True when NAME=value is in a config or command prefix, where a call-shaped value is data."""
+    if match.group(1).lstrip().startswith("-"):
+        return True
+    text = match.string
+    line_start = text.rfind("\n", 0, match.start()) + 1
+    start = max(line_start, match.start() - 80)
+    prefix = text[start:match.start()]
+    if start == line_start:
+        if prefix[:1] in ("+", "-", " "):
+            prefix = prefix[1:]
+        prefix = prefix.strip(" \t")
+        if not prefix:
+            value = match.group(3)
+            return (bool(re.fullmatch(r"[A-Z0-9_.-]+", match.group(1)) and match.group(1).isupper())
+                    and not _CODE_ACCESS_RE.match(value) and not _CODE_RECEIVER_RE.match(value))
+    return bool(_ENV_ASSIGN_PREFIX_RE.search(prefix.rstrip(" \t")))
+
+
+def _mask_literal(match) -> str | None:
+    """Config values are literals: mask them even when they look like a call or dotted name."""
+    if _REFERENCE_RE.fullmatch(match.group(3).rstrip(",;)")):
+        return None
+    return _mask_env_assignment(match)
 
 
 def _mask_env_line(match) -> str | None:
-    """In a .env file a password may hold a bracket: NAME=ab(cd is not a call, NAME=ab(cd) may be."""
-    if match.group(1).isupper() and match.group(3)[-1] not in ")]};" and not _REFERENCE_RE.fullmatch(match.group(3)):
-        return _mask_env_assignment(match)
-    return _mask_unless_code(match)
+    """A .env or properties line is literal, but an indented keyword argument is code."""
+    name = match.group(1)
+    if name[:1] in "+-":
+        name = name[1:]
+    indent = name[:len(name) - len(name.lstrip(" \t"))]
+    value = match.group(3)
+    if indent and (len(indent) > 1 or value.rstrip().endswith(",")) and _is_code(name.lstrip(" \t"), value):
+        return None
+    return _mask_literal(match)
+
+
+def _mask_env_assignments(text: str) -> tuple[str, int]:
+    """Mask assignments unless they are code; one scan tracks whether each match is inside a string."""
+    parts, done, count = [], 0, 0
+    quote, escaped, scan = "", False, 0
+    for match in _ENV_ASSIGN_RE.finditer(text):
+        if match.start() < done:
+            continue
+        while scan < match.start():
+            ch = text[scan]
+            scan += 1
+            if ch == "\n":
+                quote, escaped = "", False
+            elif escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in "\"'`":
+                quote = ch
+        value = match.group(3)
+        if _REFERENCE_RE.fullmatch(value.rstrip(",;)")):
+            continue
+        if _is_code(match.group(1), value) and not quote and not _is_config_assignment(match):
+            continue
+        replacement = _mask_env_assignment(match)
+        if replacement is not None:
+            parts += [text[done:match.start()], replacement]
+            done, count = match.end(), count + 1
+    if not count:
+        return text, 0
+    return "".join([*parts, text[done:]]), count
 
 
 def _mask_random(match) -> str | None:
@@ -2872,15 +2944,15 @@ _SECRET_RULES = (
     ("ENV_SECRET", _QUOTED_SECRET_RE, _mask_quoted_secret),
     ("ENV_SECRET", _ARGUMENT_SECRET_RE, _mask_named_argument),
     ("ENV_SECRET", _SETTER_RE, _mask_quoted_secret),
-    ("ENV_SECRET", _ENV_ASSIGN_RE, _mask_unless_code),
+    ("ENV_SECRET", _ENV_ASSIGN_RE, None),
     ("ENV_SECRET", _KEY_HEADER_RE, _mask_env_assignment),
     ("ENV_SECRET", _YAML_LINE_RE, _mask_yaml_secret),
     ("ENV_SECRET", _INLINE_SECRET_RE, _mask_inline_secret),
     ("ENV_SECRET", _KEYISH_RE, _mask_random),
-    ("ENV_SECRET", _FLAG_RE, _mask_unless_code),
-    ("ENV_SECRET", _DOCKER_ENV_RE, _mask_unless_code),
-    ("ENV_SECRET", _XML_RE, _mask_unless_code),
-    ("ENV_SECRET", _PAIR_RE, _mask_unless_code),
+    ("ENV_SECRET", _FLAG_RE, _mask_literal),
+    ("ENV_SECRET", _DOCKER_ENV_RE, _mask_literal),
+    ("ENV_SECRET", _XML_RE, _mask_literal),
+    ("ENV_SECRET", _PAIR_RE, _mask_literal),
 )
 
 
@@ -2917,7 +2989,10 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
         note(kind, count)
 
     for kind, regex, callback in _SECRET_RULES:
-        masked, count = _mask_with_callback(masked, regex, callback)
+        if callback is None:
+            masked, count = _mask_env_assignments(masked)
+        else:
+            masked, count = _mask_with_callback(masked, regex, callback)
         note(kind, count)
     masked, count = _mask_expressions(masked)
     note("ENV_SECRET", count)

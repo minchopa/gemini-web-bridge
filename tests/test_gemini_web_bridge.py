@@ -1802,6 +1802,28 @@ class TestSecretShield(BridgeTestCase):
         app_password = "abcd efgh ijkl " + "mnop"
         self.assertHidden(f"SMTP_PASSWORD={app_password}", app_password)
 
+    def test_config_literals_that_look_like_calls_or_dotted_names_are_masked(self):
+        paren = "Summer(" + self.VALUE + ")"
+        dotted = "Correct.Horse.Battery"
+        for text, secret in (
+                (f"DB_PASSWORD={paren}", paren), (f"export DB_PASSWORD={paren}", paren),
+                (f"  export DB_PASSWORD={paren}", paren), (f"DB_PASSWORD = {paren}", paren),
+                (f"Environment=DB_PASSWORD={paren}", paren), (f"docker run -e DB_PASSWORD={paren} app", paren),
+                (f"--password={paren}", paren), (f"mysql --password {paren} db", paren),
+                (f"ENV DB_PASSWORD {paren}", paren), (f"<password>{paren}</password>", paren),
+                (f"- name: DB_PASSWORD\n  value: {paren}", paren),
+                (f"spring.datasource.password={dotted}", dotted), (f"db_password={dotted}", dotted),
+                (f"- name: DB_PASSWORD\n  value: {dotted}", dotted),
+                (f'log.info("DB_PASSWORD={paren}")', paren), (f"target = 'DB_PASSWORD={paren}'", paren)):
+            with self.subTest(text=text):
+                self.assertHidden(text, secret)
+        for text in ("token = getToken(x)", 'API_KEY = os.environ["GITHUB_TOKEN"]',
+                     'API_KEY = os.getenv("GEMINI_API_KEY")', "    token=self.token,",
+                     '+        api_key=os.environ.get("API_KEY"),', '    token=response.json()["token"],',
+                     "    password=self._password(),", "    auth_token=get_token(),", "    token=tokens[index],"):
+            with self.subTest(text=text):
+                self.assertEqual(g.mask_secrets(text), (text, 0, []))
+
     def test_code_that_handles_secrets_stays_readable(self):
         for text in ('token = os.environ["GITHUB_TOKEN"]', 'password = getpass.getpass("Password: ")',
                      "self.password = settings.db_password", 'api_key = os.getenv("GEMINI_API_KEY")',
