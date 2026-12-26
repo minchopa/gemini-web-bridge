@@ -288,8 +288,17 @@ def _try_lock(profile_dir: Path):
 
 
 def _open_locked(path: Path):
-    # Windows: open without truncating, since another process may hold a byte-range lock on it.
-    handle = open(path, "a" if IS_WINDOWS else "w")
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            # Windows: open without truncating, since another process may hold a byte-range lock on it.
+            handle = open(path, "a" if IS_WINDOWS else "w")
+            break
+        except PermissionError:
+            # Windows also refuses for the moment in which another process deletes the file.
+            if not IS_WINDOWS or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
     try:
         _lock_nonblocking(handle)
     except OSError:
@@ -3333,6 +3342,8 @@ def _request_lock(profile_dirs, key: str):
                 handle = _open_locked(path)
                 if handle is None:
                     free = False
+                    if IS_WINDOWS:  # the holder could not delete the file if it finished while we had it open
+                        _unlink_if_closed(path)
                     break
                 held.append((path, handle))
                 try:  # the last holder may have deleted the file between our open and our lock
@@ -3348,8 +3359,13 @@ def _request_lock(profile_dirs, key: str):
                 path.unlink(missing_ok=True)
             handle.close()
             if IS_WINDOWS:
-                with contextlib.suppress(OSError):
-                    path.unlink()
+                _unlink_if_closed(path)
+
+
+def _unlink_if_closed(path: Path) -> None:
+    """Windows only: there the delete fails while any process, such as the lock's holder, has the file open."""
+    with contextlib.suppress(OSError):
+        path.unlink()
 
 
 def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str,
