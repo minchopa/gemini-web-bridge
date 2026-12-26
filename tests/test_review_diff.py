@@ -165,7 +165,8 @@ class RepoCase(unittest.TestCase):
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
-                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+                        "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                        *args], check=True, capture_output=True)
 
     def write(self, name, text):
         path = self.repo / name

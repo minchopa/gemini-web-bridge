@@ -2525,7 +2525,7 @@ _ASSIGNED_RE = re.compile(rf"(?i){_NAME}{_NAME_END}{_TYPE}?\s*(?::=|=(?![=>])|:)
 _EXPRESSION_TOKEN_RE = re.compile(rf"{_STRING}|[(\[{{]|[)\]}}]|[,;\n]|[^\"'`\\()\[\]{{}},;\n]{{1,100}}+|\\+")
 _PUNCTUATION = frozenset("()[]{},;\n")
 _QUOTE_RE = re.compile(r"\\*[\"'`]")
-EXPRESSION_CHARS, EXPRESSION_TOKENS = 1000, 120
+EXPRESSION_CHARS, EXPRESSION_TOKENS, EXPRESSION_DEPTH = 1000, 120, 20
 # The value of these calls is their argument, not something looked up by it.
 _WRAPPER_RE = re.compile(
     r"(?i)(?:^|[^\w])(?:SecretStr|SecretBytes|str|string|bytes|\[\]byte|byte|from|from_?str|b64decode|a85decode|atob|decode"
@@ -2778,12 +2778,18 @@ def _mask_expressions(text: str) -> tuple[str, int]:
             if token.start() - start > EXPRESSION_CHARS or number > EXPRESSION_TOKENS:
                 break
             raw = token.group(0)
-            if raw not in _PUNCTUATION and not _QUOTE_RE.match(raw):
+            if raw not in _PUNCTUATION and raw[0] not in "\"'`\\" or raw.isspace() and depth:
                 continue
             if raw in "([{":
+                if len(depth) >= EXPRESSION_DEPTH:
+                    break
+                if not all(depth):  # inside some other call, where nothing below matters
+                    depth.append("")
+                    continue
                 before = text[max(start, token.start() - 60):token.start()].rstrip()
-                opened = not re.search(r"[\w)\]?.]$", before) if raw != "{" else before.endswith("string")
-                wrapped = raw == "(" and _WRAPPER_RE.search(before)
+                called = before != "" and (before[-1].isalnum() or before[-1] in "_)]?.")
+                opened = not called if raw != "{" else before.endswith("string")
+                wrapped = raw == "(" and called and _WRAPPER_RE.search(before)
                 depth.append("wrapped" if wrapped else raw if opened else "")
             elif raw in ")]}":
                 if not depth:
@@ -2792,12 +2798,15 @@ def _mask_expressions(text: str) -> tuple[str, int]:
             elif raw in ",;\n":
                 if not depth:
                     break
-            else:
-                before = text[max(last[0] if last else start, token.start() - 60):token.start()].strip(" \t\r\n+-")
-                if last and not before:
+            elif _QUOTE_RE.match(raw):
+                own = all(depth)  # not an argument of some other call
+                before = text[max(last[0] if last else start, token.start() - 60):token.start()].strip(" \t\r\n+-") if own else ""
+                if last and not depth and re.search(r"[\w)\]]\s*=$", before):
+                    break  # the next assignment on the same line has its own turn
+                if not own:
+                    inside = False
+                elif last and not before:
                     inside = last[1]  # "one part" "another part"
-                elif not all(depth):
-                    inside = False  # an argument of some other call
                 elif before.endswith(","):  # an item of a list; names of secrets are not secrets
                     inside = depth[-1:] in (["["], ["{"]) and not _is_name(raw)
                 elif before.endswith(("(", "[", "{")):
@@ -2805,8 +2814,8 @@ def _mask_expressions(text: str) -> tuple[str, int]:
                 else:
                     inside = bool(_BEFORE_VALUE_RE.search(before))
                 last = (token.end(), inside)
-                if text[token.end():token.end() + 1] == ":":
-                    continue  # a key in a dictionary
+                if len(raw) < (9 if inside else 17) or text[token.end():token.end() + 1] == ":":
+                    continue  # too short, or a key in a dictionary
                 masked = _mask_string(raw) if inside or _looks_random(_split_string(raw)[1]) else None
                 if masked:
                     parts += [text[done:token.start()], masked]
