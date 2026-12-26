@@ -1963,6 +1963,24 @@ class TestSendOnlyOnce(BridgeTestCase):
         self.assertGreater(sum(int(out) for out, _ in outs), 0)
         self.assertEqual(list(folder.glob("request-*.lock")), [])
 
+    def test_windows_refusing_a_file_that_is_being_deleted_is_waited_out(self):
+        path = Path(tempfile.mkdtemp()) / "request-k.lock"
+        refused = PermissionError(13, "Permission denied")
+        with mock.patch.object(g, "IS_WINDOWS", True), mock.patch.object(g.time, "sleep"):
+            with mock.patch.object(g, "open", create=True, side_effect=[refused, refused, open(path, "a")]):
+                handle = g._open_locked(path)
+            self.assertIsNotNone(handle)
+            handle.close()
+            with mock.patch.object(g, "open", create=True, side_effect=refused), \
+                    mock.patch.object(g.time, "monotonic", side_effect=[0, 1, 3]), \
+                    self.assertRaises(PermissionError):  # a folder that is really closed to us
+                g._open_locked(path)
+        with mock.patch.object(g, "IS_WINDOWS", False), \
+                mock.patch.object(g, "open", create=True, side_effect=refused) as opened, \
+                self.assertRaises(PermissionError):
+            g._open_locked(path)
+        self.assertEqual(opened.call_count, 1)
+
     def test_a_send_without_an_answer_is_not_repeated(self):
         for failure in ({"error": "timeout", "sent": True}, {"error": "send_unconfirmed", "send_unclear": True},
                         {"error": "interrupted", "send_unclear": True}, {"error": "bridge_failed", "sent": True}):
