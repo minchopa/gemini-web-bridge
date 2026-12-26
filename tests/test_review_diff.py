@@ -470,7 +470,7 @@ class TestCollectDiff(RepoCase):
     def test_included_and_worktree_filters_do_not_run(self):
         marker = self.tmp / "ran"
         include = self.tmp / "extra.cfg"
-        include.write_text(f'[filter "inc"]\n\tclean = touch {marker}; cat\n', encoding="utf-8")
+        self.git("config", "--file", str(include), "filter.inc.clean", f"touch {marker}; cat")
         self.write(".gitattributes", "*.py filter=inc\n*.txt filter=wt\n")
         self.write("notes.txt", "n = 1\n")
         self.commit("attributes")
@@ -637,7 +637,9 @@ class TestCollectDiff(RepoCase):
         blob = subprocess.run(
             ["git", "-C", str(self.repo), "rev-parse", "HEAD:app.py"],
             check=True, capture_output=True, text=True).stdout.strip()
-        (self.repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        obj = self.repo / ".git" / "objects" / blob[:2] / blob[2:]
+        obj.chmod(0o600)
+        obj.unlink()
         self.git("config", "extensions.partialClone", "origin")
         self.git("config", "remote.origin.promisor", "true")
         self.git("config", "remote.origin.url", "ssh://example.com/repo.git")
