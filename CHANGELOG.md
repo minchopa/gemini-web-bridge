@@ -2,6 +2,30 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - 전체 점검
+
+보안
+
+- `review-diff`: 저장소 안에 커밋된 가짜 git 폴더를 가리키면 그 설정에 적힌 명령이 실행될 수 있던 문제를 고쳤습니다. fsmonitor와 훅도 실행하지 않습니다.
+- `review-diff`: 파일이 같은 이름의 폴더로 바뀌면 그 안의 `.env`나 개인 키까지 보내던 문제를 고쳤습니다.
+- `review-diff`: 여러 줄 비밀값의 가운데 줄만 바뀌면 가리지 못하던 문제를 고쳤습니다. 파일 전체를 함께 보고 판단합니다.
+- MCP `ask_gemini`: `.env`가 다른 이름의 파일을 가리키는 링크이거나 파일이 `secrets/` 같은 폴더에 있으면 보내던 문제를 고쳤습니다.
+- 더 가리는 것: `headers["Authorization"]`, `KEY || "값"`과 `getenv("이름", "값")`의 기본값, `SecretStr("값")`, 목록과 여러 줄 문자열, `--password 값`, Dockerfile의 `ENV 이름 값`, XML, Kubernetes의 `name`/`value`, 따옴표가 든 `.env` 값, 무작위로 보이는 `*_KEY`·`*_PAT` 값, Slack 웹훅·SendGrid·Vault·DigitalOcean·Telegram·Stripe 테스트 키.
+- 이름으로 막는 파일에 `.env-*`, `id_rsa.bak`, `*.jks`, `*.keystore`, `*.kdbx`, `*.tfvars`, `.htpasswd`, `.vault-token`, `.my.cnf`, `auth.json` 등을 추가했습니다.
+
+동작
+
+- `token = getToken(x)`처럼 비밀값을 다루기만 하는 코드는 가리지 않습니다. 리뷰할 코드가 덜 지워집니다. 개인 키의 BEGIN·END 문구만 적힌 코드도 사이의 코드를 지우지 않습니다.
+- 특정 입력(빈칸이 많은 YAML, 역슬래시가 이어진 문자열)에서 가리기가 끝나지 않던 문제를 고쳤습니다.
+- 취소가 여러 번 이어지면 보낸 기록이 남지 않아 같은 요청이 다시 전송되던 문제와, `--source both`에서 한쪽만 답했을 때 다시 보내던 문제를 고쳤습니다.
+- `fetch`: 페이지의 답변 끝 표시를 확인했을 때만 `complete: true`입니다. 표시 없이 글이 한동안 그대로면 `status: unconfirmed`, `complete: false`입니다.
+- 공홈이 답하면 시스템 지시문을 쓰지 못했다는 뜻으로 `system_instruction_applied: false`를 넣습니다.
+- `review-diff --commit`: 얕은 클론에서 저장소 전체를 변경으로 보내던 문제를 고쳤습니다. 빈 `--base`·`--commit`은 오류입니다.
+- `review-diff`: git 훅이 넘긴 `GIT_DIR` 때문에 `--repo`와 다른 저장소를 읽던 문제를 고쳤습니다.
+- 결과의 `diff` 목록은 각각 100개까지만 넣고, 전체 개수는 `files_count`, `excluded_count`, `untracked_not_reviewed_count`에 넣습니다.
+- API가 오류 응답을 보내다 끊겨도 JSON 결과를 돌려줍니다.
+- 설치된 Chromium이 여러 개면 가장 새 빌드를 씁니다. macOS의 `setup`은 쓸 수 없는 Chromium을 내려받기 전에 멈춥니다.
+
 ## Unreleased - 비밀값과 중복 전송
 
 - 가리지 못하던 비밀값을 가립니다: JSON·YAML·코드의 `이름: 값`, `X-Api-Key`·`Cookie`·`Authorization: Basic` 헤더, `ENCRYPTION_KEY`·`DB_PASS` 등의 이름, GitLab·Hugging Face·Groq·Google OAuth 등의 토큰, `https://토큰@호스트`.

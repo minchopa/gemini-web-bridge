@@ -109,7 +109,7 @@ BRIDGE = _default_bridge_home()
 def _chrome_glob(windows: bool | None = None) -> str:
     windows = IS_WINDOWS if windows is None else windows
     # Playwright ships chrome-win/chrome.exe (older) or chrome-win64/chrome.exe (newer) on Windows.
-    return "chromium-*/chrome-win*/chrome.exe" if windows else "chromium-*/chrome-linux64/chrome"
+    return "chromium-*/chrome-win*/chrome.exe" if windows else "chromium-*/chrome-linux*/chrome"
 
 
 def _playwright_cache_dir(environ=None, windows: bool | None = None) -> Path:
@@ -122,6 +122,14 @@ def _playwright_cache_dir(environ=None, windows: bool | None = None) -> Path:
     return HOME / ".cache" / "ms-playwright"
 
 
+def _chromium_builds(folder: Path, pattern: str) -> list[Path]:
+    """Newest first. chromium-1000 is newer than chromium-999."""
+    def build(path: Path) -> int:
+        number = path.relative_to(folder).parts[0].rpartition("-")[2]
+        return int(number) if number.isdecimal() else -1
+    return sorted(folder.glob(pattern), key=lambda path: (build(path), str(path)), reverse=True)
+
+
 def _find_chrome_candidates(windows: bool | None = None) -> list[Path]:
     """Chromium binaries, best first: $GEMINI_BRIDGE_CHROME, then a chromium-* folder in the
     data folder (and the script folder when they differ), then Playwright's download cache (~/.cache/ms-playwright on Linux,
@@ -131,12 +139,12 @@ def _find_chrome_candidates(windows: bool | None = None) -> list[Path]:
     if explicit:
         found.append(Path(explicit).expanduser())
     pattern = _chrome_glob(windows)
-    found += sorted(BRIDGE.glob(pattern), reverse=True)
+    found += _chromium_builds(BRIDGE, pattern)
     script_dir = Path(__file__).resolve().parent
     if script_dir != BRIDGE:
         # On Windows BRIDGE is %LOCALAPPDATA%\gemini-web-bridge, so also look next to the script.
-        found += sorted(script_dir.glob(pattern), reverse=True)
-    found += sorted(_playwright_cache_dir(windows=windows).glob(pattern), reverse=True)
+        found += _chromium_builds(script_dir, pattern)
+    found += _chromium_builds(_playwright_cache_dir(windows=windows), pattern)
     return [p for p in found if p.is_file()]
 
 
@@ -2445,10 +2453,15 @@ _SECRET_PATTERNS = tuple((kind, re.compile(pattern, re.ASCII)) for kind, pattern
     ("GOOGLE_OAUTH", r"\b(?:GOCSPX-[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z._-]{10,})"),
     ("AWS_ACCESS_KEY", r"\b(?:AKIA[0-9A-Z]{8,}|ASIA[0-9A-Z]{12,})\b"),
     ("SLACK_TOKEN", r"\b(?:xox[baprs]|xapp)-[A-Za-z0-9-]{6,}\b"),
-    ("STRIPE_KEY", r"\b(?:sk_live_|rk_live_)[A-Za-z0-9]{6,}\b"),
+    ("STRIPE_KEY", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{6,}\b"),
     ("WEBHOOK_SECRET", r"\bwhsec_[A-Za-z0-9+/=]{10,}"),
     ("HUGGINGFACE_TOKEN", r"\bhf_[A-Za-z0-9]{20,}"),
     ("GROQ_KEY", r"\bgsk_[A-Za-z0-9]{20,}"),
+    ("SLACK_WEBHOOK", r"\bhooks\.slack\.com/(?:services|workflows)/[A-Za-z0-9/_-]{20,}"),
+    ("SENDGRID_KEY", r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+    ("VAULT_TOKEN", r"\bhv[sbr]\.[A-Za-z0-9_-]{20,}"),
+    ("DIGITALOCEAN_TOKEN", r"\bdo[opr]_v1_[a-f0-9]{32,}"),
+    ("TELEGRAM_TOKEN", r"\b\d{8,10}:AA[A-Za-z0-9_-]{32,}"),
     ("JWT", r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
 ))
 _PLACEHOLDER_RE = re.compile(r"\[REDACTED:(?:%s)\]" % "|".join(sorted(
@@ -2459,14 +2472,14 @@ _URL_CREDENTIALS_RE = re.compile(
     r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]*:[^\s/\"'<>]*)@", re.ASCII)
 _URL_TOKEN_RE = re.compile(r"(?i)(\b[a-z][a-z0-9+.-]{1,20}://)([^\s/@:\"'<>]{8,})@", re.ASCII)
 _BEARER_HEADER_RE = re.compile(
-    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*\\*[\"']?Bearer\s+)([^\s\"',;\\]+)", re.ASCII)
+    r"(?i)(\bAuthorization\\*[\"']?\]?\s*[:=,]\s*[bfru$]?\\*[\"'`]?Bearer\s+)([^\s\"',;\\]+)", re.ASCII)
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\bAuthorization\\*[\"']?\s*[:=,]\s*)(\\*[\"'])?(?=[^\s\"'\\])", re.ASCII)
+    r"(?i)(\bAuthorization\\*[\"']?\]?\s*[:=,]\s*(?:[bfru$](?=[\"']))?)(\\*[\"'])?(?=[^\s\"'\\])", re.ASCII)
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)((?:Basic|Digest|Token|ApiKey|Api-Key|Key|Negotiate|NTLM|Hawk|OAuth|SSWS|GenieKey|AWS4-HMAC-SHA256|"
     r"SharedKey(?:Lite)?|SharedAccessSignature)\s+)(?=\S)")
 _COOKIE_HEADER_RE = re.compile(
-    r"(?i)(\b(?:Set-)?Cookie2?\\*[\"']?\s*:\s*)(\\*[\"'])?(?=[^\s=;,\"'(){}\\]+=[^\s=])", re.ASCII)
+    r"(?i)(\b(?:Set-)?Cookie2?\\*[\"']?\]?\s*(?:[:=]|(?<=[\"']),|(?<=[\"']\s),)\s*(?:[bfru$](?=[\"']))?)(\\*[\"'])?(?=[^\s=;,\"'(){}\\]+=[^\s=])", re.ASCII)
 
 _LINE_RE = re.compile(r"[^\r\n]*")
 _WORD_RE = re.compile(r"[^ ]+")
@@ -2474,26 +2487,71 @@ _QUOTE_BEFORE_RE = re.compile(r"(?:\\*[\"'])?\Z")
 
 # Names whose value is a secret. TOKEN(?!IZ): a tokenizer is not one.
 _SECRET_WORDS = (r"API[_-]?KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE|TOKEN(?!IZ)|[_-](?:PASS|PWD)(?![A-Z])|"
+                 r"(?<![A-Z0-9])(?:DB|PG|MYSQL|SMTP|FTP|USER|ROOT|ADMIN)?(?:PASS|PWD)(?![A-Z0-9_-])|"
                  r"(?:ACCESS|PRIVATE|AUTH|ENCRYPTION|SIGNING|ACCOUNT)[_-]?KEY|SESSION[_-]?COOKIE|AMZ-SIGNATURE")
 # Variables a browser is not given: the names above, cookies and addresses that usually hold a password.
 _SECRET_ENV_RE = re.compile(
-    rf"{_SECRET_WORDS}|COOKIE|CREDENTIAL|CONNECTION_?STRING|(?:^|_)DSN$|"
+    rf"{_SECRET_WORDS}|COOKIE|CREDENTIAL|CONNECTION_?STRING|_(?:KEY|PAT)S?$|(?:^|_)DSN$|"
     r"(?:DATABASE|DB|POSTGRES(?:QL)?|PG|MYSQL|MARIADB|MONGO(?:DB)?|REDIS|AMQP|RABBITMQ|BROKER)_?(?:URL|URI)", re.IGNORECASE)
 _NAME = rf"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*?(?:{_SECRET_WORDS}))[A-Za-z0-9_-]++"
 _NAME_END = r"\\*[\"'`]?\]?"  # {"name": ...}, {\"name\": ...}, environ["NAME"] = ...
 # A whole .env or .properties line, also as an added or removed line of a diff: the value runs to the
-# next space, so "," ";" "#" inside it are masked too.
+# next space, so "," ";" "#" and quotes inside it are masked too.
 _ENV_LINE_RE = re.compile(
     rf"(?im)^([+-]?[ \t]*(?:export[ \t]+)?(?=[A-Z0-9_.-]*?(?:{_SECRET_WORDS}))[A-Z0-9_.-]++)(=)"
-    r"([^\s\"'#][^\s\"']*)(?=[ \t]*(?:#.*)?\r?$)")
+    r"((?![bfru]{1,2}[\"'])[^\s\"'#]\S*)(?=[ \t]*(?:#.*)?\r?$)")
 # 8 characters in the pattern itself: a short value must not use up the name of the next one (a = b = ...).
 _ENV_ASSIGN_RE = re.compile(rf"(?i)({_NAME}{_NAME_END})(\s*=(?![=>])\s*)([^\s\"'#;,]{{8,}})")
-# name = "...", "name": "...", name := '...', name: str = "...", if name == "...". A string cut off
-# before its closing quote runs to the end of the line.
+# A type between the name and its value: name: str = ..., name: &str = ..., name string = ...
+_TYPE = (r"(?:\s*:\s*(?:&(?:'static\s+)?(?:mut\s+)?)?[A-Z_][A-Z0-9_.\[\]|, ]{0,40}?|[ \t]+(?:\*?string|\[\]byte|\[\]string))")
+_STRING = (r"(?:\"\"\"(?:[^\"]|\"(?!\"\")){0,10000}+\"\"\"|'{3}(?:[^']|'(?!'{2})){0,10000}+'{3}"
+           r"|\\+\"(?:[^\\\r\n]|\\++(?!\"))*+(?:\\+\")?|\\+'(?:[^\\\r\n]|\\++(?!'))*+(?:\\+')?"
+           r"|\"(?:\\.|[^\"\\\r\n])*\"?|'(?:\\.|[^'\\\r\n])*'?|`[^`]*`?)")
+_RUST_RAW = r"#\"(?:[^\"]|\"(?!#)){0,2000}+\"#"
+# name = "...", "name": "...", name := '...', name: str = "...", if name == "...", env.NAME || "...".
+# A string cut off before its closing quote runs to the end of the line.
 _QUOTED_SECRET_RE = re.compile(
-    rf"(?i)({_NAME}{_NAME_END})((?:\s*:\s*[A-Z_][A-Z0-9_.\[\]|, ]{{0,40}}?)?\s*(?::=|=>|[!=]==?|[:=])\s*[bfru@$]{{0,2}})"
-    r"(\"\"\"[^\"]*\"\"\"|\\+\"(?:(?!\\+\")[^\r\n])*(?:\\+\")?|\\+'(?:(?!\\+')[^\r\n])*(?:\\+')?"
-    r"|\"(?:\\.|[^\"\\\r\n])*\"?|'(?:\\.|[^'\\\r\n])*'?|`[^`]*`?)")
+    rf"(?i)({_NAME}{_NAME_END})((?:{_TYPE}?\s*(?::=|=>|[!=]==?|[:=])|[)\]]{{0,2}}\s*(?:\|\|=?|\?\?=?|\?:|\bor\b))"
+    rf"\s*[bfru@$]{{0,2}})({_RUST_RAW}|{_STRING})")
+# The name as the first argument: getenv("NAME", "..."), define('NAME', '...'), config("NAME", default="...").
+_ARGUMENT_SECRET_RE = re.compile(
+    rf"(?i)(\(\s*[\"'`]{_NAME}[\"'`])(\s*,\s*(?:[A-Z_]+\s*=\s*)?[bfru@$]{{0,2}})({_STRING})")
+# setPassword("..."), .withToken("...")
+_SETTER_RE = re.compile(
+    rf"(?i)(\b(?:set|with)_?(?=[A-Z0-9_]*?(?:{_SECRET_WORDS}))[A-Z0-9_]++)(\s*\(\s*[bfru@$]{{0,2}})({_STRING})")
+# name = <code>: the strings in it are looked at one by one, see _mask_expressions.
+_ASSIGNED_RE = re.compile(rf"(?i){_NAME}{_NAME_END}{_TYPE}?\s*(?::=|=(?![=>])|:)[ \t]*")
+# The last two alternatives step over other code in small pieces, so that the scan can stop anywhere.
+_EXPRESSION_TOKEN_RE = re.compile(rf"{_STRING}|[(\[{{]|[)\]}}]|[,;\n]|[^\"'`\\()\[\]{{}},;\n]{{1,100}}+|\\+")
+_PUNCTUATION = frozenset("()[]{},;\n")
+_QUOTE_RE = re.compile(r"\\*[\"'`]")
+EXPRESSION_CHARS, EXPRESSION_TOKENS = 1000, 120
+# The value of these calls is their argument, not something looked up by it.
+_WRAPPER_RE = re.compile(
+    r"(?i)(?:^|[^\w])(?:SecretStr|SecretBytes|str|string|bytes|\[\]byte|byte|from|from_?str|b64decode|a85decode|atob|decode"
+    r"|encode|unhexlify|fromhex|requireNonNull|Some|Password|Secret|trim|strip|valueOf)$")
+_BEFORE_VALUE_RE = re.compile(r"(?:^|\|\||\?\??|\?[^?]*:|[^\w](?:or|else)|\bdefault\s*=)$")
+# getenv("NAME", "..."), but not log.info("token", "...")
+_NAMED_ACCESS_RE = re.compile(
+    r"(?i)(?:get|env|fetch|pop|define|set|default|header|append|add|config|propert|put|store|param)\w*\s*$")
+# getenv(...), settings.api_key and ${NAME} are code; the review needs to see it.
+_CALL_RE = re.compile(r"[!&*(]*[A-Za-z_]\w*(?:(?:\.|\?\.|::|->)[A-Za-z_]\w*)*[(\[](?=[\w\"'`()\[\]{&*$.-]|$)")
+_DOTTED_RE = re.compile(r"[!&*]?[A-Za-z_]+(?:(?:\.|\?\.|::|->)[A-Za-z_]+)+[)\]},;]*")
+_REFERENCE_RE = re.compile(r"\$\{\{?\s*[\w.]*\s*\}?\}?|\$[A-Z_]{2,}|\$\([^)]*\)?|%[A-Z_]+%|<[\w -]+>")
+# STRIPE_KEY and GH_PAT hold secrets, SORT_KEY and CACHE_KEY do not: only a value that looks random counts.
+_KEYISH_RE = re.compile(
+    rf"(?i)((?<![A-Z0-9_-])[A-Z0-9_-]*?(?:_|-)(?:KEY|PAT)S?{_NAME_END}(?![A-Z0-9_-]))"
+    r"(\s*(?::=|[:=])\s*\\*[\"'`]?(?:base64:)?)([A-Z0-9+/=_.~-]{16,}+)(?![(\[])")
+# mysql --password value, Dockerfile: ENV NAME value
+_FLAG_RE = re.compile(rf"(?i)((?<!\S)--(?=[a-z0-9-]*?(?:{_SECRET_WORDS}))[a-z0-9-]++)([ \t]+)([^\s\"'-][^\s\"']{{7,}})")
+_DOCKER_ENV_RE = re.compile(rf"(?im)^([+ -]?[ \t]*(?:ENV|ARG)[ \t]+{_NAME})([ \t]+)([^\s\"'=]\S{{7,}})")
+_XML_RE = re.compile(rf"(?i)(<(?:[A-Z0-9_.-]+:)?{_NAME}(?:\s[^<>]{{0,200}})?>)(\s*)([^\s<>{{][^\s<>]{{7,}})(?=\s*</)")
+# name: DB_PASSWORD / value: "..." in Kubernetes and JSON, <add key="ApiKey" value="..."/> in XML
+_PAIR_RE = re.compile(
+    rf"(?i)(\b(?:name|key|id)[\"']?\s*[:=]\s*[\"']?(?:[A-Z0-9_]+[.:/])*{_NAME}[\"']?)"
+    r"(\s*,?[ \t]*(?:\r?\n[+ -]?)?\s*[\"']?value[\"']?\s*[:=][ \t]*[\"']?)([^\s\"'<>,}]{8,})")
+# An app password as Google shows it: four groups of four letters.
+_APP_PASSWORD_RE = re.compile(rf"(?i)({_NAME}{_NAME_END})([ \t]*[:=][ \t]*[\"']?)([a-z]{{4}}(?:[ ][a-z]{{4}}){{3}})\b")
 # name: value without quotes, as a whole YAML or header line.
 _YAML_LINE_RE = re.compile(
     rf"(?im)^([+-]?[ \t]*(?:-[ ]+)?[\"']?(?:[A-Z0-9_-]+\.)*{_NAME}[\"']?)([ \t]*:[ \t]+)"
@@ -2501,7 +2559,7 @@ _YAML_LINE_RE = re.compile(
 # The lines under "name: |", blank ones included. Group 1 is the first column, which is the sign in a diff.
 _YAML_BLOCK_RE = re.compile(
     rf"(?im)^([+ -])?([ \t]*)((?:-[ ]+)?[\"']?{_NAME}[\"']?[ \t]*:[ \t]*[|>][+-]?\d?[+-]?[ \t]*(?:#[^\n]*)?\r?\n)"
-    r"((?:(?:[+ -]?[ \t]*\r?\n)*(?(1)[+ -]|[+ -]?)\2[ \t]+\S[^\n]*(?:\n|\Z))+)")
+    r"((?:(?:[+ -]?+[ \t]*+\r?\n)*+(?(1)[+ -]|[+ -]?)\2[ \t]+\S[^\n]*(?:\n|\Z))+)")
 # The same inside a line. Without quotes it may be code, so only a value with a digit counts.
 _INLINE_SECRET_RE = re.compile(
     rf"(?i)({_NAME}{_NAME_END})([ \t]*:[ \t]*)((?:\[REDACTED:[^\]\s]*\]|[^\s\"'#;,(){{}}\[\]`\\])++)(?!\()")
@@ -2519,8 +2577,6 @@ _PRIVATE_KEY_START_RE = re.compile(
     r"(?<![A-Za-z0-9+/])(?:b3BlbnNzaC1rZXkt|MII[A-Za-z0-9+/]{1,6}IBAAK[BC]|"
     r"MII[A-Za-z0-9+/]{1,5}IBADANBgkqhkiG9w0BAQEFAASC|MHcCAQEE|MIGkAgEBBD|MIHcAgEBBE|"
     r"MI[GH][A-Za-z0-9+/]AgEAM[A-Za-z0-9+/]{2,4}GByqGSM49|MC4CAQAwBQYDK2V)")
-_KEY_LINE_JUNK_RE = re.compile(r"\\[nrt]|[\s\"'`,;>#*|+\\-]+")
-_KEY_HEADER_LINE_RE = re.compile(r"[\s\"'>#*|+-]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|Subject)[ \t]*:", re.IGNORECASE)
 
 
 def _redacted(kind: str) -> str:
@@ -2534,7 +2590,7 @@ def _is_masked(value: str) -> bool:
 
 
 def _is_secret_value(value: str) -> bool:
-    return len(value) >= 8 and not _is_masked(value)
+    return len(value.strip("*")) >= 8 and not _is_masked(value)
 
 
 def _mask_url_credentials(match) -> str | None:
@@ -2551,8 +2607,13 @@ def _mask_url_token(match) -> str | None:
     return f"{match.group(1)}{_redacted('URL_CREDENTIALS')}@"
 
 
+def _is_template(value: str) -> bool:
+    """{token}, ${token} or %s: the code that fills in the secret, not the secret."""
+    return bool(re.fullmatch(r"\$?\{[^{}\s]*\}?|%s|%\(\w+\)s", value.rstrip("`")))
+
+
 def _mask_bearer_header(match) -> str | None:
-    if _is_masked(match.group(2)):
+    if _is_masked(match.group(2)) or _is_template(match.group(2)):
         return None
     return f"{match.group(1)}{_redacted('BEARER_TOKEN')}"
 
@@ -2582,7 +2643,7 @@ def _auth_secret(text: str, start: int, end: int) -> tuple[int, int, bool]:
     scheme = _AUTH_SCHEME_RE.match(text, start, end)
     if scheme:
         start = scheme.end()
-        return start, end, end - start >= 4 and not _is_masked(text[start:end])
+        return start, end, end - start >= 4 and not _is_masked(text[start:end]) and not _is_template(text[start:end])
     end = _WORD_RE.match(text, start, end).end()
     word = text[start:end]
     return start, end, _is_secret_value(word) and bool(re.search(r"\d", word))
@@ -2590,22 +2651,6 @@ def _auth_secret(text: str, start: int, end: int) -> tuple[int, int, bool]:
 
 def _cookie_secret(text: str, start: int, end: int) -> tuple[int, int, bool]:
     return start, end, _is_secret_value(text[start:end])
-
-
-def _key_body_length(lines) -> int:
-    """How many of these lines, from the first, look like the inside of a PEM key."""
-    count = 0
-    for number, line in enumerate(lines, 1):
-        words = [word for word in _KEY_LINE_JUNK_RE.split(line) if word]
-        if not words:
-            continue  # counts only when more key lines follow
-        base64_only = all(re.fullmatch(r"[A-Za-z0-9+/=]+", word) for word in words)
-        if (_KEY_HEADER_LINE_RE.match(line) or re.search(r"[A-Za-z0-9+/=]{40}", line)
-                or base64_only and (len(words) == 1 or min(map(len, words[:-1])) >= 16)):
-            count = number
-        else:
-            break
-    return count
 
 
 def _mask_partial_private_keys(text: str) -> tuple[str, int]:
@@ -2616,8 +2661,9 @@ def _mask_partial_private_keys(text: str) -> tuple[str, int]:
         parts, pos = [], 0
         for end in git_diff.PRIVATE_KEY_END_RE.finditer(text):
             lines = text[pos:end.start()].split("\n")
-            keep = len(lines) - _key_body_length(reversed(lines))
-            parts += ["".join(line + "\n" for line in lines[:keep]), placeholder]
+            length = git_diff.key_body_length(reversed(lines))
+            before = "".join(line + "\n" for line in lines[:-length]) if length else text[pos:end.start()]
+            parts += [before, placeholder]
             pos = end.end()
             count += 1
         text = "".join([*parts, text[pos:]])
@@ -2630,7 +2676,7 @@ def _mask_partial_private_keys(text: str) -> tuple[str, int]:
             body = begin.end() if skip else begin.start()
             limit = starts[index + 1].start() if index + 1 < len(starts) else len(text)
             lines = text[body:limit].split("\n")
-            length = _key_body_length(lines)
+            length = git_diff.key_body_length(lines)
             taken = "\n".join(lines[:length])
             parts += [text[pos:begin.start()], placeholder]
             pos = max(begin.end(), body + len(taken.rstrip("\"'`,; \t\r")))
@@ -2655,20 +2701,118 @@ def _has_private_key(text: str | None) -> bool:
         git_diff.PRIVATE_KEY_BEGIN_RE, git_diff.PRIVATE_KEY_END_RE, _PRIVATE_KEY_START_RE))
 
 
+def _is_code(name: str, value: str) -> bool:
+    """True for a call, an index, a reference or settings.api_key. NAME=some.words may be a password."""
+    call = _CALL_RE.match(value)
+    return bool(call and not _looks_random(call.group(0)[:-1]) and len(re.findall(r"\d+", call.group(0))) < 2
+                and not value.startswith("[REDACTED:", call.end() - 1)
+                or _REFERENCE_RE.fullmatch(value.rstrip(",;)"))
+                or _DOTTED_RE.fullmatch(value) and re.search(r"[a-z]", name))
+
+
+def _looks_random(value: str) -> bool:
+    return (bool(re.fullmatch(r"[\w+=.~:-][\w+/=.~:-]{15,}", value)) and bool(re.search(r"\d", value))
+            and (bool(re.search(r"[a-z]", value) and re.search(r"[A-Z]", value))
+                 or bool(re.fullmatch(r"[0-9a-f]{24,}", value, re.IGNORECASE))))
+
+
 def _mask_env_assignment(match) -> str | None:
     if not _is_secret_value(match.group(3)):
         return None
     return f"{match.group(1)}{match.group(2)}{_redacted('ENV_SECRET')}"
 
 
+def _mask_unless_code(match) -> str | None:
+    return None if _is_code(match.group(1), match.group(3)) else _mask_env_assignment(match)
+
+
+def _mask_env_line(match) -> str | None:
+    """In a .env file a password may hold a bracket: NAME=ab(cd is not a call, NAME=ab(cd) may be."""
+    if match.group(1).isupper() and match.group(3)[-1] not in ")]};" and not _REFERENCE_RE.fullmatch(match.group(3)):
+        return _mask_env_assignment(match)
+    return _mask_unless_code(match)
+
+
+def _mask_random(match) -> str | None:
+    return _mask_env_assignment(match) if _looks_random(match.group(3)) else None
+
+
+def _split_string(raw: str) -> tuple[str, str, str]:
+    """(opening quote, content, closing quote or "" when the string is cut off)."""
+    quote = re.match(r"\"\"\"|'{3}|#\"|\\*[\"'`]", raw).group(0)
+    end = '"#' if quote == '#"' else quote
+    closed = len(raw) >= 2 * len(quote) and raw.endswith(end)
+    return quote, raw[len(quote):len(raw) - len(end) if closed else len(raw)], end if closed else ""
+
+
+def _mask_string(raw: str) -> str | None:
+    quote, value, end = _split_string(raw)
+    return f"{quote}{_redacted('ENV_SECRET')}{end}" if _is_secret_value(value) else None
+
+
 def _mask_quoted_secret(match) -> str | None:
-    raw = match.group(3)
-    quote = re.match(r"\"\"\"|\\*[\"'`]", raw).group(0)
-    closed = len(raw) >= 2 * len(quote) and raw.endswith(quote)
-    value = raw[len(quote):len(raw) - len(quote) if closed else len(raw)]
-    if not _is_secret_value(value):
-        return None
-    return f"{match.group(1)}{match.group(2)}{quote}{_redacted('ENV_SECRET')}{quote if closed else ''}"
+    masked = _mask_string(match.group(3))
+    return masked and f"{match.group(1)}{match.group(2)}{masked}"
+
+
+def _is_name(raw: str) -> bool:
+    value = _split_string(raw)[1]
+    return bool(re.fullmatch(r"[A-Za-z]+(?:[_.-][A-Za-z]+)+", value) and re.search(_SECRET_WORDS, value, re.IGNORECASE))
+
+
+def _mask_named_argument(match) -> str | None:
+    before = match.string[max(0, match.start() - 40):match.start()]
+    return _mask_quoted_secret(match) if _NAMED_ACCESS_RE.search(before) else None
+
+
+def _mask_expressions(text: str) -> tuple[str, int]:
+    """name = <code>: mask the strings that are the value itself (a fallback, a list item, the argument of
+    SecretStr or b64decode) and any that looks random. Keys that are looked up and other arguments stay."""
+    parts, done, count = [], 0, 0
+    for match in _ASSIGNED_RE.finditer(text):
+        start = match.end()
+        if start < done:
+            continue
+        depth, last, inside = [], None, False
+        for number, token in enumerate(_EXPRESSION_TOKEN_RE.finditer(text, start)):
+            if token.start() - start > EXPRESSION_CHARS or number > EXPRESSION_TOKENS:
+                break
+            raw = token.group(0)
+            if raw not in _PUNCTUATION and not _QUOTE_RE.match(raw):
+                continue
+            if raw in "([{":
+                before = text[max(start, token.start() - 60):token.start()].rstrip()
+                opened = not re.search(r"[\w)\]?.]$", before) if raw != "{" else before.endswith("string")
+                wrapped = raw == "(" and _WRAPPER_RE.search(before)
+                depth.append("wrapped" if wrapped else raw if opened else "")
+            elif raw in ")]}":
+                if not depth:
+                    break
+                depth.pop()
+            elif raw in ",;\n":
+                if not depth:
+                    break
+            else:
+                before = text[max(last[0] if last else start, token.start() - 60):token.start()].strip(" \t\r\n+-")
+                if last and not before:
+                    inside = last[1]  # "one part" "another part"
+                elif not all(depth):
+                    inside = False  # an argument of some other call
+                elif before.endswith(","):  # an item of a list; names of secrets are not secrets
+                    inside = depth[-1:] in (["["], ["{"]) and not _is_name(raw)
+                elif before.endswith(("(", "[", "{")):
+                    inside = depth[-1:] == ["wrapped"] or not _is_name(raw)
+                else:
+                    inside = bool(_BEFORE_VALUE_RE.search(before))
+                last = (token.end(), inside)
+                if text[token.end():token.end() + 1] == ":":
+                    continue  # a key in a dictionary
+                masked = _mask_string(raw) if inside or _looks_random(_split_string(raw)[1]) else None
+                if masked:
+                    parts += [text[done:token.start()], masked]
+                    done = token.end()
+                    count += 1
+    return "".join([*parts, text[done:]]), count
 
 
 def _is_code_or_count(name: str, value: str) -> bool:
@@ -2714,12 +2858,20 @@ def _mask_with_callback(text: str, regex, callback) -> tuple[str, int]:
 
 _SECRET_RULES = (
     ("ENV_SECRET", _YAML_BLOCK_RE, _mask_yaml_block),
-    ("ENV_SECRET", _ENV_LINE_RE, _mask_env_assignment),
+    ("ENV_SECRET", _APP_PASSWORD_RE, _mask_env_assignment),
+    ("ENV_SECRET", _ENV_LINE_RE, _mask_env_line),
     ("ENV_SECRET", _QUOTED_SECRET_RE, _mask_quoted_secret),
-    ("ENV_SECRET", _ENV_ASSIGN_RE, _mask_env_assignment),
+    ("ENV_SECRET", _ARGUMENT_SECRET_RE, _mask_named_argument),
+    ("ENV_SECRET", _SETTER_RE, _mask_quoted_secret),
+    ("ENV_SECRET", _ENV_ASSIGN_RE, _mask_unless_code),
     ("ENV_SECRET", _KEY_HEADER_RE, _mask_env_assignment),
     ("ENV_SECRET", _YAML_LINE_RE, _mask_yaml_secret),
     ("ENV_SECRET", _INLINE_SECRET_RE, _mask_inline_secret),
+    ("ENV_SECRET", _KEYISH_RE, _mask_random),
+    ("ENV_SECRET", _FLAG_RE, _mask_unless_code),
+    ("ENV_SECRET", _DOCKER_ENV_RE, _mask_unless_code),
+    ("ENV_SECRET", _XML_RE, _mask_unless_code),
+    ("ENV_SECRET", _PAIR_RE, _mask_unless_code),
 )
 
 
@@ -2758,6 +2910,8 @@ def mask_secrets(text: str | None) -> tuple[str, int, list[str]]:
     for kind, regex, callback in _SECRET_RULES:
         masked, count = _mask_with_callback(masked, regex, callback)
         note(kind, count)
+    masked, count = _mask_expressions(masked)
+    note("ENV_SECRET", count)
 
     return masked, total, masked_types
 
@@ -2804,8 +2958,10 @@ class Attachment:
 # Files that hold credentials. Refused by name, with or without Secret Shield: masking cannot be
 # relied on to find every secret in them. Compared in lower case.
 SENSITIVE_ATTACHMENT_NAMES = (
-    ".env", ".env.*", "*.env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "*.pem", "*.key",
-    "*.p12", "*.pfx", "cookies.json", "session.json", "secrets*", "*cookies*",
+    ".env", ".env.*", ".env-*", ".env_*", "*.env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "id_*_sk", "id_rsa[._-]*", "id_dsa[._-]*", "id_ecdsa[._-]*", "id_ed25519[._-]*", "*.pem", "*.pem.*", "*.key", "*.key.*",
+    "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.tfvars", "*.tfvars.*", ".vault-token", ".htpasswd", ".my.cnf",
+    "cookies.json", "session.json", "auth.json", "secrets*", "*cookies*",
     ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".envrc", ".pgpass", "*.ppk",
     "credentials", "*credentials.json", "credentials.csv", "credentials.y*ml", "credentials.txt",
     "client_secret*.json", "service-account*.json", "service_account*.json", "serviceaccount*.json",
@@ -4799,8 +4955,8 @@ def _no_resend_reason(result) -> str | None:
         reason = next(filter(None, map(_no_resend_reason, parts)), None)
         if reason:
             return reason
-        if any(part.get("ok") for part in parts) and any(part.get("sent") and not part.get("ok") for part in parts):
-            return "sent_no_duplicate"  # both got the prompt and one answered: keep that answer
+        if any(part.get("ok") for part in parts):
+            return "sent_no_duplicate"  # one answered: keep that answer
         return None
     error = result.get("error")
     if error in ("no_images_found", "image_save_failed"):
@@ -5179,6 +5335,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         return await _run_single_review(prompt, model=model, wait=wait,
                                         profile_dir=profile_dir, source=src, **kwargs)
 
+    # Gemini on the web has no field for it, so the answer was written without it.
+    unused = {"system_instruction_applied": False} if system_instruction else {}
     if source == "both":
         aistudio = await single(
             "aistudio", system_instruction=system_instruction, mode="standard")
@@ -5187,6 +5345,7 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         web = await single(
             "web", system_instruction=None, mode=mode, save_images=save_images,
             require_images=require_images, temp_chat=temp_chat)
+        web.update(unused)
         return {"ok": bool(aistudio.get("ok") and web.get("ok")), "source": "both",
                 "aistudio": aistudio, "web": web}
     if source == "auto":
@@ -5212,7 +5371,7 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         fallback = await single(
             "web", system_instruction=None, mode=mode, save_images=save_images,
             require_images=require_images, temp_chat=temp_chat)
-        result = dict(fallback)
+        result = {**fallback, **unused}
         result.update({"source": "auto", "used_source": "web",
                        "fallback_triggered": True, "fallback_reason": reason})
         if primary.get("timings"):
@@ -5220,9 +5379,10 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
         if primary.get("partial_reply"):  # AI Studio wrote this much before it failed
             result["fallback_partial_reply_len"] = len(primary["partial_reply"])
         return result
-    return await single(
+    result = await single(
         source, system_instruction=system_instruction, mode=mode,
         save_images=save_images, require_images=require_images, temp_chat=temp_chat)
+    return {**result, **unused} if source == "web" else result
 
 
 async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
@@ -5526,8 +5686,12 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
             return {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
 
     async def stop(task) -> dict | None:
+        # A second Ctrl+C or cancel must not leave before the cleanup is done and the result is known:
+        # without the result nothing records that the prompt was sent, and a retry sends it again.
         task.cancel()
-        await asyncio.wait({task})
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
         return None if task.cancelled() else task.result()
 
     task = asyncio.ensure_future(guarded())
@@ -5943,6 +6107,7 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                         "detail": "conversation page did not respond",
                         "profile": alias, "source": source, "conversation_url": url}
             deadline = time.time() + max(0.0, float(wait or 0))
+            last_reply, quiet = None, 0
             while True:
                 conv_url = state.get("url") or url
                 reply = _fetch_reply_text(state, source)
@@ -5953,13 +6118,19 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                     return {**{k: failed[k] for k in ("ok", "source", "error", "detail", "conversation_url")},
                             "profile": alias, "used_profile": alias, "url": conv_url, "requested_url": url,
                             **({"partial_reply": reply} if reply else {}), "selected_model": model}
-                if reply and not stop:
-                    stopped = bool(state.get("reply_stopped"))
+                # Text without a stop button can also be a page that is still loading or an answer between
+                # two steps. Without the page's end mark, wait until it has not changed for a while.
+                quiet = quiet + 1 if reply and not stop and reply == last_reply else 0
+                last_reply = reply
+                stopped = bool(state.get("reply_stopped"))
+                finished = bool(state.get("reply_finished") or source == "web" and state.get("deep_research_report"))
+                if reply and not stop and (stopped or finished or quiet >= QUIET_POLLS_UNMARKED):
                     return {"ok": True, "source": source, "profile": alias,
                             "used_profile": alias,
                             "conversation_url": conv_url, "url": conv_url,
                             "requested_url": url,
-                            "status": "stopped" if stopped else "complete", "complete": not stopped,
+                            "status": "stopped" if stopped else "complete" if finished else "unconfirmed",
+                            "complete": finished and not stopped,
                             "in_progress": False, "timed_out": False,
                             "reply": reply, "stop_visible": False,
                             "selected_model": model}
@@ -6189,13 +6360,16 @@ def run_setup(profile: str = "default", no_sandbox: bool = False, ask=input) -> 
     def say(text: str) -> None:
         print(text, file=sys.stderr, flush=True)
 
+    if not CHROME_CANDIDATES and sys.platform == "darwin":
+        return {"ok": False, "error": "chromium_install_failed",
+                "detail": "setup cannot install Chromium on macOS; set GEMINI_BRIDGE_CHROME to use another one"}
     if not CHROME_CANDIDATES:
         say("1/3 Downloading Chromium...")
         problem = _install_chromium()
         CHROME_CANDIDATES = _find_chrome_candidates()
         if problem or not CHROME_CANDIDATES:
             return {"ok": False, "error": "chromium_install_failed",
-                    "detail": problem or "no supported Chromium for this system (Linux x86_64 and Windows only); "
+                    "detail": problem or "no supported Chromium for this system (Linux and Windows only); "
                                          "set GEMINI_BRIDGE_CHROME to use another one"}
     else:
         say("1/3 Chromium: found")
@@ -6271,12 +6445,15 @@ def _diff_text_output(result: dict) -> tuple[str, str]:
     diff = result.get("diff") or result
     notes = []
     if diff.get("target"):
-        notes.append(f"{diff['target']}: {len(diff.get('files') or [])} file(s), "
+        notes.append(f"{diff['target']}: {diff.get('files_count', 0)} file(s), "
                      f"{result.get('secrets_masked', 0)} secret(s) masked"
                      + (f", source {result['source']}" if result.get("source") else ""))
     notes += [f"not sent: {item['path']} ({item['reason']})" for item in diff.get("excluded") or []]
+    if diff.get("excluded_count", 0) > len(diff.get("excluded") or []):
+        notes.append(f"not sent: {diff['excluded_count']} files in all")
     if diff.get("untracked_not_reviewed"):
-        notes.append(f"untracked, not reviewed (git add them first): {', '.join(diff['untracked_not_reviewed'][:10])}")
+        notes.append(f"untracked, not reviewed (git add them first): {', '.join(diff['untracked_not_reviewed'][:10])}"
+                     + (f" ... {diff['untracked_not_reviewed_count']} in all" if diff["untracked_not_reviewed_count"] > 10 else ""))
     if not result.get("ok"):
         notes.append(f"error: {result.get('error')}: {result.get('detail') or ''}")
         if result.get("largest_files"):

@@ -58,12 +58,19 @@ class Tools:
         Gemini sees only the prompt and these files (at most 10), not this conversation. Secrets are
         masked and credential files are refused. Can take several minutes.
         """
+        # The path as given, so that its own name is checked and links are refused. Folder names count
+        # too: secrets/prod.txt is refused here as in a diff.
         paths = []
         for name in files or []:
             full = self._inside(name)
             if full is None:
                 return self._outside(name)
-            paths.append(full)
+            given = Path(os.path.normpath(self.root / name))
+            inside = [path.relative_to(self.root).as_posix() for path in (given, full) if path.is_relative_to(self.root)]
+            if any(bridge.git_diff.is_sensitive_path(path, bridge.SENSITIVE_ATTACHMENT_NAMES) for path in inside):
+                return {"ok": False, "error": "attachment_sensitive_name",
+                        "detail": f"this looks like a credential file and is never sent: {name[:200]}"}
+            paths.append(self.root / name)
         wait = {"api": bridge.gemini_api.API_WAIT, "aistudio": bridge.AI_STUDIO_WAIT}.get(
             self.source, bridge.DEFAULT_WAIT)
         return await bridge.run_review(prompt, source=self.source, attach=paths or None, wait=wait)

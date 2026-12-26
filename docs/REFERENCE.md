@@ -78,7 +78,7 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 
 ### Secret Shield
 
-전송 직전에 프롬프트와 시스템 지시문에서 비밀값처럼 보이는 문자열을 `[REDACTED:종류]`로 바꿉니다. 대상은 OpenAI·Anthropic·GitHub·GitLab·Google·AWS·Slack·Stripe·Hugging Face·Groq 키, JWT, PEM 개인키(BEGIN이나 END 줄이 잘린 것과 소문자 포함), 비밀 이름이 붙은 값(`KEY=값`, JSON·YAML의 `이름: 값`, 코드의 문자열), URL 안 자격증명과 토큰, `Authorization`·`Cookie`·`X-Api-Key` 헤더 등입니다. 따옴표 없는 `이름: 값`은 코드와 구분하기 어려워, 줄 전체가 그 형식이거나 값에 숫자가 있을 때만 가립니다. 공백이 든 따옴표 없는 값은 가리지 못합니다. 가린 뒤에도 개인키 조각이 보이면 `private_key_found`나 `attachment_private_key`로 멈춥니다. 기본으로 켜져 있고 `--no-secret-shield`로 끌 수 있습니다. 결과 JSON에 `secrets_masked`(개수)와 `masked_types`가 붙습니다. 이것은 안전망일 뿐이니 보내기 전에 직접 비밀값을 빼는 것이 원칙입니다.
+전송 직전에 프롬프트와 시스템 지시문에서 비밀값처럼 보이는 문자열을 `[REDACTED:종류]`로 바꿉니다. 대상은 OpenAI·Anthropic·GitHub·GitLab·Google·AWS·Slack·Stripe·Hugging Face·Groq·SendGrid·Vault·DigitalOcean·Telegram 키, JWT, PEM 개인키(BEGIN이나 END 줄이 잘린 것과 소문자 포함), 비밀 이름이 붙은 값(`KEY=값`, JSON·YAML의 `이름: 값`, 코드의 문자열과 기본값, `--password 값`, XML), URL 안 자격증명과 토큰, `Authorization`·`Cookie`·`X-Api-Key` 헤더 등입니다. 따옴표 없는 `이름: 값`은 코드와 구분하기 어려워, 줄 전체가 그 형식이거나 값에 숫자가 있을 때만 가립니다. 공백이 든 따옴표 없는 값은 네 글자씩 네 묶음인 Google 앱 비밀번호만 가립니다. `getToken(x)`나 `settings.api_key` 같은 코드는 남깁니다. 가린 뒤에도 개인키 조각이 보이면 `private_key_found`나 `attachment_private_key`로 멈춥니다. 기본으로 켜져 있고 `--no-secret-shield`로 끌 수 있습니다. 결과 JSON에 `secrets_masked`(개수)와 `masked_types`가 붙습니다. 이것은 안전망일 뿐이니 보내기 전에 직접 비밀값을 빼는 것이 원칙입니다.
 
 ### 파일 첨부
 
@@ -87,7 +87,7 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 - UTF-8 텍스트·코드 파일만 됩니다. 이미지·PDF 같은 바이너리는 안의 비밀값을 가릴 수 없어서 `attachment_not_text`로 막습니다(`--no-secret-shield`여도 같습니다).
 - 첨부에도 Secret Shield를 적용합니다. 원본은 올리지도 고치지도 않고, 가린 사본(권한 0600, 원래 파일 이름)을 임시 폴더에 만들어 올린 뒤 성공·실패와 관계없이 지웁니다. 강제 종료(SIGKILL)로 남은 사본은 다음 첨부 때 지웁니다.
 - 파일을 못 쓰면 전송 전에 멈춥니다: `attachment_not_found`, `attachment_not_a_file`, `attachment_unreadable`, `attachment_too_large`, `attachment_empty`, `attachment_not_text`, `attachment_invalid_name`, `attachment_sensitive_name`, `attachment_symlink`, `too_many_attachments`. 오류에는 파일 이름만 나오고 내용은 나오지 않습니다.
-- 인증 정보가 든 파일로 보이는 이름은 `--no-secret-shield`여도 `attachment_sensitive_name`으로 막습니다: `.env`, `.env.*`, `*.env`, `id_rsa` 같은 SSH 개인 키, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `cookies.json`, `session.json`, `secrets*`, `*cookies*`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.envrc`, `.pgpass`, `*.ppk`, `credentials`, `*credentials.json`, `service-account*.json`, `client_secret*.json`, `secret.txt`, `*.tfstate`, `kubeconfig`, `.kube/config`, `.docker/config.json` 등. `review-diff`도 같은 목록을 쓰며 폴더 이름에도 적용합니다. 대소문자는 가리지 않습니다. `secrets.py`, `cookies.ts`, `.env.example`도 막히므로 필요하면 다른 이름으로 복사해 첨부하세요.
+- 인증 정보가 든 파일로 보이는 이름은 `--no-secret-shield`여도 `attachment_sensitive_name`으로 막습니다: `.env`, `.env.*`, `*.env`, `id_rsa` 같은 SSH 개인 키, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `cookies.json`, `session.json`, `secrets*`, `*cookies*`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.envrc`, `.pgpass`, `*.ppk`, `credentials`, `*credentials.json`, `service-account*.json`, `client_secret*.json`, `secret.txt`, `*.tfstate`, `*.tfvars`, `*.jks`, `*.kdbx`, `.htpasswd`, `auth.json`, `kubeconfig`, `.kube/config`, `.docker/config.json` 등. `review-diff`와 MCP의 `ask_gemini`도 같은 목록을 쓰며 폴더 이름에도 적용합니다. 대소문자는 가리지 않습니다. `secrets.py`, `cookies.ts`, `.env.example`도 막히므로 필요하면 다른 이름으로 복사해 첨부하세요.
 - 이름에 줄바꿈 같은 제어문자가 있으면 `attachment_invalid_name`, 심볼릭 링크면 `attachment_symlink`로 막습니다. 상위 폴더가 링크인 것은 괜찮습니다. 일반 파일인지는 연 파일에서 확인하고 바로 그 파일에서 읽으므로, 검사 뒤에 경로를 바꿔치기해도 다른 파일이 올라가지 않습니다(Windows에는 링크를 따라가지 않고 여는 옵션이 없어 열기 직전에만 링크를 검사합니다).
 - 사이트가 파일을 안 받으면 `attachment_rejected`, `attachment_upload_timeout`, `attachment_input_missing`입니다. 아직 보내기 전이므로 폴백 체인은 다음 순서로 넘어갑니다.
 - AI Studio는 계정에서 처음 파일을 올릴 때 업로드 권리와 데이터 활용에 대한 확인 창을 띄웁니다. 계정 주인이 판단할 동의라서 브릿지는 누르지 않고 `attachment_consent_required`를 돌려줍니다. 쓰려면 `login-open`으로 AI Studio를 열어 아무 파일이나 한 번 첨부하고 내용을 읽은 뒤 직접 확인하세요. `--source auto`면 그 전에도 공홈으로 넘어갑니다.
@@ -226,7 +226,8 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 
 | 필드 | 뜻 |
 | --- | --- |
-| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research와 이미지 모드는 끝 표시를 확인하지 않고 `true`를 주며, `fetch`의 `complete`는 생성 중도 중단 상태도 아니라는 뜻 |
+| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research와 이미지 모드는 끝 표시를 확인하지 않고 `true`를 주며, `fetch`는 끝 표시 없이 글이 한동안 그대로면 `status: unconfirmed` |
+| `system_instruction_applied` | 시스템 지시문을 넣었는지. 공홈에는 넣을 곳이 없어, 지시문을 줬는데 공홈이 답하면 `false` |
 | `reply` | 답변 본문 |
 | `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
 | `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
@@ -238,7 +239,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `image_tool_active`, `image_options` | 이미지 요청에서 전송 직전에 확인한 이미지 도구 상태와 선택된 옵션(`null`은 공홈 기본값) |
 | `conversation_url`, `conversation_fetchable` | 대화 주소(임시채팅이면 `null`) |
 | `usage`, `finish_reason`, `http_status` | `--source api`의 토큰 수, 생성이 끝난 이유, 실패한 HTTP 상태 코드 |
-| `diff` | `review-diff`가 보낸 파일(`files`), 뺀 파일과 이유(`excluded`), 리뷰하지 않은 새 파일(`untracked_not_reviewed`) |
+| `diff` | `review-diff`가 보낸 파일(`files`), 뺀 파일과 이유(`excluded`), 리뷰하지 않은 새 파일(`untracked_not_reviewed`). 각각 100개까지이며 전체 개수는 `files_count` 등에 있음 |
 | `deduped` | 캐시된 결과를 돌려줬는지 |
 | `request_id` | 이 답을 만든 전송의 식별자(중복 판정 때 감사 기록·캐시와 대조) |
 | `record_warnings` | 감사 로그·캐시 저장 실패 코드 목록(응답은 이미 처리됨) |

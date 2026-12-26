@@ -140,7 +140,11 @@ def call_api(prompt: str, model: str | None = None, system_instruction: str | No
             break
         except urllib.error.HTTPError as exc:
             with exc:
-                result = _http_failure(exc.code, exc.read(65536), key)
+                try:
+                    message = exc.read(65536)
+                except Exception:  # the connection dropped or stalled; the status code still counts
+                    message = b""
+                result = _http_failure(exc.code, message, key)
             delay = RETRY_DELAYS[attempt] if attempt < len(RETRY_DELAYS) else None
             if exc.code not in RETRY_STATUS or delay is None or time.monotonic() + delay >= deadline:
                 break
