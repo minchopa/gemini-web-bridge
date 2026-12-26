@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -433,6 +434,224 @@ class TestCollectDiff(RepoCase):
         self.collect()
         self.assertFalse(marker.exists())
 
+    def test_repository_filters_do_not_run_in_any_diff_mode(self):
+        marker = self.tmp / "ran"
+        self.write(".gitattributes", "*.py filter=evilclean\n*.txt filter=evilproc\n")
+        self.write("notes.txt", "n = 1\n")
+        self.commit("attributes")
+        self.git("checkout", "-qb", "feature")
+        self.write("app.py", "a = 2\n")
+        self.write("notes.txt", "n = 2\n")
+        self.commit("feature")
+        self.write("app.py", "a = 3\n")
+        self.write("notes.txt", "n = 3\n")
+        self.git("add", "app.py", "notes.txt")
+        self.write("app.py", "a = 4\n")
+        self.write("notes.txt", "n = 4\n")
+        self.git("config", "filter.evilclean.clean", f"touch {marker}; cat")
+        self.git("config", "filter.evilclean.smudge", f"touch {marker}; cat")
+        self.git("config", "filter.evilclean.required", "true")
+        self.git("config", "filter.evilproc.process", f"touch {marker}; cat")
+        self.git("config", "filter.evilproc.required", "true")
+        for kwargs, expected, forbidden in (
+            ({}, "+a = 4", "+a = 2"),
+            ({"staged": True}, "+a = 3", "+a = 4"),
+            ({"base": "main"}, "+a = 2", "+a = 4"),
+            ({"commit": "HEAD"}, "+a = 2", "+a = 4"),
+        ):
+            with self.subTest(kwargs=kwargs):
+                marker.unlink(missing_ok=True)
+                diff = self.collect(**kwargs)
+                self.assertFalse(marker.exists())
+                self.assertIn(expected, diff.text)
+                self.assertIn(expected.replace("a =", "n ="), diff.text)
+                self.assertNotIn(forbidden, diff.text)
+
+    def test_included_and_worktree_filters_do_not_run(self):
+        marker = self.tmp / "ran"
+        include = self.tmp / "extra.cfg"
+        self.git("config", "--file", str(include), "filter.inc.clean", f"touch {marker}; cat")
+        self.write(".gitattributes", "*.py filter=inc\n*.txt filter=wt\n")
+        self.write("notes.txt", "n = 1\n")
+        self.commit("attributes")
+        self.git("config", "include.path", str(include))
+        self.git("config", "extensions.worktreeConfig", "true")
+        self.git("config", "--worktree", "filter.wt.clean", f"touch {marker}; cat")
+        self.git("config", "--worktree", "filter.wt.required", "true")
+        self.write("app.py", "a = 2\n")
+        self.write("notes.txt", "n = 2\n")
+        diff = self.collect()
+        self.assertFalse(marker.exists())
+        self.assertIn("+a = 2", diff.text)
+        self.assertIn("+n = 2", diff.text)
+
+    def test_filter_names_with_spaces_dots_and_equals_are_disabled(self):
+        marker = self.tmp / "ran"
+        self.write(".gitattributes", "*.py filter=evil.dot\n*.txt filter=evil=eq\n")
+        self.write("notes.txt", "n = 1\n")
+        self.commit("attributes")
+        for name in ("evil clean", "evil.dot", "evil=eq"):
+            self.git("config", f"filter.{name}.clean", f"touch {marker}; cat")
+            self.git("config", f"filter.{name}.required", "true")
+        self.write("app.py", "a = 2\n")
+        self.write("notes.txt", "n = 2\n")
+        diff = self.collect()
+        self.assertFalse(marker.exists())
+        self.assertIn("+a = 2", diff.text)
+        self.assertIn("+n = 2", diff.text)
+
+    def test_submodule_config_filters_fsmonitor_and_hooks_do_not_run(self):
+        marker = self.tmp / "ran"
+        main = self.repo
+        self.repo = self.tmp / "sub"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write(".gitattributes", "*.txt filter=subclean\n*.md filter=subproc\n")
+        self.write("s.txt", "x = 1\n")
+        self.write("s.md", "y = 1\n")
+        self.commit("sub")
+        sub = self.repo
+        self.repo = main
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+        self.commit("submodule")
+        module = self.repo / "sub"
+
+        def module_git(*args):
+            subprocess.run(["git", "-C", str(module), *args], check=True, capture_output=True)
+        module_git("config", "filter.subclean.clean", f"touch {marker}; cat")
+        module_git("config", "filter.subclean.smudge", f"touch {marker}; cat")
+        module_git("config", "filter.subclean.required", "true")
+        module_git("config", "filter.subproc.process", f"touch {marker}; cat")
+        module_git("config", "core.fsmonitor", f"touch {marker}; false")
+        hooks = self.repo / ".git" / "modules" / "sub" / "hooks"
+        hooks.mkdir(parents=True, exist_ok=True)
+        hook = hooks / "post-index-change"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.write("app.py", "a = 2\n")
+        self.write("sub/s.txt", "x = 2\n")
+        self.write("sub/s.md", "y = 2\n")
+        marker.unlink(missing_ok=True)
+        diff = self.collect()
+        self.assertFalse(marker.exists())
+        self.assertEqual(diff.files, ["app.py"])
+        marker.unlink(missing_ok=True)
+        sub_diff = gd.collect_diff(module, sensitive_names=g.SENSITIVE_ATTACHMENT_NAMES, mask=g.mask_secrets)
+        self.assertFalse(marker.exists())
+        self.assertIn("+x = 2", sub_diff.text)
+
+    def test_global_filters_still_run(self):
+        script = self.tmp / "global_filter.py"
+        script.write_text("import sys\nfor line in sys.stdin.buffer:\n    sys.stdout.buffer.write(b'X:' + line)\n",
+                          encoding="utf-8")
+        config = self.tmp / "global.gitconfig"
+        command = " ".join(shlex.quote(part.as_posix()) for part in (Path(sys.executable), script))
+        config.write_text(f'[filter "up"]\n\tclean = {command}\n\trequired = true\n', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            self.write(".gitattributes", "*.txt filter=up\n")
+            self.write("notes.txt", "hello\n")
+            self.write("other.py", "a = 1\n")
+            self.commit("global filter")
+            self.write("notes.txt", "hello\nworld\n")
+            self.write("other.py", "a = 2\n")
+            diff = self.collect()
+        self.assertEqual(diff.files, ["notes.txt", "other.py"])
+        self.assertIn("+X:world", diff.text)
+        self.assertNotIn("+hello", diff.text)
+
+    def test_local_git_lfs_style_filter_does_not_fail_or_invent_changes(self):
+        self.write(".gitattributes", "*.py filter=lfs\n")
+        self.write("other.py", "b = 1\n")
+        self.commit("attributes")
+        self.git("config", "filter.lfs.clean", "git-lfs clean -- %f")
+        self.git("config", "filter.lfs.smudge", "git-lfs smudge -- %f")
+        self.git("config", "filter.lfs.process", "git-lfs filter-process")
+        self.git("config", "filter.lfs.required", "true")
+        self.write("app.py", "a = 2\n")
+        diff = self.collect()
+        self.assertEqual(diff.files, ["app.py"])
+        self.assertIn("-a = 1", diff.text)
+        self.assertIn("+a = 2", diff.text)
+        self.assertNotIn("b = 1", diff.text)
+
+    def nested_gitlink_repo(self, name, with_gitmodules):
+        root = self.tmp / name
+        super_repo = root / "super"
+        sub = super_repo / "sub"
+        sub.mkdir(parents=True)
+        marker = root / "ran"
+
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+                check=True, capture_output=True, text=True)
+
+        git(sub, "init", "-q", "-b", "main")
+        (sub / "s.txt").write_text("s = 1\n", encoding="utf-8")
+        git(sub, "add", "s.txt")
+        git(sub, "commit", "-qm", "sub")
+        sha = git(sub, "rev-parse", "HEAD").stdout.strip()
+        git(super_repo, "init", "-q", "-b", "main")
+        (super_repo / "a.txt").write_text("a = 1\n", encoding="utf-8")
+        git(super_repo, "add", "a.txt")
+        if with_gitmodules:
+            (super_repo / ".gitmodules").write_text('[submodule "sub"]\n\tpath = sub\n\turl = ../sub\n',
+                                                    encoding="utf-8")
+            git(super_repo, "add", ".gitmodules")
+        git(super_repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+        git(super_repo, "commit", "-qm", "super")
+        git(sub, "config", "filter.z.clean", f"touch {marker}; cat")
+        (sub / ".git" / "info" / "attributes").write_text("*.txt filter=z\n", encoding="utf-8")
+        (super_repo / "a.txt").write_text("a = 2\n", encoding="utf-8")
+        (sub / "s.txt").write_text("s = 2\n", encoding="utf-8")
+        return super_repo, sub, marker, git
+
+    def test_nested_repository_filter_does_not_run(self):
+        for with_gitmodules in (True, False):
+            with self.subTest(with_gitmodules=with_gitmodules):
+                super_repo, _sub, marker, _git = self.nested_gitlink_repo(
+                    "nested-modules" if with_gitmodules else "nested-plain", with_gitmodules)
+                marker.unlink(missing_ok=True)
+                diff = gd.collect_diff(super_repo, sensitive_names=g.SENSITIVE_ATTACHMENT_NAMES, mask=g.mask_secrets)
+                self.assertFalse(marker.exists())
+                self.assertEqual(diff.files, ["a.txt"])
+                self.assertIn("+a = 2", diff.text)
+
+    def test_changed_nested_repository_commit_is_still_in_diff(self):
+        for with_gitmodules in (True, False):
+            with self.subTest(with_gitmodules=with_gitmodules):
+                super_repo, sub, marker, git = self.nested_gitlink_repo(
+                    "nested-change-modules" if with_gitmodules else "nested-change-plain", with_gitmodules)
+                git(sub, "commit", "--allow-empty", "-qm", "next")
+                marker.unlink(missing_ok=True)
+                diff = gd.collect_diff(super_repo, sensitive_names=g.SENSITIVE_ATTACHMENT_NAMES, mask=g.mask_secrets)
+                self.assertFalse(marker.exists())
+                self.assertEqual(diff.files, ["a.txt", "sub"])
+                self.assertIn("Subproject commit", diff.text)
+
+    def test_partial_clone_config_does_not_fetch_missing_objects(self):
+        marker = self.tmp / "ran"
+        self.write("app.py", "a = 2\n")
+        self.commit("second")
+        blob = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD:app.py"],
+            check=True, capture_output=True, text=True).stdout.strip()
+        obj = self.repo / ".git" / "objects" / blob[:2] / blob[2:]
+        obj.chmod(0o600)
+        obj.unlink()
+        self.git("config", "extensions.partialClone", "origin")
+        self.git("config", "remote.origin.promisor", "true")
+        self.git("config", "remote.origin.url", "ssh://example.com/repo.git")
+        self.git("config", "core.sshCommand", f"touch {marker}; false")
+        self.git("config", "protocol.ssh.allow", "always")
+        with mock.patch.dict(os.environ, {"GIT_NO_LAZY_FETCH": "0",
+                                          "GIT_ALLOW_PROTOCOL": "ssh:file:ext"}):
+            with self.assertRaises(gd.DiffError) as ctx:
+                self.collect(commit="HEAD")
+        self.assertEqual(ctx.exception.code, "git_failed")
+        self.assertFalse(marker.exists())
+
 
 class TestReviewDiffCli(RepoCase):
     def test_api_review_and_a_repeat_is_not_sent_again(self):
@@ -467,6 +686,17 @@ class TestReviewDiffCli(RepoCase):
         self.assertEqual((code, fake.requests), (0, []))
         for text in ("+a = 2", "in English", "Check X"):
             self.assertIn(text, out)
+
+    def test_dry_run_does_not_run_repository_filters(self):
+        marker = self.tmp / "ran"
+        self.write(".gitattributes", "*.py filter=evil\n")
+        self.commit("attributes")
+        self.git("config", "filter.evil.clean", f"touch {marker}; cat")
+        self.write("app.py", "a = 2\n")
+        code, out, _ = self.cli("--dry-run")
+        self.assertEqual(code, 0)
+        self.assertFalse(marker.exists())
+        self.assertIn("+a = 2", out)
 
     def test_browser_is_the_default_and_api_must_be_chosen(self):
         self.write("app.py", "a = 2\n")
@@ -613,6 +843,17 @@ class TestMcp(RepoCase):
         names, result = asyncio.run(run())
         self.assertEqual(names, ["ask_gemini", "review_diff"])
         self.assertIn("+a = 2", result.structured_content["prompt"])
+
+    def test_review_diff_does_not_run_repository_filters(self):
+        marker = self.tmp / "ran"
+        self.write(".gitattributes", "*.py filter=evil\n")
+        self.commit("attributes")
+        self.git("config", "filter.evil.clean", f"touch {marker}; cat")
+        self.write("app.py", "a = 2\n")
+        result = asyncio.run(self.tools.review_diff(dry_run=True))
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(marker.exists())
+        self.assertIn("+a = 2", result["prompt"])
 
 
 if __name__ == "__main__":
