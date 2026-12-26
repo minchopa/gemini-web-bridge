@@ -1772,6 +1772,49 @@ class TestSecretShield(BridgeTestCase):
             with self.subTest(text=text):
                 self.assertHidden(text)
 
+    def test_secrets_in_code_config_and_commands_are_masked(self):
+        v, w = self.VALUE, self.WORDS
+        for text in (
+                # headers
+                f'headers["Authorization"] = "Bearer {v}"', f"headers['Authorization'] = 'Basic {v}'",
+                f'headers["Cookie"] = "sid={v}"', f'headers.set("Cookie", "sid={v}")',
+                # fallback values, arguments, wrappers
+                f'const k = process.env.API_KEY || "{w}"', f"const k = process.env.API_KEY ?? '{w}'",
+                f'password = os.getenv("DB_PASSWORD", "{w}")', f'os.environ.get("DB_PASSWORD", "{w}")',
+                f'password = cfg.password or "{w}"', f'API_KEY = config("API_KEY", default="{w}")',
+                f"define('DB_PASSWORD', '{w}');", f'setPassword("{w}")', f'password = SecretStr("{w}")',
+                f'password = (\n    "{w}"\n)', f'API_KEYS = ["first", "{w}"]',
+                # kinds of strings and declarations
+                f"password = '''\n{w}\n'''", f'password = """ab"{w}"cd"""', f'let password = r#"ab"{w}"#;',
+                f'const apiKey string = "{w}"', f'const API_KEY: &str = "{w}";',
+                # commands and config files
+                f"mysql --password {w} db", f"ENV API_KEY {w}", f"<password>{w}</password>",
+                f"DB_PASSWORD=it's{w}", f'DB_PASSWORD=ab"{w}"cd', f"DB_PASSWORD=ab(c{w}",
+                f'- name: DB_PASSWORD\n  value: "{w}"', f'<add key="ApiKey" value="{w}"/>',
+                f'{{"name": "DB_PASSWORD", "value": "{w}"}}',
+                # names
+                f"pass = '{w}'", f"pwd: '{w}'", f'dbpass = "{w}"', f"STRIPE_KEY={v}", f"GH_PAT={v}",
+                # formats
+                "https://hooks.slack.com/services/" + f"T00000000/B00000000/{v}", f"SG.{v}abcdef.{v}{v}",
+                f"hvs.{v}{v}", "123456789:" + f"AA{v}{v}x", f"sk_test_{v}"):
+            with self.subTest(text=text):
+                self.assertHidden(text)
+        app_password = "abcd efgh ijkl " + "mnop"
+        self.assertHidden(f"SMTP_PASSWORD={app_password}", app_password)
+
+    def test_code_that_handles_secrets_stays_readable(self):
+        for text in ('token = os.environ["GITHUB_TOKEN"]', 'password = getpass.getpass("Password: ")',
+                     "self.password = settings.db_password", 'api_key = os.getenv("GEMINI_API_KEY")',
+                     "const token = sourceCode.getTokenAfter(node);", 'SECRET_METHODS = ("client_secret_post", "client_secret_basic")',
+                     'log.info("token", "refresh finished")', 'headers["Authorization"] = f"Bearer {token}"',
+                     "CACHE_KEY=user_profile_settings", 'SORT_KEY = "created_at_descending"', "DB_PASSWORD=${DB_PASSWORD}",
+                     "password: ${{ secrets.DB_PASSWORD }}", 'token = request.args.get("access_token")'):
+            with self.subTest(text=text):
+                self.assertEqual(g.mask_secrets(text), (text, 0, []))
+        begin, end = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"
+        code = f'BEGIN = "{begin}"\ndef important(a):\n    return a + 1\nEND = "{end}"\n'
+        self.assertIn("def important(a):\n    return a + 1\n", g.mask_secrets(code)[0])
+
     def test_ordinary_code_is_left_alone(self):
         for text in ("def login(token: str, password: Optional[str] = None) -> bool:", "  token: string;",
                      "    password: Optional[str],", "max_tokens: 16000000", "token: accessToken,",
@@ -1870,7 +1913,9 @@ class TestSecretShield(BridgeTestCase):
                    "-----BEGIN " + " " * 30000, 'token="' + "\\" * 50000, "token: " * 20000, "Authorization: " * 10000,
                    'Cookie: a=b"' * 10000, '{"Cookie": "a=b"}, ' * 20000, '"Authorization": "x", ' * 20000,
                    '"Cookie": "a=' + '\\"' * 50000, "password: |\n" + "\n" * 50000, "password: |\n" * 20000,
-                   "secret: |\n" + "  a\n" * 20000, "https://" + "a" * 50000)
+                   "secret: |\n" + "  a\n" * 20000, "https://" + "a" * 50000,
+                   "password: |\n" + "  \n" * 40 + "x", "password = \\" + "\\" * 50000, "password = (" * 4000,
+                   'password = #"' * 4000, "password = a or " * 4000, 'password = f("a" ' * 3000, "password: str " * 4000)
         for text in hostile:
             started = time.monotonic()
             masked = g.mask_secrets(text)[0]
@@ -1930,6 +1975,54 @@ class TestSendOnlyOnce(BridgeTestCase):
         with self.single(calls), mock.patch.object(g, "_append_audit", slow_write):
             self.assertTrue(self.ask(profile)["ok"])
         self.assertEqual((second[1]["error"], second[1]["sent"], len(calls)), ("busy", False, 1))
+
+    def test_repeated_cancellation_still_records_the_send(self):
+        """anyio, used by the MCP server, cancels again and again until the call has ended."""
+        _, profile = make_profile()
+        calls = []
+
+        async def slow(prompt, progress=None, **kw):
+            calls.append(prompt)
+            progress["sent"] = True
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.05)  # closing the browser takes a moment
+
+        async def cancel_until_done():
+            task = asyncio.ensure_future(g.run_review("same", profile_dir=profile, source="web"))
+            while not calls:
+                await asyncio.sleep(0.01)
+            while not task.done():
+                task.cancel()
+                await asyncio.sleep(0.005)
+        with mock.patch.object(g, "_single_review", slow):
+            asyncio.run(cancel_until_done())
+            self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
+        self.assertEqual(len(calls), 1)
+
+    def test_both_with_one_answer_is_not_sent_again(self):
+        _, profile = make_profile()
+        calls = []
+
+        async def single(prompt, source="web", **kw):
+            calls.append(source)
+            return ({"ok": True, "sent": True, "complete": True, "source": source, "reply": "r"} if source == "aistudio"
+                    else {"ok": False, "source": source, "error": "logged_out"})
+        with mock.patch.object(g, "_run_single_review", single), contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(2):
+                asyncio.run(g.run_review("same", source="both", profile_dir=profile))
+        self.assertEqual(calls.count("aistudio"), 1)
+
+    def test_a_web_answer_says_that_the_system_instruction_was_not_used(self):
+        _, profile = make_profile()
+
+        async def single(prompt, source="web", **kw):
+            return {"ok": source == "web", "sent": source == "web", "complete": True, "source": source, "reply": "r",
+                    **({} if source == "web" else {"error": "logged_out"})}
+        with mock.patch.object(g, "_run_single_review", single):
+            result = asyncio.run(g.run_review("q", source="auto", system_instruction="be strict", profile_dir=profile))
+        self.assertIs(result["system_instruction_applied"], False)
 
     def test_a_shared_fallback_profile_is_covered(self):
         _, one = make_profile()
@@ -2541,6 +2634,17 @@ class TestProductionHardening(BridgeTestCase):
         self.assertEqual(result["conversation_url"], url)
         self.assertEqual(new_calls, [(9333, url)])
         self.assertEqual(close_calls, [9333])
+
+        # Text without a stop button and without the page's end mark is not a confirmed answer.
+        loading = {**in_progress, "stop_visible": False}
+        early, *_ = self._flow([loading], {}, source="fetch-web", wait=0.0, profile=profile)
+        self.assertEqual((early["status"], early["complete"]), ("in_progress", False))
+        with mock.patch.object(g, "POLL_S", 0):
+            quiet, *_ = self._flow([loading], {}, source="fetch-web", wait=5.0, profile=profile)
+            self.assertEqual((quiet["status"], quiet["complete"], quiet["reply"]), ("unconfirmed", False, "작성 중"))
+            ended, *_ = self._flow([loading, {**loading, "last_response": "끝", "reply_finished": True}],
+                                   {}, source="fetch-web", wait=5.0, profile=profile)
+        self.assertEqual((ended["status"], ended["complete"], ended["reply"]), ("complete", True, "끝"))
 
         complete = fresh_state(
             url=url, turns=2, user_turns=1, user_texts=["research this"],
@@ -3261,6 +3365,18 @@ class TestChromeLookup(BridgeTestCase):
                                           "PLAYWRIGHT_BROWSERS_PATH": str(root / "none")}):
             self.assertEqual(g._find_chrome_candidates(windows=False), [bundled])
         shutil.rmtree(root, ignore_errors=True)
+
+
+    def test_newest_build_first_by_number(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for name in ("chromium-999/chrome-linux64", "chromium-1200/chrome-linux64", "chromium-1100/chrome-linux"):
+            (root / name).mkdir(parents=True)
+            (root / name / "chrome").write_text("")
+        with mock.patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": str(root)}):
+            os.environ.pop("GEMINI_BRIDGE_CHROME", None)
+            found = [path.parts[-3] for path in g._find_chrome_candidates(windows=False) if path.is_relative_to(root)]
+        self.assertEqual(found, ["chromium-1200", "chromium-1100", "chromium-999"])
 
 
 class TestWindowsSupport(BridgeTestCase):

@@ -70,7 +70,7 @@ claude mcp add gemini-review -- gemini-web-bridge mcp --root "$PWD"
 
 - 가린 diff나 프롬프트는 Google로 전송됩니다. 이 도구가 쓰는 별도 서버나 사용 통계 수집은 없습니다.
 - AI Studio나 API 무료 한도로 보낸 내용은 Google이 제품 개선에 쓸 수 있습니다([약관](https://ai.google.dev/gemini-api/terms), [요금 문서](https://ai.google.dev/gemini-api/docs/pricing)). 기본값인 `auto`도 AI Studio를 씁니다. 회사 코드나 비공개 코드는 유료 키와 `--source api`로 보내세요.
-- 가리기는 안전망일 뿐입니다. 알려진 키 형식과 `이름=값` 꼴을 찾으며, JSON·YAML에 적힌 일반 비밀번호나 개인정보는 놓칩니다. 중요한 저장소는 `--dry-run`으로 먼저 확인하세요.
+- 가리기는 안전망일 뿐입니다. 알려진 키 형식과 비밀 이름이 붙은 값(`DB_PASSWORD=값` 등)을 찾으며, 그런 이름이 없는 비밀번호나 개인정보는 놓칩니다. 중요한 저장소는 `--dry-run`으로 먼저 확인하세요.
 - 로컬에는 요청 기록(프롬프트 원문 대신 해시)과 중복 방지용 최근 답변이 남습니다. 위치는 저장소를 클론해서 쓰면 그 폴더의 `profiles/`, 설치해서 쓰면 `~/.local/share/gemini-web-bridge`(Windows는 `%LOCALAPPDATA%\gemini-web-bridge`)입니다.
 
 ## 개발

@@ -5,11 +5,13 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
@@ -125,6 +127,15 @@ class TestApi(unittest.TestCase):
             result = api.call_api("p", environ={api.API_KEY_ENV: KEY})
         self.assertEqual((result["error"], result["sent"], opened.call_count), ("timeout", True, 1))
 
+    def test_error_reply_that_breaks_off_is_still_a_result(self):
+        class Broken(io.BytesIO):
+            def read(self, *_):
+                raise TimeoutError
+        error = urllib.error.HTTPError("http://x", 400, "Bad Request", {}, Broken())
+        with mock.patch.object(api, "_urlopen", side_effect=error):
+            result = api.call_api("p", environ={api.API_KEY_ENV: KEY})
+        self.assertEqual((result["error"], result["http_status"]), ("api_request_failed", 400))
+
     def test_missing_key_and_bad_model(self):
         self.assertEqual(api.call_api("p", environ={})["error"], "api_key_missing")
         self.assertEqual(api.call_api("p", environ={api.API_KEY_ENV: "a\nb"})["error"], "api_auth_failed")
@@ -146,14 +157,16 @@ class RepoCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop(g.SOURCE_ENV, None)
+        for name in (g.SOURCE_ENV, *gd.REPOSITORY_ENV):  # git sets the latter when a hook runs these tests
+            os.environ.pop(name, None)
         self.git("init", "-q", "-b", "main")
         self.write("app.py", "a = 1\n")
         self.commit("first")
 
     def git(self, *args):
         subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.com",
-                        "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+                        "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                        *args], check=True, capture_output=True)
 
     def write(self, name, text):
         path = self.repo / name
@@ -270,7 +283,8 @@ class TestCollectDiff(RepoCase):
     def test_credential_file_names(self):
         for path in ("credentials", ".aws/credentials", "credentials.json", "my-credentials.json", "service-account.json",
                      ".envrc", "secret.txt", "terraform.tfstate", "terraform.tfstate.backup", "Key.PPK", ".pgpass",
-                     "kubeconfig", ".kube/config", "client_secret_1.apps.json"):
+                     "kubeconfig", ".kube/config", "client_secret_1.apps.json", ".env-prod", "id_rsa.bak", "id_rsa_prod",
+                     "key.pem.bak", "release.jks", "prod.tfvars", ".htpasswd", "vault.kdbx", "auth.json"):
             with self.subTest(path=path):
                 self.assertTrue(gd.is_sensitive_path(path, g.SENSITIVE_ATTACHMENT_NAMES))
                 file = Path(tempfile.mkdtemp()) / path
@@ -279,7 +293,8 @@ class TestCollectDiff(RepoCase):
                 with self.assertRaises(g.AttachmentError) as ctx:
                     g.load_attachments([file], secret_shield=False)
                 self.assertEqual(ctx.exception.code, "attachment_sensitive_name")
-        for path in ("src/config", "secret_santa.py", "credentials.py", "service.json", "state.tf"):
+        for path in ("src/config", "secret_santa.py", "credentials.py", "service.json", "state.tf", "id_rsa_work.pub",
+                     "environment.md"):
             self.assertFalse(gd.is_sensitive_path(path, g.SENSITIVE_ATTACHMENT_NAMES), path)
 
     def test_part_of_a_private_key_is_never_sent(self):
@@ -326,6 +341,82 @@ class TestCollectDiff(RepoCase):
         self.assertEqual(diff.files, ["notes.txt"])
         self.assertIn("+last = 2", diff.text)
         self.assertNotIn("MIIE", diff.text)
+
+    def test_a_folder_in_place_of_a_file_does_not_bring_its_files_along(self):
+        self.write("conf", "x\n")
+        self.commit("file")
+        (self.repo / "conf").unlink()
+        self.write("conf/.env", "LICENSE=synthetic-value\n")
+        self.write("conf/app.py", "b = 2\n")
+        self.git("add", "-A")
+        diff = self.collect()
+        self.assertNotIn("synthetic-value", diff.text)
+        self.assertEqual(diff.text.count("+b = 2"), 1)
+        self.assertIn({"path": "conf/.env", "reason": "sensitive_name"}, diff.excluded)
+
+    def test_a_changed_line_inside_a_multi_line_secret_is_masked(self):
+        words = "correcthorse" + "battery"
+        lines = [f"  part{i}{words}\n" for i in range(20)]
+        self.write("c.yaml", "private_token: |\n" + "".join(lines) + "port: 1\n" + "a: 1\n" * 10 + "b: 1\n")
+        self.commit("config")
+        lines[10] = f"  changed{words}\n"
+        self.write("c.yaml", "private_token: |\n" + "".join(lines) + "port: 1\n" + "a: 1\n" * 10 + "b: 2\n")
+        diff = self.collect()
+        self.assertNotIn(words, diff.text)
+        self.assertIn("+b: 2", diff.text)
+        self.assertGreater(diff.masked, 0)
+
+    def test_a_folder_that_looks_like_a_repository_cannot_run_a_command(self):
+        marker, fake = self.tmp / "ran", self.repo / "fixtures" / "sample"
+        other = self.tmp / "other"
+        other.mkdir()
+        real, self.repo = self.repo, other
+        self.git("init", "-q")
+        self.write("a.py", "a = 1\n")
+        self.commit("x")
+        self.repo = real
+        fake.parent.mkdir()
+        shutil.copytree(other / ".git", fake)
+        self.write("fixtures/sample/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n"
+                                             f"\tfsmonitor = touch '{marker.as_posix()}'; false\n")
+        self.write("fixtures/sample/a.py", "a = 2\n")
+        with self.assertRaises(gd.DiffError):
+            gd.collect_diff(fake, sensitive_names=(), mask=None)
+        self.assertFalse(marker.exists())
+
+    def test_shallow_clone_is_not_taken_for_a_first_commit(self):
+        self.write("old.py", "old = 1\n")
+        self.commit("second")
+        self.write("app.py", "a = 2\n")
+        self.commit("third")
+        clone = self.tmp / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1", self.repo.as_uri(), str(clone)], check=True, capture_output=True)
+        self.repo = clone
+        with self.assertRaises(gd.DiffError) as ctx:
+            self.collect(commit="HEAD")
+        self.assertEqual(ctx.exception.code, "invalid_revision")
+        self.assertIn("shallow", str(ctx.exception))
+
+    def test_an_empty_revision_is_an_error(self):
+        self.write("app.py", "a = 2\n")
+        for kwargs in ({"base": ""}, {"commit": ""}):
+            with self.subTest(kwargs), self.assertRaises(gd.DiffError) as ctx:
+                self.collect(**kwargs)
+            self.assertEqual(ctx.exception.code, "invalid_revision")
+
+    def test_git_variables_of_another_repository_are_ignored(self):
+        self.write("app.py", "a = 2\n")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.tmp / "nowhere"), "GIT_WORK_TREE": str(self.tmp)}):
+            self.assertIn("+a = 2", self.collect().text)
+
+    def test_long_lists_are_shortened_with_the_full_count(self):
+        self.write("app.py", "a = 2\n")
+        for i in range(gd.MAX_LISTED + 5):
+            self.write(f"out/{i}.txt", "x")
+        summary = self.collect().summary()
+        self.assertEqual((len(summary["untracked_not_reviewed"]), summary["untracked_not_reviewed_count"]),
+                         (gd.MAX_LISTED, gd.MAX_LISTED + 5))
+        self.assertEqual((summary["files"], summary["files_count"]), (["app.py"], 1))
 
     def test_too_large_is_an_error(self):
         self.write("app.py", "b = 1\n" * 100)
@@ -425,9 +516,15 @@ class TestSetup(RepoCase):
         result, *_ = self.run_setup({"ok": True, "web": no, "aistudio": no})
         self.assertEqual((result["ok"], result["error"]), (False, "logged_out"))
 
+    def test_macos_is_refused_before_the_download(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            result, downloaded, opened, _ = self.run_setup({}, chrome=())
+        self.assertEqual((result["error"], downloaded, opened), ("chromium_install_failed", False, False))
+
     def test_failed_download_does_not_open_a_window(self):
         for install in ("no network", None):  # None: downloaded, but not a build this tool can run
-            result, _, opened, _ = self.run_setup({}, chrome=(), install=install)
+            with mock.patch.object(sys, "platform", "linux"):
+                result, _, opened, _ = self.run_setup({}, chrome=(), install=install)
             self.assertEqual((result["error"], opened), ("chromium_install_failed", False))
 
     def test_without_a_terminal_the_login_window_stays_open(self):
@@ -485,6 +582,20 @@ class TestMcp(RepoCase):
         self.write("app.py", "a = 2\n")
         sub = self.module.Tools(self.repo / "sub", "api")
         self.assertEqual(asyncio.run(sub.review_diff())["error"], "path_outside_root")
+
+    def test_credential_files_are_refused_by_every_name(self):
+        self.write("secrets/prod.txt", "synthetic")
+        self.write("config/plain.txt", "synthetic")
+        paths = ["secrets/prod.txt", "config/../secrets/prod.txt"]
+        if os.name != "nt":
+            (self.repo / ".env").symlink_to("config/plain.txt")
+            (self.repo / "notes.txt").symlink_to("secrets/prod.txt")
+            paths += [".env", "notes.txt"]
+        with FakeApi() as fake:
+            for path in paths:
+                self.assertEqual(asyncio.run(self.tools.ask_gemini("p", [path]))["error"], "attachment_sensitive_name", path)
+            self.assertEqual(fake.requests, [])
+            self.assertTrue(asyncio.run(self.tools.ask_gemini("p", ["config/plain.txt"]))["ok"])
 
     def test_stdio_round_trip(self):
         from mcp import Client, StdioServerParameters

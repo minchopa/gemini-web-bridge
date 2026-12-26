@@ -45,7 +45,7 @@ To use the official Gemini API instead, set `GEMINI_API_KEY` and pass `--source 
 
 - The masked diff or prompt goes to Google. There is no other server and no telemetry.
 - Google may use what you send through AI Studio or the free API tier to improve its products ([terms](https://ai.google.dev/gemini-api/terms), [pricing](https://ai.google.dev/gemini-api/docs/pricing)). The default, `auto`, uses AI Studio. For private code, use a paid key with `--source api`.
-- Masking is a safety net. It finds known key formats and `NAME=value` pairs, and misses plain passwords in JSON or YAML and personal data.
+- Masking is a safety net. It finds known key formats and values with a secret-looking name (such as `DB_PASSWORD=value`), and misses passwords without such a name and personal data.
 - A local log keeps a hash of each prompt, not its text. Recent answers are cached to prevent double sends.
 
 This is an unofficial project, not affiliated with Google. Licensed under [MIT](LICENSE).
