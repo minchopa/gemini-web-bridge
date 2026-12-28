@@ -20,6 +20,8 @@ SAFE_CONFIG = ("safe.bareRepository=explicit", "core.fsmonitor=false", f"core.ho
 # Set by git hooks. They would win over the folder that was asked for.
 REPOSITORY_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                   "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
+_FILTER_KEY_RE = re.compile(r"^filter\.(.*)\.(clean|smudge|process|required)$")
+UNTRUSTED_CONFIG_SCOPES = frozenset(("local", "worktree"))
 GENERATED_NAMES = (
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "uv.lock",
     "poetry.lock", "pdm.lock", "pipfile.lock", "cargo.lock", "composer.lock", "gemfile.lock", "go.sum",
@@ -71,6 +73,79 @@ def _git(repo: Path, env: dict | None, *args: str, errors: str = "replace") -> s
     if done.returncode:
         raise DiffError("git_failed", done.stderr.decode("utf-8", "replace").strip()[:300] or "git failed")
     return done.stdout.decode("utf-8", errors)
+
+
+def _config_entries(git) -> list[tuple[str, str, str]]:
+    raw = git("config", "--list", "--show-scope", "--show-origin", "--includes", "-z",
+              errors="surrogateescape")
+    fields, entries = raw.split("\0"), []
+    for i in range(0, len(fields) - 2, 3):
+        scope, _origin, item = fields[i:i + 3]
+        key, sep, value = item.partition("\n")
+        if sep:
+            entries.append((scope, key, value))
+    return entries
+
+
+def _module_git_dirs(common_dir: Path) -> list[Path]:
+    found, stack = [], [common_dir / "modules"]
+    while stack:
+        folder = stack.pop()
+        if not folder.is_dir():
+            continue
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                child = Path(entry.path)
+                if (child / "config").is_file():
+                    found.append(child)
+                    stack.append(child / "modules")
+                else:
+                    stack.append(child)
+    return found
+
+
+def _filter_overrides(keys) -> dict[str, str]:
+    overrides = {}
+    for key in keys:
+        match = _FILTER_KEY_RE.match(key)
+        if match is None:
+            continue
+        name, kind = match.groups()
+        overrides[f"filter.{name}.required"] = "false"
+        if kind != "required":
+            overrides[key] = ""
+    return overrides
+
+
+def _with_config_overrides(base: dict[str, str], overrides: dict[str, str]) -> dict[str, str]:
+    if not overrides:
+        return base
+    env = dict(base)
+    try:
+        count = max(0, int(env.get("GIT_CONFIG_COUNT", "0")))
+    except ValueError:
+        count = 0
+    for key, value in overrides.items():
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
+def _check_config_overrides(git, overrides: dict[str, str]) -> None:
+    if not overrides:
+        return
+    effective = {}
+    for scope, key, value in _config_entries(git):
+        effective[key] = (scope, value)
+    for key, value in overrides.items():
+        if effective.get(key) != ("command", value):
+            raise DiffError("git_failed", "a repository git filter cannot be disabled safely")
 
 
 def _commit(git, ref: str) -> str:
@@ -197,8 +272,8 @@ def _only_these_paths(patch: str, paths: tuple[str, ...]) -> str:
 
 def _changed_paths(git, revisions: list[str]) -> list[tuple[str, ...]]:
     """One tuple per changed file: (path,), or (old, new) for a rename or copy."""
-    items = git("diff", "--name-status", "-z", "-M", "--no-ext-diff", *revisions, "--",
-                 errors="surrogateescape").split("\0")
+    items = git("diff", "--name-status", "-z", "-M", "--no-ext-diff", "--ignore-submodules=dirty",
+                *revisions, "--", errors="surrogateescape").split("\0")
     changes, i = [], 0
     while i + 1 < len(items):
         count = 2 if items[i][:1] in ("R", "C") else 1
@@ -232,13 +307,25 @@ def collect_diff(repo, *, base: str | None = None, staged: bool = False, commit:
     folder = Path(repo).expanduser()
     if not folder.is_dir():
         raise DiffError("git_failed", "the repository folder does not exist")
-    env = None
-    if folder.resolve() != Path.cwd():  # in the current folder they are meant: a commit hook has its own index
-        env = {name: value for name, value in os.environ.items() if name not in REPOSITORY_ENV}
+    env = (dict(os.environ) if folder.resolve() == Path.cwd()  # a commit hook has its own index
+           else {name: value for name, value in os.environ.items() if name not in REPOSITORY_ENV})
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""
     repo = Path(_git(folder, env, "rev-parse", "--show-toplevel").rstrip("\r\n"))
     if root is not None and not repo.resolve().is_relative_to(root):
         raise DiffError("path_outside_root", "the repository's top folder is outside the server's --root folder")
     git = functools.partial(_git, repo, env)
+    common = Path(git("rev-parse", "--git-common-dir").strip("\r\n"))
+    common = (common if common.is_absolute() else repo / common).resolve()
+    keys = {key for scope, key, _ in _config_entries(git) if scope in UNTRUSTED_CONFIG_SCOPES}
+    for module in _module_git_dirs(common):
+        module_git = functools.partial(_git, repo, env, "--git-dir", str(module))
+        keys.update(key for scope, key, _ in _config_entries(module_git) if scope in UNTRUSTED_CONFIG_SCOPES)
+    overrides = _filter_overrides(keys)
+    if overrides:
+        env = _with_config_overrides(env, overrides)
+        git = functools.partial(_git, repo, env)
+        _check_config_overrides(git, overrides)
     target, revisions = _range(git, base, staged, commit)
     diff = Diff(target)
     sizes, patches = [], []
@@ -246,7 +333,8 @@ def collect_diff(repo, *, base: str | None = None, staged: bool = False, commit:
     def patch_of(paths, *options) -> str:
         return _only_these_paths(git(
             "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short",
-            "--src-prefix=a/", "--dst-prefix=b/", "-M", *options, *revisions, "--", *paths), paths)
+            "--ignore-submodules=dirty", "--src-prefix=a/", "--dst-prefix=b/", "-M", *options, *revisions, "--",
+            *paths), paths)
 
     for paths in _changed_paths(git, revisions):
         path = paths[-1].encode("utf-8", "surrogateescape").decode("utf-8", "replace")  # for display
