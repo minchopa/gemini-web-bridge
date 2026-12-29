@@ -26,12 +26,12 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 
 1. 프로필 폴더(`profiles/gemini/browser-profile`, 추가 계정은 `profiles/gemini-<별칭>/browser-profile`)로 Chromium을 헤드리스로 띄우고 CDP(DevTools 프로토콜)로 붙습니다. 로그인 창(`login-open`)이나 `--keep-browser`로 남겨 둔 브라우저가 있으면 거기에 새 탭만 엽니다. 호출이 끝나면 브릿지가 띄운 브라우저를 닫습니다.
 2. 매 호출마다 새 탭에서 빈 새 채팅을 엽니다. 기존 대화를 이어 쓰지 않습니다(컨텍스트 격리).
-3. 모델을 고르고 프롬프트를 한 번에 붙여넣어 보낸 뒤, 생성이 끝나고 답변이 몇 번 연속 같아질 때까지 기다렸다가 JSON으로 출력합니다. AI Studio 답변은 마크다운으로, 공홈 답변은 화면에 보이는 글자 그대로 돌려줍니다.
+3. 모델을 고르고 프롬프트를 한 번에 붙여넣어 보낸 뒤, 생성이 끝나고 답변이 몇 번 연속 같아질 때까지 기다렸다가 JSON으로 출력합니다. AI Studio 답변은 마크다운입니다. 공홈 답변도 코드 펜스와 언어, 표, 제목, 목록, 굵게, 수식 원문을 마크다운으로 복원합니다(`reply_format: "markdown"`). 복원하지 못하면 화면에 보이는 글자 그대로 돌려주고 `reply_format: "text"`입니다. 완료 판정과 `partial_reply`는 화면 글자를 씁니다.
 4. 같은 계정 폴더 단위로 잠금 파일을 써서 동시 호출을 막습니다(`busy`). 기다리게 하려면 아래 `--lock-wait`를 씁니다.
 
 ### 모델 확인
 
-모델을 고른 뒤 모델 버튼의 이름을 다시 읽습니다. 비활성 항목은 고르지 않습니다. 원하는 모델이 아니면 `model_fallback: true`와 `model_fallback_reason`을 알리고, 답이 끝난 뒤 버튼에 보이는 이름을 `answered_model`, 고른 것과 다르면 `model_changed: true`로 알립니다. `--strict-model`을 붙이면 고른 것을 확인하지 못할 때 아무것도 보내지 않고 `model_unavailable`로 끝냅니다.
+모델을 고른 뒤 모델 버튼의 이름을 다시 읽습니다. 비활성 항목은 고르지 않습니다. 원하는 모델이 아니면 `model_fallback: true`와 `model_fallback_reason`을 알리고, 답이 끝난 뒤 버튼에 보이는 이름을 `answered_model`, 고른 것과 다르면 `model_changed: true`로 알립니다. `--strict-model`을 붙이면 고른 것을 확인하지 못할 때 아무것도 보내지 않고 `model_unavailable`로 끝냅니다. 중복 판정으로 캐시 답변을 다시 쓸 때도 모델을 확인한 답(`model_verified: true`, `model_fallback: false`)만 씁니다. 아니면 다시 보내지 않고 `model_unavailable`(`reason: cached_reply_from_another_model` 또는 `cached_reply_model_unverified`)이며, 새로 보내려면 `--force`를 씁니다.
 
 ### 답변 완료 판정
 
@@ -46,6 +46,21 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 - `busy`의 `detail`에는 잠금을 쥔 명령, PID, 시작 시각이 있습니다(`web-bridge.lock.json`).
 - 같은 요청이 이미 전송 중이라 생긴 `busy`는 기다리지 않습니다(중복 전송 방지).
 - `--retries N`(`review`, `image`, 기본 1): 보내지 않은 것이 확실한 일시 실패(`page_not_ready`, `new_chat_failed`, `input_missing`, `temporary_chat_lost`, `page_crashed`, `browser_crashed`)만 새 탭으로 다시 시도합니다. 시도한 횟수는 `attempts`입니다.
+
+### 전송만 하고 나오기(`--detach`)
+
+`review --detach`는 전송이 확인되고 대화 주소(`/app/<id>`)가 생기면 답을 기다리지 않고 `status: "in_progress"`, `detached: true`, `complete: false`, `conversation_url`을 돌려줍니다. 답은 나중에 `fetch`로 읽습니다.
+
+- Gemini 웹 전용입니다. `--source`를 생략하면 공홈을 쓰고, `aistudio`·`api`·`auto`·`both`를 직접 주면 `invalid_source`입니다(AI Studio는 탭을 닫으면 답을 잃습니다). `--save-images`와 함께 쓰면 `invalid_mode`입니다.
+- 임시채팅에는 주소가 없으므로 일반 리뷰는 `--no-temp-chat`(`--temp-chat off`)을 함께 줘야 하고, 아니면 `invalid_temp_chat`입니다. Deep Research는 `require`만 거절합니다.
+- Deep Research는 보낸 직후가 아니라 **Start research가 눌린 뒤**에 나옵니다.
+- 주소가 끝내 생기지 않으면 평소처럼 답을 기다립니다.
+- 같은 요청을 창 안에서 다시 부르면 다시 보내지 않고 `dedupe_cache_unverified`(`reason: detached`)와 `conversation_url`을 돌려줍니다.
+- 탭을 닫아도 공홈이 답을 끝까지 만드는지는 실제 사이트에서 확인하지 못했습니다. `fetch` 결과의 `complete`를 확인하세요.
+
+### `fetch`와 Deep Research 보고서 패널
+
+공홈 대화에서 보고서 패널이 닫혀 있으면 보고서 카드나 "보고서 열기" 버튼을 눌러 연 뒤 읽습니다. 패널이 뜨기까지 최대 10초를 더 기다립니다. 보고서 카드를 눌렀는데 보고서가 보이지 않으면 채팅의 짧은 글을 `complete: false`, `status: "unconfirmed"`, 경고 `research_panel_not_read`로 돌려줍니다. 카드 이름은 실제 사이트에서 확인하지 못한 추정 선택자입니다. 보고서를 패널에서 읽었으면 `research_report: true`입니다. MCP `deep_research_result`는 이 표시가 없으면 `complete: false`, 경고 `research_report_not_found`로 돌려줍니다.
 
 ### 폴백 체인
 
@@ -126,12 +141,15 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 - Linux에서 systemd 사용자 세션이 있으면 `systemd-run --user --scope`로 메모리 상한을 겁니다. 기본 2500MB이고 `--memory-max-mb` 또는 `GEMINI_BRIDGE_MEMORY_MAX_MB`로 바꾸며 `0`이면 끕니다. 상한을 스왑으로 우회하지 못하게 스왑도 막습니다. 넘으면 브라우저만 종료되고 호출은 기다리지 않고 `browser_memory_limit`로 끝납니다.
 - 상한을 걸 수 없는 환경에서는 그냥 실행하고 결과의 `browser_memory_limit`에 `unavailable`로 알립니다. Chromium은 세션 버스가 있으면 자기 scope로 옮겨 가 상한을 벗어나므로, 상한을 걸 때는 Chromium에만 버스 주소를 막고 실행 뒤 실제 적용 여부를 확인합니다.
 - 헤드리스 실행에는 V8 힙 상한(1024MB), 렌더러 프로세스 수 제한, 확장·백그라운드 통신·동기화 끄기 플래그를 씁니다. 로그인 창에는 쓰지 않습니다.
+- 헤드리스 시작에 실패하면 `browser_start_failed`이고, 원인을 알면 `reason`(`sandbox_unavailable`, `missing_libraries`, `profile_in_use`)을 붙입니다. 비정상 종료가 남긴 `SingletonLock`·`SingletonSocket`·`SingletonCookie` 때문일 수 있으면, 쓰는 프로세스가 없는 것을 확인하고 지운 뒤 한 번 더 시도합니다(Linux·macOS).
+- 없는 `--profile` 이름은 `no_profile`이며 폴더를 만들지 않습니다.
 
 ### 감사 로그와 중복 전송 방지
 
+- 감사 로그는 5MB가 넘으면 `audit.jsonl.1`로 넘기고 새로 씁니다(직전 파일 하나만 보관). 중복 판정은 두 파일을 모두 읽습니다. 어느 중복 판정 창보다도 오래된 캐시 답변은 다음 호출 때 지웁니다.
 - 모든 호출은 `profiles/gemini/audit.jsonl`(권한 0600)에 기록을 시도합니다. 프롬프트 원문은 저장하지 않고 SHA-256과 길이만 남깁니다. 첨부는 개수, 파일 이름, 크기, 가린 뒤 내용의 SHA-256을 남깁니다. 답변은 길이와 완료 확인 여부만, 폴백은 사유와 단계별 소요 시간을 남깁니다. 기록에 실패해도 이미 끝난 전송 결과는 그대로 반환하며 자동으로 다시 보내지 않고, 결과 JSON의 `record_warnings`와 stderr 경고로 기록 실패를 알립니다.
 - 같은 프롬프트, 같은 시스템 지시(마스킹 후 해시), 같은 첨부 파일(이름과 가린 뒤 내용), 같은 모드·백엔드, 같은 요청 모델(`--model`, 대소문자·공백·기호 차이는 무시)로 짧은 시간 안에 다시 부르면 브라우저를 띄우지 않고 캐시된 성공 결과를 돌려줍니다(`deduped: true`). 기본 창은 일반 60초, Deep Research 3600초이고 `--dedupe-window 0` 또는 `--force`로 끕니다. 캐시 저장에 실패해도 응답은 그대로 반환하고 자동 재전송하지 않으며 stderr와 `record_warnings`로 알립니다.
-- 성공한 전송마다 `request_id`를 만들어 감사 기록과 캐시 파일에 같이 남깁니다. 중복 판정 때는 창 안의 가장 최근 성공 기록과 캐시의 `request_id`가 일치할 때만 캐시 답변을 돌려줍니다. 캐시가 없거나 손상됐거나 다른 요청의 것이면(예: 캐시 교체 실패 뒤 옛 캐시가 남은 경우) 이전 답을 돌려주지도, 자동으로 다시 보내지도 않고 `dedupe_cache_unverified` 오류와 `reason`(`missing`, `corrupt`, `mismatch`, `cache_legacy`, `audit_legacy`, `skipped`, `audit_missing`, `audit_corrupt`, `audit_unmatched`)을 반환합니다. 이전 대화를 확인한 뒤 다시 보내려면 `--force`를 씁니다.
+- 성공한 전송마다 `request_id`를 만들어 감사 기록과 캐시 파일에 같이 남깁니다. 중복 판정 때는 창 안의 가장 최근 성공 기록과 캐시의 `request_id`가 일치할 때만 캐시 답변을 돌려줍니다. 캐시가 없거나 손상됐거나 다른 요청의 것이면(예: 캐시 교체 실패 뒤 옛 캐시가 남은 경우) 이전 답을 돌려주지도, 자동으로 다시 보내지도 않고 `dedupe_cache_unverified` 오류와 `reason`(`missing`, `corrupt`, `mismatch`, `cache_legacy`, `audit_legacy`, `skipped`, `detached`, `audit_missing`, `audit_corrupt`, `audit_unmatched`)을 반환합니다. 이전 대화를 확인한 뒤 다시 보내려면 `--force`를 씁니다.
 - 보냈지만 쓸 수 있는 답을 받지 못한 요청(시간 초과, 연결 끊김 등)과 전송 버튼을 누른 뒤 보냈는지 확인하지 못한 요청도 창 안에서는 다시 보내지 않고 `dedupe_cache_unverified`(`reason: unanswered`)로 멈춥니다. 대화 주소가 있으면 `conversation_url`에 넣으므로 `fetch`로 늦은 답을 받을 수 있습니다. 전송 전 실패와 사이트가 거절한 요청(사용 한도 초과 등)은 바로 다시 보낼 수 있습니다.
 - 판정부터 기록까지 요청별 잠금(`request-<해시>.lock`)을 잡습니다. 같은 요청을 동시에 여러 번 부르면 하나만 보내고 나머지는 `busy`로 끝나며, 다른 프로필로 넘어가지 않습니다. 이미지 요청에는 쓰지 않습니다. `--force`와 `--dedupe-window 0`은 이 판정을 건너뜁니다.
 - 강제 종료(SIGKILL)된 호출은 기록을 남기지 못하므로 다시 부르면 또 보낼 수 있습니다.
@@ -235,6 +253,10 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 # Deep Research(공홈, 기본 대기 600초)
 ./gemini-web-bridge review --mode deep-research --prompt-file /tmp/research.txt --wait 600
 
+# 전송만 하고 나온 뒤 나중에 읽기
+./gemini-web-bridge review --mode deep-research --detach --prompt-file /tmp/research.txt
+./gemini-web-bridge review --detach --no-temp-chat --prompt-file /tmp/review.txt
+
 # 이미지 생성 후 저장
 ./gemini-web-bridge image "흰 배경의 파란 원 아이콘" --out-dir ./out
 ./gemini-web-bridge image "해 질 녘 바다" --out-dir ./out --aspect-ratio 16:9 --resolution 2k
@@ -243,10 +265,25 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 ./gemini-web-bridge profiles
 ./gemini-web-bridge status --source web
 ./gemini-web-bridge doctor --profile default
+./gemini-web-bridge doctor --deep --exit-code
 ./gemini-web-bridge fetch "https://gemini.google.com/app/<대화ID>" --wait 30
 ```
 
 프롬프트는 인자, `--prompt-file`, 또는 `-`(표준입력)로 줄 수 있습니다. `--wait`의 기본값은 180초이고, `--source aistudio`(생략 시 기본)·`both`와 Deep Research는 600초입니다. AI Studio에는 `--system-instruction` 또는 `--system-file`로 시스템 지시문을 넣을 수 있습니다.
+
+## 자가 진단(`doctor`)
+
+`doctor`는 로그인, 입력창, 모델 버튼, API 키 선택 상태와 이 PC의 상태를 확인합니다. 아무것도 보내지 않습니다.
+
+| 옵션 | 추가로 하는 일 |
+| --- | --- |
+| `--deep` | 실제 호출이 쓰는 스크립트로 임시채팅 켰다 끄기, 모델 메뉴, 도구 메뉴, 이미지 칩, 파일 입력, AI Studio의 Thinking Level·Run 버튼·시스템 지시문 버튼을 확인합니다. 보내기 버튼 확인용 초안은 입력했다가 지우며 전송하지 않습니다 |
+| `--canary` | **공홈에 짧은 메시지 하나를 실제로 보내** 중지 버튼과 답변 끝 표시가 보이는지 확인합니다. 직접 고를 때만 합니다 |
+
+- 항목은 `checks`에 `{id, ok, detail, fix}`로 나옵니다. `ok`가 `null`이면 건너뛴 것입니다. `summary`는 개수, `broken`은 실패한 `id` 목록입니다.
+- `env.*` 항목은 Chromium, 떠 있는 브라우저, 남은 `Singleton*` 파일, 프로필 권한, 응답 캐시, 감사 로그를 봅니다. `audit_summary`에는 백엔드별 마지막 성공·실패 시각과 오류 코드 수가 있습니다.
+- `--exit-code`를 함께 주면 `--deep`·`--canary`에서 `broken`이 있을 때도 1로 끝납니다.
+- Deep Research 시작·보고서 패널처럼 전송해야 나타나는 화면은 확인하지 않습니다. 계정에 없는 도구도 실패로 나올 수 있습니다.
 
 ## 결과 JSON 읽기
 
@@ -262,7 +299,10 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | `attempts`, `lock_waited_s` | 시도 횟수, 잠금을 기다린 초 |
 | `answered_model`, `model_changed`, `model_fallback_reason` | 답한 뒤 확인한 모델, 고른 것과 다른지, 원하는 모델을 못 쓴 이유 |
 | `system_instruction_applied` | 시스템 지시문을 넣었는지. 공홈에는 넣을 곳이 없어, 지시문을 줬는데 공홈이 답하면 `false` |
-| `reply` | 답변 본문 |
+| `reply`, `reply_format` | 답변 본문과 형식(`markdown`, `text`) |
+| `status`, `detached` | `--detach`와 `fetch`의 진행 상태(`in_progress`, `complete`, `stopped`, `unconfirmed`), 답을 기다리지 않고 나왔는지 |
+| `model_verified` | 요청한 모델을 화면에서 확인했는지(`--strict-model`의 캐시 재사용 기준) |
+| `checks`, `summary`, `broken`, `signals`, `audit_summary` | `doctor`의 점검 결과, `--canary`가 본 생성 신호, 백엔드별 기록 요약 |
 | `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
 | `timings`, `fallback_timings` | 단계별 소요 초(`browser`, `page`, `setup`, `input`, `send`, `reply`, `close`, `total`). 실패하면 마지막 항목이 실패한 단계 |
 | `fallback_partial_reply_len` | AI Studio가 답을 쓰다가 실패해 공홈으로 넘어갔을 때, 버린 부분 답의 글자 수 |

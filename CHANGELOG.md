@@ -2,6 +2,26 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - 2차 배치
+
+새 기능
+
+- `doctor --deep`: 실제 호출이 쓰는 스크립트로 임시채팅 토글, 모델·도구 메뉴, 이미지 칩, 파일 입력, AI Studio 컨트롤을 전송 없이 확인합니다. `--canary`는 직접 고를 때만 짧은 메시지 하나를 보냅니다. 결과에 `checks`, `summary`, `broken`, `audit_summary`가 생깁니다.
+- 공홈 답변을 마크다운(코드 펜스·언어, 표, 제목, 목록, 굵게)으로 복원하고 `reply_format`을 알립니다. 복원하지 못하면 예전처럼 화면 글자입니다.
+- `review --detach`: 전송과 대화 주소를 확인하면 `status: in_progress`로 바로 끝냅니다. 임시채팅과 함께 쓸 수 없습니다.
+- `fetch`: Deep Research 보고서 패널이 닫혀 있으면 열어서 읽습니다.
+- MCP: `status`, `deep_research_start`, `deep_research_result`, `generate_image` 도구와 `ask_gemini`의 `wait` 인자를 더했습니다.
+
+수정
+
+- `--strict-model`은 모델을 확인한 캐시 답변만 다시 씁니다.
+- 헤드리스 시작 실패의 원인을 `reason`으로 알리고, 남은 `Singleton*` 파일 때문이면 지우고 한 번 다시 시도합니다.
+- `--profile` 오타가 빈 프로필 폴더를 만들지 않고 `no_profile`로 끝납니다.
+- 대기 마감을 `time.monotonic()`으로 재서 시계가 바뀌어도 대기 시간이 달라지지 않습니다.
+- 감사 로그를 5MB에서 회전하고, 오래된 응답 캐시와 반쯤 쓴 임시 파일을 지웁니다.
+
+실제 사이트에서 확인하지 못한 것: `--detach` 뒤 공홈의 생성 지속, 보고서 카드 선택자, 공홈 코드 블록 마크업, `doctor --deep`의 새 점검. 테스트는 가짜 CDP와 Node DOM으로만 했습니다.
+
 ## Unreleased - 1차 안정화 배치
 
 보안

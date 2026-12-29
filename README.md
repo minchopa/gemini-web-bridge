@@ -48,9 +48,13 @@ claude mcp add gemini-review -- gemini-web-bridge mcp --root "$PWD"
 | 도구 | 하는 일 |
 | --- | --- |
 | `review_diff` | 위의 `review-diff`와 같음 |
-| `ask_gemini` | 질문과 프로젝트 파일(최대 10개)을 새 대화로 보냄 |
+| `ask_gemini` | 질문과 프로젝트 파일(최대 10개)을 새 대화로 보냄. `wait`로 대기 초 지정(최대 3600) |
+| `status` | 전송 없이 로그인·모델·입력창 확인(`api` 백엔드는 키 설정 여부) |
+| `deep_research_start` | Gemini 웹 Deep Research를 시작하고 대화 주소를 바로 돌려줌 |
+| `deep_research_result` | 그 대화 주소에서 보고서를 읽음(전송 없음) |
+| `generate_image` | 이미지를 만들어 `--root` 안 폴더에 새 파일로 저장 |
 
-에이전트는 `--root` 밖의 파일을 보낼 수 없고 백엔드도 바꿀 수 없습니다. 답변이 몇 분 걸릴 수 있으니 클라이언트의 도구 제한 시간을 5분 이상으로 잡으세요.
+에이전트는 `--root` 밖의 파일을 보내거나 밖에 저장할 수 없고 백엔드도 바꿀 수 없습니다. `deep_research_*`와 `generate_image`는 로그인된 Gemini 웹을 쓰므로 `--source api` 서버에서는 거절합니다. 답변이 몇 분 걸릴 수 있으니 클라이언트의 도구 제한 시간을 5분 이상으로 잡으세요.
 
 ## 백엔드 고르기
 
