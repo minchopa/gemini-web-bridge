@@ -419,6 +419,74 @@ class TestModelSelectionIsVerified(BridgeTestCase):
             self.assertIs(seen.pop("strict_model"), True)
 
 
+class TestSmallFixes(BridgeTestCase):
+    def test_half_an_emoji_does_not_break_the_printed_result(self):
+        result = g._finalize_result({"ok": True, "reply": "a\ud83d", "images": [{"k\udc00": "\udc00"}],
+                                     "pair": "\ud83d\ude00"})
+        json.dumps(result, ensure_ascii=False).encode("utf-8")  # must not raise
+        self.assertEqual(result["reply"], "a\ufffd")
+        self.assertEqual(result["pair"], "\U0001F600")  # two halves of one character stay that character
+
+    def test_page_text_is_cut_by_character_not_by_utf16_unit(self):
+        scripts = [value for name, value in vars(g).items() if name.endswith("_JS") and isinstance(value, str)]
+        scripts.append(g._attach_state_js(["a.py"]))
+        for script in scripts:
+            self.assertNotRegex(script, r"\.slice\(0, (?:80|120|200|240)\)")
+
+    def test_error_details_hide_the_home_folder_and_secrets(self):
+        home = Path("/home/someone")
+        key = "AIza" + "b" * 35
+        with mock.patch.object(g, "HOME", home):
+            result = g._finalize_result({
+                "ok": False, "detail": f"cannot read {home}/profiles/x (key={key}); /home/someoneelse stays",
+                "web": {"detail": f"{home} is full"}, "image_errors": [f"image 0: {home}/out.png"]})
+        self.assertNotIn(key, result["detail"])
+        self.assertIn("~/profiles/x", result["detail"])
+        self.assertIn("/home/someoneelse stays", result["detail"])
+        self.assertEqual(result["web"]["detail"], "~ is full")
+        self.assertEqual(result["image_errors"], ["image 0: ~/out.png"])
+
+    def test_the_reply_itself_is_not_rewritten(self):
+        reply = f"put it in {g.HOME}/config"
+        self.assertEqual(g._finalize_result({"ok": True, "reply": reply})["reply"], reply)
+
+    def test_the_longer_image_timeout_is_put_back(self):
+        class Cdp:
+            timeout = 7.0
+
+            async def js(self, _expr):
+                self.during = self.timeout
+                raise RuntimeError("boom")
+
+        cdp = Cdp()
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, errors = asyncio.run(g._save_generated_images(cdp, Path(tmp), [{"index": 0}]))
+        self.assertEqual((saved, len(errors)), ([], 1))
+        self.assertEqual(cdp.during, g.CDP_IMAGE_TIMEOUT)
+        self.assertEqual(cdp.timeout, 7.0)
+
+    def test_a_browser_whose_exit_cannot_be_seen_is_not_waited_for(self):
+        _tmp, profile = make_profile()
+        browser = mock.Mock(_start=None)
+        browser.poll.return_value = None  # what _RunningBrowser says outside Linux
+        sleeps = []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+
+        async def close(_port):
+            pass
+
+        with mock.patch.object(g, "IS_LINUX", False), \
+                mock.patch.object(g, "IS_WINDOWS", False), \
+                mock.patch.object(g, "_running_browser", return_value=browser), \
+                mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_close_browser", close), \
+                mock.patch.object(g.asyncio, "sleep", sleep):
+            self.assertTrue(asyncio.run(g._stop_running_browser(profile, 9333, {})))
+        self.assertEqual(sleeps, [])
+
+
 class TestLoginAndLaunch(BridgeTestCase):
     def test_build_commands(self):
         profile = Path("/tmp/p")
@@ -1584,14 +1652,49 @@ class TestDeepResearch(BridgeTestCase):
         self.assertTrue(ok)
         self.assertEqual(cdp.js_exprs, [
             g.DEEP_RESEARCH_TOOLS_OPEN_JS,
-            g.DEEP_RESEARCH_MORE_TOOLS_JS,
-            g.DEEP_RESEARCH_SELECT_JS,
+            g.DEEP_RESEARCH_SELECT_JS,  # first level: found, so "more tools" stays closed
         ])
         self.assertIn("업로드 및 도구", g.DEEP_RESEARCH_TOOLS_OPEN_JS)
         self.assertIn("도구 더보기", g.DEEP_RESEARCH_MORE_TOOLS_JS)
         self.assertIn("menuitemcheckbox", g.DEEP_RESEARCH_SELECT_JS)
         self.assertIn("리서치", g.DEEP_RESEARCH_START_JS)
         self.assertIn(r"start\s*research", g.DEEP_RESEARCH_START_JS)
+
+    def test_select_web_deep_research_looks_under_more_tools_second(self):
+        class Submenu(FakeCdp):
+            async def js(self, expr):
+                value = await super().js(expr)
+                if expr == g.DEEP_RESEARCH_SELECT_JS:
+                    return "Deep Research" if g.DEEP_RESEARCH_MORE_TOOLS_JS in self.js_exprs else False
+                return value
+
+        cdp = Submenu(replies={g.DEEP_RESEARCH_TOOLS_OPEN_JS: True, g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+                               g.DEEP_RESEARCH_SELECT_JS: False})
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            self.assertTrue(asyncio.run(g.select_web_deep_research(cdp)))
+        self.assertEqual(cdp.js_exprs, [
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS, g.DEEP_RESEARCH_SELECT_JS,
+            g.DEEP_RESEARCH_MORE_TOOLS_JS, g.DEEP_RESEARCH_SELECT_JS,
+        ])
+
+    def test_a_plan_is_not_returned_when_nothing_shows_that_research_ran(self):
+        # "researching" in the plan text reads as started, and the button was renamed.
+        conv = "https://gemini.google.com/app/conv-deep-plan"
+        states = [fresh_state(model="Neon High"),
+                  fresh_state(url=conv, turns=1, user_turns=1, user_texts=["research this"],
+                              response_count=0, stop_visible=True, model="Neon High"),
+                  fresh_state(url=conv, turns=2, user_turns=1, user_texts=["research this"],
+                              response_count=1, last_response="Research plan: I will be researching ...",
+                              stop_visible=False, model="Neon High")]
+        result, *_ = self.run_deep_flow(states, {
+            g.DEEP_RESEARCH_TOOLS_OPEN_JS: True, g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+            g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: True,
+            g.DEEP_RESEARCH_STARTED_JS: True, g.DEEP_RESEARCH_START_JS: False,
+        }, wait=0.2)
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["error"], "deep_research_plan_timeout")
+        self.assertTrue(result["sent"])
+        self.assertNotIn("reply", result)
 
     def test_select_web_deep_research_closes_menu_on_failure(self):
         replies = {
@@ -1673,7 +1776,6 @@ class TestDeepResearch(BridgeTestCase):
         self.assertEqual(result["reply"], "최종 Deep Research 보고서")
         self.assertTrue(result["complete"])
         self.assertIn(g.DEEP_RESEARCH_TOOLS_OPEN_JS, cdp.js_exprs)
-        self.assertIn(g.DEEP_RESEARCH_MORE_TOOLS_JS, cdp.js_exprs)
         self.assertIn(g.DEEP_RESEARCH_SELECT_JS, cdp.js_exprs)
         self.assertIn(g.DEEP_RESEARCH_START_JS, cdp.js_exprs)
         self.assertEqual(new_calls, [(9333, g.GEMINI_APP_URL)])

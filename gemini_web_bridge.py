@@ -33,6 +33,7 @@ import asyncio
 import base64
 import contextlib
 import errno
+import functools
 import hashlib
 import importlib.util
 import json
@@ -933,7 +934,8 @@ async def _stop_running_browser(profile_dir: Path, port: int | None, state: dict
         await _close_browser(port)
     deadline = time.monotonic() + (BROWSER_EXIT_WAIT if port is not None else 0)
     while time.monotonic() < deadline:
-        if _live_port(profile_dir) is None and (browser is None or browser.poll() is not None):
+        # poll() can only tell on Linux; elsewhere the closed port is all there is to see.
+        if _live_port(profile_dir) is None and (browser is None or not IS_LINUX or browser.poll() is not None):
             break
         await asyncio.sleep(0.1)
     if IS_WINDOWS:
@@ -1102,7 +1104,7 @@ def _sandbox_failure_detail(exc=None, proc=None, no_sandbox: bool = False) -> st
 def _browser_start_failed(exc=None, proc=None, no_sandbox: bool = False, **extra) -> dict:
     detail = _sandbox_failure_detail(exc=exc, proc=proc, no_sandbox=no_sandbox)
     if detail is None:
-        detail = str(exc)[:200] if exc is not None else "browser did not open a DevTools port"
+        detail = _exception_detail(exc, 200) if exc is not None else "browser did not open a DevTools port"
     return {"ok": False, "error": "browser_start_failed", "detail": detail, **extra}
 
 
@@ -1118,6 +1120,55 @@ class PageGone(RuntimeError):
     def __init__(self, reason: str, detail: str):
         super().__init__(detail)
         self.reason = reason  # "page_crashed", "connection_closed" or "page_unresponsive"
+
+
+def _scrub(value):
+    """Replace half characters (lone surrogates). Page text can hold them, and then neither stdout, the
+    audit log nor the reply cache can be written."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, dict):
+        return {_scrub(key): _scrub(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(item) for item in value]
+    return value
+
+
+def _private_text(text: str) -> str:
+    """An error text as it may be shown to the caller: without secrets and without the home folder."""
+    text = mask_secrets(text)[0]
+    home = str(HOME)
+    if len(home.strip("/\\")) < 2:  # "/" or a drive root: nothing private to hide
+        return text
+    for form in dict.fromkeys((home.replace("\\", "\\\\"), home, home.replace("\\", "/"))):
+        text = re.sub(re.escape(form) + r"(?![\w.-])", "~", text, flags=re.IGNORECASE if IS_WINDOWS else 0)
+    return text
+
+
+def _exception_detail(exc: BaseException, limit: int = 300) -> str:
+    return _private_text(str(exc))[:limit]  # cut afterwards, so no half of a secret stays
+
+
+def _finalize_result(result):
+    """The last step of every result, before it is printed or returned to an MCP client."""
+    if not isinstance(result, dict):
+        return result
+    result = _scrub(result)
+    for part in (result, result.get("aistudio"), result.get("web")):
+        if not isinstance(part, dict):
+            continue
+        if isinstance(part.get("detail"), str):
+            part["detail"] = _private_text(part["detail"])
+        if isinstance(part.get("image_errors"), list):
+            part["image_errors"] = [_private_text(str(item)) for item in part["image_errors"]]
+    return result
+
+
+def _finalized(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        return _finalize_result(await func(*args, **kwargs))
+    return wrapper
 
 
 class Cdp:
@@ -1351,6 +1402,8 @@ async def _new_target(port: int, url: str) -> tuple[str, str]:
 
 
 JS_HELPERS = r"""
+// Cut by character: .slice() can split an emoji, and half of one cannot be written out as UTF-8.
+const __clip = (text, limit) => [...text].slice(0, limit).join('');
 const __visible = (el) => {
   if (!el) return false;
   const r = el.getBoundingClientRect();
@@ -1535,7 +1588,7 @@ const __replyError = (turn) => {
   if (!box) return '';
   let text = box.textContent || '';
   for (const icon of box.querySelectorAll('.material-symbols-outlined')) text = text.replace(icon.textContent, '');
-  return text.replace(/\s+/g, ' ').trim().slice(0, 240) || 'error';
+  return __clip(text.replace(/\s+/g, ' ').trim(), 240) || 'error';
 };
 // Gemini web's own line under an answer that was cut short: "대답이 중지되었습니다." / "You stopped this response".
 const __replyStopped = (el) => !!el && [...el.querySelectorAll('response-info-line')]
@@ -1625,8 +1678,8 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
   const mb = __findModelButton();
   let model = '';
   if (mb) {
-    model = ((mb.innerText || '').trim() || (mb.getAttribute('aria-label') || '').trim())
-      .replace(/\s+/g, ' ').slice(0, 120);
+    model = __clip(((mb.innerText || '').trim() || (mb.getAttribute('aria-label') || '').trim())
+      .replace(/\s+/g, ' '), 120);
   }
   return {
     url: location.href,
@@ -1700,7 +1753,7 @@ MODEL_OPTIONS_JS = "(() => {" + JS_HELPERS + r"""
 MODEL_LABEL_JS = "(() => {" + JS_HELPERS + r"""
   const b = __findModelButton();
   if (!b) return '';
-  return ((b.innerText || '').trim() || (b.getAttribute('aria-label') || '').trim()).replace(/\s+/g, ' ').slice(0, 120);
+  return __clip(((b.innerText || '').trim() || (b.getAttribute('aria-label') || '').trim()).replace(/\s+/g, ' '), 120);
 })()"""
 
 
@@ -1782,9 +1835,9 @@ AI_STUDIO_STATE_JS = "(() => {" + JS_HELPERS + r"""
   const lastTurn = modelTurns[modelTurns.length - 1];
 
   const mb = document.querySelector('button.model-selector-card');
-  const model = mb ? textOf(mb).slice(0, 200) : '';
+  const model = mb ? __clip(textOf(mb), 200) : '';
   const ts = document.querySelector('mat-select[aria-label="Thinking Level"]');
-  const thinking = ts ? textOf(ts).slice(0, 80) : '';
+  const thinking = ts ? __clip(textOf(ts), 80) : '';
 
   const submitBtn = document.querySelector('button.ctrl-enter-submits');
   const submitLabel = submitBtn
@@ -1864,7 +1917,7 @@ AI_MODEL_OPTIONS_JS = "(() => {" + JS_HELPERS + r"""
     const badgePaid = row ? [...row.querySelectorAll('[class*="badge" i], [class*="pill" i], [class*="chip" i], [title*="paid" i], [aria-label*="paid" i]')]
       .some(el => /\bpaid\b/i.test(((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim())) : false;
     const paid = /\bpaid\b/i.test(rawText) || /\bpaid\b/i.test(rowText) || paidClass || badgePaid;
-    const text = (rawText || rowText).slice(0, 200);
+    const text = __clip(rawText || rowText, 200);
     const disabled = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
     if (text) out.push({index: out.length, text, paid, disabled});
   }
@@ -1875,7 +1928,7 @@ AI_MODEL_OPTIONS_JS = "(() => {" + JS_HELPERS + r"""
 AI_MODEL_LABEL_JS = "(() => {" + JS_HELPERS + r"""
   const btn = document.querySelector('button.model-selector-card');
   if (!btn) return '';
-  return ((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim().slice(0, 200);
+  return __clip(((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim(), 200);
 })()"""
 
 
@@ -2001,7 +2054,7 @@ DEEP_RESEARCH_MORE_TOOLS_JS = "(() => {" + JS_HELPERS + r"""
 DEEP_RESEARCH_SELECT_JS = "(() => {" + JS_HELPERS + r"""
   for (const sel of ['[role="menuitemcheckbox"]', '[role="menuitem"]']) {
     for (const el of document.querySelectorAll(sel)) {
-      if (!__visible(el)) continue;
+      if (!__visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || ''))
         .replace(/\s+/g, ' ').trim();
       if (/deep\s*research/i.test(t)) { el.click(); return t; }
@@ -3364,7 +3417,7 @@ def _append_audit(profile_dir: Path, record: dict) -> bool:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             _set_private_mode(fd)
-            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+            line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8", "replace")
             os.write(fd, line)
         finally:
             os.close(fd)
@@ -3377,7 +3430,7 @@ def _append_audit(profile_dir: Path, record: dict) -> bool:
 def _write_private_json(path: Path, data) -> None:
     _make_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
-    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    payload = json.dumps(_scrub(data), ensure_ascii=False).encode("utf-8")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         try:
@@ -4220,14 +4273,17 @@ async def select_web_deep_research(cdp: Cdp) -> bool:
     if not opened:
         return False
     await asyncio.sleep(0.5)
-    more = await _try_js(cdp, DEEP_RESEARCH_MORE_TOOLS_JS)
-    if not more:
-        await _press_escape(cdp)
-        return False
-    await asyncio.sleep(0.5)
+    # The same order as the image tool: the tools menu itself, then "more tools".
     selected = await _try_js(cdp, DEEP_RESEARCH_SELECT_JS)
+    more = False
     if not selected:
-        await _press_escape(cdp)
+        more = await _try_js(cdp, DEEP_RESEARCH_MORE_TOOLS_JS)
+        if more:
+            await asyncio.sleep(0.5)
+            selected = await _try_js(cdp, DEEP_RESEARCH_SELECT_JS)
+    if not selected:
+        for _ in range(2 if more else 1):  # the menu and its submenu
+            await _press_escape(cdp)
         return False
     await asyncio.sleep(0.5)
     return True
@@ -4286,13 +4342,19 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
     progress = not bool(initial_text)
     # "auto" can be a false positive (the stop button is visible while the *plan* is
     # still being written). Keep looking for the Start research button so the plan
-    # text is never returned as the final report.
+    # text is never returned as the final report. Without the button and without the report
+    # panel nothing shows that research ran at all, so no text counts.
     start_clicked = started != "auto"
+    def has_panel(state: dict) -> bool:
+        return bool(state.get("deep_research_panel") or state.get("deep_research_report"))
+
+    panel_seen = has_panel(last)
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
         last = await _read_state(cdp, state_js)
         if last.get("login_required"):
             return None, "logged_out", last
+        panel_seen = panel_seen or has_panel(last)
         if not start_clicked:
             clicked_now = await _try_js(cdp, DEEP_RESEARCH_START_JS)
             if clicked_now:
@@ -4316,14 +4378,14 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
             else:
                 prev_text = text
                 stable = 1
-            if stable >= STABLE_POLLS:
+            if stable >= STABLE_POLLS and (start_clicked or panel_seen):
                 return text, None, last
         else:
             if text and text != initial_text:
                 progress = True
             prev_text = None
             stable = 0
-    return None, "timeout", last
+    return None, "timeout" if start_clicked or panel_seen else "deep_research_plan_timeout", last
 
 
 ATTACH_UPLOAD_TIMEOUT = 120.0
@@ -4363,8 +4425,9 @@ def _attach_state_js(names) -> str:
   const named = names.filter(n => text.includes(n)).length;
   const notice = [...document.querySelectorAll('.mat-mdc-snack-bar-container, [role=alert]')]
     .filter(shown).map(e => (e.innerText || '').trim()).filter(Boolean).join(' ');
-  return {count: Math.max(chips.length, named), busy, notice: notice.slice(0, 200),
-          dialog: dialog ? (dialog.innerText || '').trim().split('\n')[0].slice(0, 120) : null};
+  const clip = (s, n) => [...s].slice(0, n).join('');  // whole characters only
+  return {count: Math.max(chips.length, named), busy, notice: clip(notice, 200),
+          dialog: dialog ? clip((dialog.innerText || '').trim().split('\n')[0], 120) : null};
 })()"""
 
 
@@ -4766,7 +4829,7 @@ def _image_fetch_js(index: int) -> str:
       if (size > %d) return {ok: false, error: 'image_too_large', size};
       return {ok: true, mime: 'image/png', size, b64, method: 'canvas'};
     } catch (e) {
-      return {ok: false, error: 'canvas_failed', detail: String(e).slice(0, 120)};
+      return {ok: false, error: 'canvas_failed', detail: __clip(String(e), 120)};
     }
   };
   const pack = async (blob, method) => {
@@ -4852,62 +4915,66 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
     saved: list[dict] = []
     errors: list[str] = []
-    for pos, meta in enumerate(images or []):
-        if not isinstance(meta, dict):
-            errors.append(f"image {pos}: invalid_metadata")
-            continue
-        idx = meta.get("index")
-        if not isinstance(idx, int):
-            idx = pos
-        try:
-            cdp.timeout = CDP_IMAGE_TIMEOUT  # downloads the whole image inside the page
-            res = await cdp.js(_image_fetch_js(idx)) or {}
-        except PageGone:
-            errors.append(f"image {idx}: page_crashed")
-            break  # nothing more can be read; what was saved stays
-        except Exception as exc:
-            errors.append(f"image {idx}: fetch_failed ({str(exc)[:80]})")
-            continue
-        if not isinstance(res, dict) or not res.get("ok"):
-            err = res.get("error") if isinstance(res, dict) else "invalid_result"
-            errors.append(f"image {idx}: {str(err)[:80]}")
-            continue
-        b64 = res.get("b64")
-        if not isinstance(b64, str) or not b64.strip():
-            errors.append(f"image {idx}: empty_image")
-            continue
-        try:
-            raw = base64.b64decode(b64.strip(), validate=True)
-        except Exception:
-            errors.append(f"image {idx}: invalid_base64")
-            continue
-        if not raw:
-            errors.append(f"image {idx}: empty_image")
-            continue
-        if len(raw) > MAX_IMAGE_BYTES:
-            errors.append(f"image {idx}: image_too_large")
-            continue
-        fmt = _detect_image_format(raw)
-        if fmt is None:
-            errors.append(f"image {idx}: unsupported_image_format")
-            continue
-        ext, mime = fmt
-        path = _unique_image_path(out_dir, stamp, idx, ext)
-        try:
-            _write_image_file(path, raw)
-        except OSError as exc:
-            errors.append(f"image {idx}: write_failed ({str(exc)[:80]})")
-            continue
-        width = meta.get("width") if isinstance(meta.get("width"), int) else None
-        height = meta.get("height") if isinstance(meta.get("height"), int) else None
-        saved.append({
-            "index": idx,
-            "path": str(path),
-            "size_bytes": len(raw),
-            "mime": mime,
-            "width": width,
-            "height": height,
-        })
+    previous = getattr(cdp, "timeout", CDP_CALL_TIMEOUT)
+    cdp.timeout = CDP_IMAGE_TIMEOUT  # each image is downloaded whole inside the page
+    try:
+        for pos, meta in enumerate(images or []):
+            if not isinstance(meta, dict):
+                errors.append(f"image {pos}: invalid_metadata")
+                continue
+            idx = meta.get("index")
+            if not isinstance(idx, int):
+                idx = pos
+            try:
+                res = await cdp.js(_image_fetch_js(idx)) or {}
+            except PageGone:
+                errors.append(f"image {idx}: page_crashed")
+                break  # nothing more can be read; what was saved stays
+            except Exception as exc:
+                errors.append(f"image {idx}: fetch_failed ({str(exc)[:80]})")
+                continue
+            if not isinstance(res, dict) or not res.get("ok"):
+                err = res.get("error") if isinstance(res, dict) else "invalid_result"
+                errors.append(f"image {idx}: {str(err)[:80]}")
+                continue
+            b64 = res.get("b64")
+            if not isinstance(b64, str) or not b64.strip():
+                errors.append(f"image {idx}: empty_image")
+                continue
+            try:
+                raw = base64.b64decode(b64.strip(), validate=True)
+            except Exception:
+                errors.append(f"image {idx}: invalid_base64")
+                continue
+            if not raw:
+                errors.append(f"image {idx}: empty_image")
+                continue
+            if len(raw) > MAX_IMAGE_BYTES:
+                errors.append(f"image {idx}: image_too_large")
+                continue
+            fmt = _detect_image_format(raw)
+            if fmt is None:
+                errors.append(f"image {idx}: unsupported_image_format")
+                continue
+            ext, mime = fmt
+            path = _unique_image_path(out_dir, stamp, idx, ext)
+            try:
+                _write_image_file(path, raw)
+            except OSError as exc:
+                errors.append(f"image {idx}: write_failed ({str(exc)[:80]})")
+                continue
+            width = meta.get("width") if isinstance(meta.get("width"), int) else None
+            height = meta.get("height") if isinstance(meta.get("height"), int) else None
+            saved.append({
+                "index": idx,
+                "path": str(path),
+                "size_bytes": len(raw),
+                "mime": mime,
+                "width": width,
+                "height": height,
+            })
+    finally:
+        cdp.timeout = previous
     return saved, errors
 
 
@@ -5343,6 +5410,7 @@ async def _run_status_source_chain(profile_dir: Path | None, source: str,
     return await single(source)
 
 
+@_finalized
 async def run_status(profile_dir: Path | None = None, source: str = "web",
                      profile: str | None = "default", fallback_profiles=None,
                      no_sandbox: bool = False, browser_opts: BrowserOptions | None = None) -> dict:
@@ -5550,6 +5618,7 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
     return {**result, **unused} if source == "web" else result
 
 
+@_finalized
 async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
                      profile_dir: Path | None = None, source: str = "web",
                      system_instruction: str | None = None, mode: str = "standard",
@@ -5865,7 +5934,7 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
         except PageGone as exc:
             return _page_gone_result(exc, source)
         except Exception as exc:
-            return {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
+            return {"ok": False, "error": "bridge_failed", "source": source, "detail": _exception_detail(exc)}
 
     async def stop(task) -> dict | None:
         # A second Ctrl+C or cancel must not leave before the cleanup is done and the result is known:
@@ -5911,6 +5980,7 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
             _add_last_reply(result, progress)
     elif progress.get("send_unclear") and not result.get("ok"):
         result["send_unclear"] = True
+    result = _scrub(result)  # before the reply is cached and counted
     result["timings"] = _stage_timings(progress, started)
     if info.get("memory_limit"):
         result["browser_memory_limit"] = info["memory_limit"]
@@ -6247,6 +6317,7 @@ def _fetch_reply_text(state: dict, source: str, baseline_responses: int = 0) -> 
     return str(state.get("last_response") or "").strip()
 
 
+@_finalized
 async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.0,
                     profile_dir: Path | None = None, no_sandbox: bool = False,
                     browser_opts: BrowserOptions | None = None) -> dict:
@@ -6451,6 +6522,7 @@ def _doctor_missing_source(source: str, detail: str) -> dict:
     return result
 
 
+@_finalized
 async def run_doctor(profile_dir: Path | None = None,
                      profile: str | None = "default", no_sandbox: bool = False,
                      browser_opts: BrowserOptions | None = None) -> dict:
@@ -6593,6 +6665,7 @@ SOURCES = ("api", "aistudio", "web", "both", "auto")
 DEFAULT_DIFF_SOURCE = "auto"
 
 
+@_finalized
 async def run_review_diff(repo=".", base: str | None = None, staged: bool = False,
                           commit: str | None = None, source: str | None = None,
                           model: str = DEFAULT_MODEL, wait: float | None = None, lang: str = "ko",
@@ -7068,7 +7141,8 @@ def main(argv: list[str] | None = None) -> None:
     except PromptError as exc:
         result = {"ok": False, "error": "invalid_prompt", "detail": str(exc)[:300]}
     except Exception as exc:
-        result = {"ok": False, "error": "bridge_failed", "detail": str(exc)[:300]}
+        result = {"ok": False, "error": "bridge_failed", "detail": _exception_detail(exc)}
+    result = _finalize_result(result)
     if args.action == "review-diff" and not args.as_json:
         body, notes = _diff_text_output(result)
         if notes:
