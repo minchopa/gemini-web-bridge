@@ -2,6 +2,28 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
+## Unreleased - 1차 안정화 배치
+
+보안
+
+- `git`과 `uvx`를 PATH의 절대 경로에서만 찾습니다. Windows에서 현재 폴더(리뷰 대상 저장소)에 든 `git.exe`가 실행될 수 있었습니다. 다른 git은 `GEMINI_BRIDGE_GIT`에 절대 경로로 지정합니다.
+- 오류의 `detail`과 `image_errors`에서 홈 폴더 경로와 비밀값처럼 보이는 문자열을 가립니다.
+
+임시채팅
+
+- `--temp-chat {prefer,require,off}`와 `GEMINI_BRIDGE_TEMP_CHAT`. `require`는 임시채팅을 켤 수 없으면 아무것도 보내지 않습니다. `--no-temp-chat`은 `off`와 같습니다.
+- 전송 직전에 임시채팅이 꺼져 있으면 `temporary_chat_lost`로 멈추고, 전송 뒤 저장되는 주소가 생기면 `temporary_chat: false`(`temporary_chat_not_kept`)로 알립니다.
+
+동작
+
+- 탭이 죽거나 연결이 끊기면 `--wait`를 다 쓰지 않고 `page_crashed`로 끝내며, 마지막으로 본 `partial_reply`를 남깁니다.
+- 모델을 고른 뒤 모델 버튼으로 확인합니다. 비활성 항목은 고르지 않습니다. `answered_model`, `model_changed`, `model_fallback_reason`을 알리고, `--strict-model`은 확인하지 못하면 보내지 않습니다(`model_unavailable`).
+- 이미지: 시간이 다 돼도 화면에 있는 이미지는 저장합니다(`image_wait_timed_out`). 끝 표시가 없으면 더 오래 지켜보고, 저장은 보관한 원본을 먼저 쓰며 한 번 더 시도합니다. 이미지의 `complete`는 끝 표시 기준입니다.
+- 대화나 첨부 이름에 든 `stop`·`중지`를 중지 버튼으로 보지 않습니다. 중지 신호가 이상하면 `stop_signal_not_seen`·`stop_signal_stuck` 경고와 `complete: false`입니다.
+- `--lock-wait`(MCP 기본 120초)로 다른 호출을 기다리고, `--retries`(기본 1)로 전송 전 일시 실패를 다시 시도합니다. `busy`는 누가 잠금을 쥐고 있는지 알립니다.
+- 모든 결과에 같은 키를 넣습니다(결과 스키마 v1, `docs/result.schema.json`, `schema` 명령). 전에는 없던 `sent: false`, `error: null` 같은 키가 생기므로 키 유무로 판단하던 코드는 값을 보도록 바꿔야 합니다.
+- 짝 없는 서로게이트가 든 답 때문에 출력·기록이 실패하던 문제, Windows/macOS에서 남은 브라우저를 닫을 때마다 10초를 기다리던 문제, Deep Research 계획문을 보고서로 돌려줄 수 있던 문제를 고쳤습니다.
+
 ## Unreleased - 전체 점검
 
 보안

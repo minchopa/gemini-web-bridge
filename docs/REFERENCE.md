@@ -27,7 +27,25 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 1. 프로필 폴더(`profiles/gemini/browser-profile`, 추가 계정은 `profiles/gemini-<별칭>/browser-profile`)로 Chromium을 헤드리스로 띄우고 CDP(DevTools 프로토콜)로 붙습니다. 로그인 창(`login-open`)이나 `--keep-browser`로 남겨 둔 브라우저가 있으면 거기에 새 탭만 엽니다. 호출이 끝나면 브릿지가 띄운 브라우저를 닫습니다.
 2. 매 호출마다 새 탭에서 빈 새 채팅을 엽니다. 기존 대화를 이어 쓰지 않습니다(컨텍스트 격리).
 3. 모델을 고르고 프롬프트를 한 번에 붙여넣어 보낸 뒤, 생성이 끝나고 답변이 몇 번 연속 같아질 때까지 기다렸다가 JSON으로 출력합니다. AI Studio 답변은 마크다운으로, 공홈 답변은 화면에 보이는 글자 그대로 돌려줍니다.
-4. 같은 계정 폴더 단위로 잠금 파일을 써서 동시 호출을 막습니다(`busy`).
+4. 같은 계정 폴더 단위로 잠금 파일을 써서 동시 호출을 막습니다(`busy`). 기다리게 하려면 아래 `--lock-wait`를 씁니다.
+
+### 모델 확인
+
+모델을 고른 뒤 모델 버튼의 이름을 다시 읽습니다. 비활성 항목은 고르지 않습니다. 원하는 모델이 아니면 `model_fallback: true`와 `model_fallback_reason`을 알리고, 답이 끝난 뒤 버튼에 보이는 이름을 `answered_model`, 고른 것과 다르면 `model_changed: true`로 알립니다. `--strict-model`을 붙이면 고른 것을 확인하지 못할 때 아무것도 보내지 않고 `model_unavailable`로 끝냅니다.
+
+### 답변 완료 판정
+
+- 중지 버튼이 사라지고 글이 몇 번 연속 같으면 끝으로 봅니다. 페이지의 답변 끝 표시가 없으면 더 오래 기다리고 `complete: false`입니다.
+- 사용자 턴, 답변 본문, 첨부 칩 안의 버튼은 중지 버튼으로 보지 않습니다. 입력 영역 밖에서는 이름이 40자 이하인 버튼만 봅니다.
+- 20초 넘게 걸린 답에서 중지 버튼이 한 번도 보이지 않으면 `stop_signal_seen: false`, 경고 `stop_signal_not_seen`, `complete: false`입니다. 끝 표시가 있는데 중지 버튼이 계속 보이면 답을 돌려주되 `stop_signal_stuck`, `complete: false`입니다.
+- 탭이 죽거나 연결이 끊기면 `--wait`를 다 쓰지 않고 `page_crashed`로 끝냅니다. 이미 보낸 뒤라면 마지막으로 본 글을 `partial_reply`에 남깁니다.
+
+### 잠금 대기와 재시도
+
+- `--lock-wait SECONDS`(`review`, `image`, `review-diff`, `fetch`, 기본 0): 같은 프로필의 다른 호출이 끝나기를 기다립니다. 기다린 시간은 `lock_waited_s`입니다. MCP 서버는 기본 120초이며 `mcp --lock-wait`로 바꿉니다.
+- `busy`의 `detail`에는 잠금을 쥔 명령, PID, 시작 시각이 있습니다(`web-bridge.lock.json`).
+- 같은 요청이 이미 전송 중이라 생긴 `busy`는 기다리지 않습니다(중복 전송 방지).
+- `--retries N`(`review`, `image`, 기본 1): 보내지 않은 것이 확실한 일시 실패(`page_not_ready`, `new_chat_failed`, `input_missing`, `temporary_chat_lost`, `page_crashed`, `browser_crashed`)만 새 탭으로 다시 시도합니다. 시도한 횟수는 `attempts`입니다.
 
 ### 폴백 체인
 
@@ -54,6 +72,9 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 계정의 최근 채팅 목록에 기록이 쌓이지 않고, 이전 대화 개인화도 섞이지 않습니다.
 
 - 결과 JSON의 `temporary_chat`이 실제 사용 여부, `temporary_chat_fallback_reason`이 일반채팅으로 바꾼 사유입니다.
+- `--temp-chat prefer`(기본)는 켤 수 없으면 일반 새 채팅으로 보냅니다. `require`는 아무것도 보내지 않고 `temporary_chat_unavailable`로 끝냅니다. `off`와 `--no-temp-chat`은 일반 채팅입니다. 기본값은 환경변수 `GEMINI_BRIDGE_TEMP_CHAT`로 바꿀 수 있고, 세 값이 아니면 `invalid_temp_chat`입니다.
+- `require`는 공홈에서만 지킬 수 있습니다. `--source auto`는 공홈으로 보내고, `aistudio`·`api`·`both`나 `--fallback-web`을 함께 쓰면 거절합니다. `review`의 기본 백엔드는 `aistudio`이므로 `--source web`이나 `--source auto`를 함께 주세요. Deep Research와 이미지 도구를 임시채팅에서 켤 수 없어도 일반 채팅으로 바꾸지 않습니다.
+- 전송 직전에 상태를 다시 읽어 꺼져 있으면 `temporary_chat_lost`로 멈춥니다. 보낸 뒤 `/app/<id>` 주소가 생기면 저장된 것이므로 `temporary_chat: false`, 사유와 경고 `temporary_chat_not_kept`입니다.
 - Deep Research는 임시채팅 도구 메뉴에 없으므로 자동으로 일반 새 채팅에서 실행됩니다(`deep_research_unavailable_in_temporary_chat`).
 - 이미지 생성은 도구 메뉴의 이미지 만들기를 켜고 보냅니다. 임시채팅에서 켤 수 없으면 일반 새 채팅으로 바꿔 다시 켭니다(`image_tool_unavailable_in_temporary_chat`).
 - 임시채팅에는 `/app/<id>` 주소가 없어서 `conversation_url`은 `null`, `conversation_fetchable`은 `false`입니다. 나중에 `fetch`로 다시 받아야 하는 긴 작업은 `--no-temp-chat`을 쓰세요.
@@ -73,6 +94,8 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 - 생략한 옵션은 건드리지 않으므로 공홈 기본값을 씁니다.
 - 공홈은 GIF를 고르면 해상도와 일부 비율(2026-12-25 기준 `1:1` 포함)을 막습니다. 이런 조합은 보내지 않고 오류로 끝냅니다.
 - 전송 직전에 도구와 옵션을 화면에서 다시 읽습니다. 결과의 `image_tool_active`와 `image_options`가 그 값이며, `null`은 공홈 기본값입니다.
+- 시간이 다 돼도 화면에 불러온 이미지가 있으면 저장하고 `ok: true`, `complete: false`, 경고 `image_wait_timed_out`입니다.
+- 저장한 이미지마다 `method`(`kept` 페이지가 보여 준 원본, `fetch` 다시 받음, `canvas` 다시 그림)와 `reencoded`가 있습니다. 다시 그린 것이 있으면 `image_reencoded`, `--resolution`과 긴 변이 맞지 않으면 `image_resolution_mismatch` 경고입니다.
 - 도구를 켜지 못하면 `image_tool_unavailable`(`reason`에 이유), 옵션을 고르지 못하면 `image_option_unavailable`(`image_option`에 옵션 이름, 알 수 있으면 `available`에 지금 고를 수 있는 값)로 끝냅니다. 둘 다 전송 전이라 `--fallback-profiles`가 있으면 다음 프로필로 넘어갑니다.
 - 이미지를 저장하지 않는 호출에 옵션을 주면 `invalid_image_option`입니다.
 
@@ -206,6 +229,9 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 # 공홈을 일반(저장되는) 채팅으로
 ./gemini-web-bridge review --source web --no-temp-chat --prompt-file /tmp/review.txt
 
+# 임시채팅이 아니면 보내지 않기, 다른 호출이 끝나기를 2분까지 기다리기
+./gemini-web-bridge review --source web --temp-chat require --lock-wait 120 --prompt-file /tmp/review.txt
+
 # Deep Research(공홈, 기본 대기 600초)
 ./gemini-web-bridge review --mode deep-research --prompt-file /tmp/research.txt --wait 600
 
@@ -224,9 +250,17 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 
 ## 결과 JSON 읽기
 
+`review`, `image`, `review-diff`, `fetch`, `status`, `doctor`와 MCP 도구의 결과는 [결과 스키마 v1](result.schema.json)(`./gemini-web-bridge schema`)을 따릅니다. 성공이든 실패든 `schema_version`, `ok`, `error`, `detail`, `source`, `used_source`, `mode`, `profile`, `sent`, `send_unclear`, `complete`, `deduped`, `timings`, `stage`, `retryable`, `retry_after_s`, `next_action`, `warnings`, `answered_model`, `model_changed`, `model_fallback_reason`이 항상 있고 값이 없으면 `null`입니다. 나머지 키는 명령과 상황에 따라 붙습니다.
+
 | 필드 | 뜻 |
 | --- | --- |
-| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research와 이미지 모드는 끝 표시를 확인하지 않고 `true`를 주며, `fetch`는 끝 표시 없이 글이 한동안 그대로면 `status: unconfirmed` |
+| `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research는 `true`를 주며, `fetch`는 끝 표시 없이 글이 한동안 그대로면 `status: unconfirmed`. `status`, `doctor`처럼 답이 없는 성공은 `null` |
+| `retryable`, `retry_after_s` | 같은 호출을 그대로 다시 해도 되는지와 권장 대기 초 |
+| `next_action` | `none`, `login_required`(`login-open`), `wait_and_retry`, `fetch_conversation`(`conversation_url`을 `fetch`), `use_force`(이미 보냈을 수 있음. 대화를 확인하고 필요하면 `--force`), `fix_input` |
+| `stage` | 실패한 단계 |
+| `warnings` | 성공·실패와 별개로 알아 둘 것의 코드 목록(`record_warnings` 포함) |
+| `attempts`, `lock_waited_s` | 시도 횟수, 잠금을 기다린 초 |
+| `answered_model`, `model_changed`, `model_fallback_reason` | 답한 뒤 확인한 모델, 고른 것과 다른지, 원하는 모델을 못 쓴 이유 |
 | `system_instruction_applied` | 시스템 지시문을 넣었는지. 공홈에는 넣을 곳이 없어, 지시문을 줬는데 공홈이 답하면 `false` |
 | `reply` | 답변 본문 |
 | `partial_reply`, `still_generating`, `reply_ended` | 시간 초과 때 화면에 있던 글, 아직 생성 중이었는지, 페이지에 답변 끝 표시가 있었는지. 완성된 답이 아니며 잘렸을 수 있음 |
