@@ -16,7 +16,8 @@ import gemini_web_bridge as bridge
 
 
 class Tools:
-    def __init__(self, root, source: str | None = None):
+    def __init__(self, root, source: str | None = None, lock_wait: float = bridge.MCP_LOCK_WAIT):
+        self.lock_wait = lock_wait
         self.root = Path(root).expanduser().resolve()
         self.source = source or os.environ.get(bridge.SOURCE_ENV) or bridge.DEFAULT_DIFF_SOURCE
 
@@ -50,7 +51,8 @@ class Tools:
             return self._outside(repo)
         return await bridge.run_review_diff(
             folder, base=base, staged=staged, commit=commit, source=self.source,
-            instructions=instructions, lang=lang, dry_run=dry_run, root=self.root)
+            instructions=instructions, lang=lang, dry_run=dry_run, root=self.root,
+            lock_wait=self.lock_wait)
 
     async def ask_gemini(self, prompt: str, files: list[str] | None = None) -> dict[str, Any]:
         """Ask Gemini a question in a fresh chat, optionally with UTF-8 text files from the project.
@@ -73,11 +75,13 @@ class Tools:
             paths.append(self.root / name)
         wait = {"api": bridge.gemini_api.API_WAIT, "aistudio": bridge.AI_STUDIO_WAIT}.get(
             self.source, bridge.DEFAULT_WAIT)
-        return await bridge.run_review(prompt, source=self.source, attach=paths or None, wait=wait)
+        return await bridge.run_review(prompt, source=self.source, attach=paths or None, wait=wait,
+                                       lock_wait=self.lock_wait, retries=1)
 
 
-def build_server(root=".", source: str | None = None) -> MCPServer:
-    tools = Tools(root, source)
+def build_server(root=".", source: str | None = None,
+                 lock_wait: float = bridge.MCP_LOCK_WAIT) -> MCPServer:
+    tools = Tools(root, source, lock_wait)
     server = MCPServer("gemini-web-bridge", version=bridge.__version__, log_level="WARNING")
     # Not read-only: a call sends project content to Google and can use up a paid quota.
     notes = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
@@ -86,5 +90,5 @@ def build_server(root=".", source: str | None = None) -> MCPServer:
     return server
 
 
-def serve(root=".", source: str | None = None) -> None:
-    build_server(root, source).run("stdio")
+def serve(root=".", source: str | None = None, lock_wait: float = bridge.MCP_LOCK_WAIT) -> None:
+    build_server(root, source, lock_wait).run("stdio")

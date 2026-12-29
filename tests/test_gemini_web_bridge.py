@@ -487,6 +487,113 @@ class TestSmallFixes(BridgeTestCase):
         self.assertEqual(sleeps, [])
 
 
+class TestLockQueueAndRetries(BridgeTestCase):
+    def test_a_held_profile_names_its_holder_and_the_note_goes_with_the_lock(self):
+        _tmp, profile = make_profile()
+        note = g._lock_note_path(profile)
+        lock = g._try_lock(profile, "review")
+        try:
+            result = asyncio.run(g._run_single_review("x", profile_dir=profile))
+            self.assertEqual(result["error"], "busy")
+            self.assertIn(f"(review, pid {os.getpid()}, since ", result["detail"])
+            self.assertNotIn("lock_waited_s", result)
+        finally:
+            lock.close()
+        self.assertFalse(note.exists())
+
+    def test_waiting_gets_the_lock_when_it_is_released(self):
+        _tmp, profile = make_profile()
+
+        async def scenario():
+            held = g._try_lock(profile, "review")
+            asyncio.get_running_loop().call_later(0.1, held.close)
+            with mock.patch.object(g, "LOCK_POLL_S", 0.02):
+                lock, waited = await g._wait_lock(profile, 10.0, "review")
+            self.assertIsNotNone(lock)
+            lock.close()
+            return waited
+
+        self.assertGreater(asyncio.run(scenario()), 0.05)
+
+    def test_waiting_ends_with_busy_and_says_how_long(self):
+        _tmp, profile = make_profile()
+        lock = g._try_lock(profile)
+        try:
+            with mock.patch.object(g, "LOCK_POLL_S", 0.02):
+                result = asyncio.run(g._run_single_review("x", profile_dir=profile, lock_wait=0.15))
+        finally:
+            lock.close()
+        self.assertEqual(result["error"], "busy")
+        self.assertGreaterEqual(result["lock_waited_s"], 0.1)
+        self.assertLess(result["timings"]["total"], 0.1)  # the queue is not part of any stage
+
+    def chain(self, results, source="web", **kwargs):
+        calls = []
+
+        async def single(prompt, **kw):
+            calls.append(kw["source"])
+            return dict(results[min(len(calls), len(results)) - 1])
+
+        with mock.patch.object(g, "_run_single_review", single), mock.patch.object(g, "RETRY_DELAY_S", 0):
+            result = asyncio.run(g._run_source_chain(
+                "p", model="m", wait=1.0, profile_dir=None, source=source, system_instruction=None,
+                mode="standard", **kwargs))
+        return result, calls
+
+    def test_only_failures_from_before_the_send_are_tried_again(self):
+        early = {"ok": False, "error": "page_not_ready"}
+        result, calls = self.chain([early, {"ok": True}], retries=1)
+        self.assertEqual((result["ok"], result["attempts"], len(calls)), (True, 2, 2))
+        result, calls = self.chain([early], retries=2)
+        self.assertEqual((result["error"], result["attempts"], len(calls)), ("page_not_ready", 3, 3))
+        for unsafe in ({"ok": False, "error": "page_crashed", "send_unclear": True},
+                       {"ok": False, "error": "browser_crashed", "sent": True},
+                       {"ok": False, "error": "timeout", "sent": True},
+                       {"ok": False, "error": "logged_out"}, {"ok": False, "error": "busy"}):
+            with self.subTest(unsafe=unsafe):
+                _result, calls = self.chain([unsafe, {"ok": True}], retries=3)
+                self.assertEqual(len(calls), 1)
+        _result, calls = self.chain([early, {"ok": True}])
+        self.assertEqual(len(calls), 1)
+
+    def test_an_unclear_click_is_never_tried_again(self):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            def boom():
+                raise RuntimeError("no answer to the click")
+
+            with mock.patch.object(g, "RETRY_DELAY_S", 0):
+                result, cdp, *_ = flow.run_flow(
+                    [fresh_state()], retries=3,
+                    replies={g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: boom})
+        finally:
+            flow.tearDown()
+        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["send_unclear"], result)
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(cdp.js_exprs.count(g.CLICK_SEND_JS), 1)
+
+    def test_auto_does_not_queue_twice_for_one_profile(self):
+        busy = {"ok": False, "error": "busy"}
+        _result, calls = self.chain([busy], source="auto", lock_wait=1.0)
+        self.assertEqual(calls, ["aistudio"])
+        _result, calls = self.chain([busy], source="auto")
+        self.assertEqual(calls, ["aistudio", "web"])
+
+    def test_cli_and_mcp_defaults(self):
+        parser = g.build_parser()
+        args = parser.parse_args(["review", "x"])
+        self.assertEqual((args.lock_wait, args.retries), (0.0, 1))
+        self.assertEqual(parser.parse_args(["mcp"]).lock_wait, 120.0)
+        for command in (["image", "x", "--out-dir", "o"], ["review-diff"],
+                        ["fetch", "https://gemini.google.com/app/a"]):
+            self.assertEqual(parser.parse_args([*command, "--lock-wait", "5"]).lock_wait, 5.0)
+        for bad in ("-1", "nan", "inf"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["review", "x", "--lock-wait", bad])
+
+
 class TestLoginAndLaunch(BridgeTestCase):
     def test_build_commands(self):
         profile = Path("/tmp/p")

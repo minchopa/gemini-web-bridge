@@ -292,10 +292,59 @@ def _make_private_dir(path: Path) -> None:
         folder.mkdir(mode=0o700, exist_ok=True)
 
 
-def _try_lock(profile_dir: Path):
+LOCK_POLL_S = 0.3
+MCP_LOCK_WAIT = 120.0
+
+
+class _ProfileLock:
+    """The held profile lock, with a note beside it saying who holds it."""
+
+    def __init__(self, handle, note: Path):
+        self._handle, self._note = handle, note
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):  # before unlocking, so the next holder's note stays
+            self._note.unlink()
+        self._handle.close()
+
+
+def _lock_note_path(profile_dir: Path) -> Path:
+    return _lock_path(profile_dir).with_suffix(".lock.json")
+
+
+def _try_lock(profile_dir: Path, command: str = "bridge"):
     path = _lock_path(profile_dir)
     _make_private_dir(path.parent)
-    return _open_locked(path)
+    handle = _open_locked(path)
+    if handle is None:
+        return None
+    note = _lock_note_path(profile_dir)
+    with contextlib.suppress(Exception):  # the note only explains "busy"
+        _write_private_json(note, {"pid": os.getpid(), "command": command,
+                                   "started_at": datetime.now().astimezone().isoformat(timespec="seconds")})
+    return _ProfileLock(handle, note)
+
+
+async def _wait_lock(profile_dir: Path, lock_wait: float, command: str):
+    """(lock or None, seconds waited). Without lock_wait it is tried once."""
+    started = time.monotonic()
+    waited = 0.0
+    while True:
+        lock = _try_lock(profile_dir, command)
+        remaining = lock_wait - (time.monotonic() - started)
+        if lock is not None or remaining <= 0:
+            return lock, waited
+        await asyncio.sleep(min(LOCK_POLL_S, remaining))
+        waited = time.monotonic() - started
+
+
+def _busy_result(profile_dir: Path, **extra) -> dict:
+    holder = ""
+    with contextlib.suppress(Exception):
+        note = json.loads(_lock_note_path(profile_dir).read_text(encoding="utf-8"))
+        holder = f" ({note['command']}, pid {int(note['pid'])}, since {note['started_at']})"
+    return {"ok": False, "error": "busy", "detail": "another bridge call is running for gemini" + holder,
+            **extra}
 
 
 def _open_locked(path: Path):
@@ -5420,9 +5469,9 @@ def login_open(profile_dir: Path | None = None, env: dict | None = None,
     if not IS_WINDOWS and not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY"):
         return {"ok": False, "error": "no_display",
                 "detail": "current desktop DISPLAY/WAYLAND_DISPLAY is not set"}
-    lock = _try_lock(profile_dir)
+    lock = _try_lock(profile_dir, "login-open")
     if lock is None:
-        return {"ok": False, "error": "busy", "detail": "another bridge call is running for gemini"}
+        return _busy_result(profile_dir)
     try:
         if _live_port(profile_dir) is not None:
             return {"ok": False, "error": "browser_already_running", "detail": "run login-close first"}
@@ -5461,9 +5510,9 @@ def login_open(profile_dir: Path | None = None, env: dict | None = None,
 def login_close(profile_dir: Path | None = None, profile: str | None = None) -> dict:
     """Close the visible login browser cleanly through CDP Browser.close so the session is saved."""
     profile_dir = Path(profile_dir) if profile_dir else profile_dir_for(profile or "default")
-    lock = _try_lock(profile_dir)
+    lock = _try_lock(profile_dir, "login-close")
     if lock is None:
-        return {"ok": False, "error": "busy", "detail": "another bridge call is running for gemini"}
+        return _busy_result(profile_dir)
     try:
         port = _live_port(profile_dir)
         if port is None:
@@ -5585,9 +5634,9 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
         if source == "aistudio":
             result["source"] = "aistudio"
         return result
-    lock = _try_lock(profile_dir)
+    lock = _try_lock(profile_dir, "status")
     if lock is None:
-        return {"ok": False, "error": "busy", "detail": "another bridge call is running for gemini"}
+        return _busy_result(profile_dir)
     port = None
     proc = None
     target_id = None
@@ -5669,13 +5718,24 @@ def _result_reason(result) -> str:
     return _safe_error_code(result.get("error") if isinstance(result, dict) else None) or UNKNOWN_ERROR
 
 
+# Failures from before anything was sent that a fresh tab often gets past.
+RETRY_ERRORS = frozenset({"page_not_ready", "new_chat_failed", "input_missing", "temporary_chat_lost",
+                          "page_crashed", "browser_crashed"})
+RETRY_DELAY_S = 1.0
+
+
+def _safe_to_retry(result) -> bool:
+    return (isinstance(result, dict) and not result.get("ok") and result.get("error") in RETRY_ERRORS
+            and not result.get("sent") and not result.get("send_unclear"))
+
+
 async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: Path | None,
                             source: str, system_instruction: str | None, mode: str,
                             save_images=None, require_images: bool = False,
                             temp_chat: str | bool = "prefer", no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
                             keep_level: bool = False, image_options: dict | None = None,
-                            strict_model: bool = False) -> dict:
+                            strict_model: bool = False, lock_wait: float = 0.0, retries: int = 0) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
         try:
@@ -5697,8 +5757,23 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
             kwargs["image_options"] = image_options
         if strict_model:
             kwargs["strict_model"] = True
-        return await _run_single_review(prompt, model=model, wait=wait,
-                                        profile_dir=profile_dir, source=src, **kwargs)
+        if lock_wait:
+            kwargs["lock_wait"] = lock_wait
+        attempt = 1
+        while True:
+            result = await _run_single_review(prompt, model=model, wait=wait,
+                                              profile_dir=profile_dir, source=src, **kwargs)
+            if attempt > retries or not _safe_to_retry(result):
+                break
+            attempt += 1
+            try:
+                await asyncio.sleep(RETRY_DELAY_S)
+            except asyncio.CancelledError:
+                return {"ok": False, "error": "interrupted", "source": src,
+                        "detail": "the bridge was asked to stop before trying again; nothing was sent"}
+        if isinstance(result, dict):
+            result["attempts"] = attempt
+        return result
 
     # Gemini on the web has no field for it, so the answer was written without it.
     unused = {"system_instruction_applied": False} if system_instruction else {}
@@ -5726,6 +5801,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                            "fallback_triggered": False})
             return result
         no_resend = _no_resend_reason(primary)
+        if not no_resend and lock_wait and primary.get("error") == "busy":
+            no_resend = "profile_still_busy"  # the web uses the same profile; it was waited for already
         if no_resend:
             result = dict(primary)
             result.update({"source": "auto", "used_source": "aistudio",
@@ -5760,7 +5837,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      save_images=None, require_images: bool = False,
                      temp_chat: str | bool | None = None, no_sandbox: bool = False,
                      attach=None, browser_opts: BrowserOptions | None = None,
-                     image_options: dict | None = None, strict_model: bool = False) -> dict:
+                     image_options: dict | None = None, strict_model: bool = False,
+                     lock_wait: float = 0.0, retries: int = 0) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty",
                 **_shield_fields(secret_shield)}
@@ -5957,6 +6035,10 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     extra["image_options"] = image_options
                 if strict_model:
                     extra["strict_model"] = True
+                if lock_wait:
+                    extra["lock_wait"] = lock_wait
+                if retries:
+                    extra["retries"] = retries
                 result = await _run_source_chain(
                     masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
                     system_instruction=masked_system, mode=mode, save_images=save_images,
@@ -6129,7 +6211,10 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
     elif progress.get("send_unclear") and not result.get("ok"):
         result["send_unclear"] = True
     result = _scrub(result)  # before the reply is cached and counted
-    result["timings"] = _stage_timings(progress, started)
+    waited = progress.get("lock_waited_s", 0.0)
+    result["timings"] = _stage_timings(progress, started + waited)  # stages begin after the queue
+    if waited:
+        result["lock_waited_s"] = round(waited, 1)
     if info.get("memory_limit"):
         result["browser_memory_limit"] = info["memory_limit"]
         result["browser_memory_max_mb"] = info.get("memory_max_mb")
@@ -6155,7 +6240,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               no_sandbox: bool = False, progress: dict | None = None,
                               attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None,
-                              image_options: dict | None = None, strict_model: bool = False) -> dict:
+                              image_options: dict | None = None, strict_model: bool = False,
+                         lock_wait: float = 0.0) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -6168,9 +6254,11 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
         if save_images is None:
             return {"ok": False, "error": "invalid_save_dir",
                     "detail": dir_err or "invalid directory"}
-    lock = _try_lock(profile_dir)
+    lock, waited = await _wait_lock(profile_dir, lock_wait, "review")
+    if progress is not None and waited:
+        progress["lock_waited_s"] = waited
     if lock is None:
-        return {"ok": False, "error": "busy", "detail": "another bridge call is running for gemini"}
+        return _busy_result(profile_dir)
     port = None
     proc = None
     target_id = None
@@ -6500,7 +6588,16 @@ def _fetch_reply_text(state: dict, source: str, baseline_responses: int = 0) -> 
 @_finalized
 async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.0,
                     profile_dir: Path | None = None, no_sandbox: bool = False,
-                    browser_opts: BrowserOptions | None = None) -> dict:
+                    browser_opts: BrowserOptions | None = None, lock_wait: float = 0.0) -> dict:
+    queue: dict = {}
+    result = await _fetch_conversation(url, profile, wait, profile_dir, no_sandbox, browser_opts,
+                                       lock_wait, queue)
+    return {**result, **queue}
+
+
+async def _fetch_conversation(url: str, profile: str | None, wait: float, profile_dir: Path | None,
+                              no_sandbox: bool, browser_opts: BrowserOptions | None, lock_wait: float,
+                              queue: dict) -> dict:
     source = _conversation_url_source(url)
     if source is None:
         return {"ok": False, "error": "invalid_url",
@@ -6515,11 +6612,11 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
         return {"ok": False, "error": "no_profile",
                 "detail": f"{pdir} missing; run login-open, log in, then login-close",
                 "profile": alias, "source": source, "conversation_url": url}
-    lock = _try_lock(pdir)
+    lock, waited = await _wait_lock(pdir, lock_wait, "fetch")
+    if queue is not None and waited:
+        queue["lock_waited_s"] = round(waited, 1)
     if lock is None:
-        return {"ok": False, "error": "busy",
-                "detail": "another bridge call is running for gemini",
-                "profile": alias, "source": source, "conversation_url": url}
+        return _busy_result(pdir, profile=alias, source=source, conversation_url=url)
     port = None
     proc = None
     target_id = None
@@ -6719,11 +6816,9 @@ async def run_doctor(profile_dir: Path | None = None,
                 "web": _doctor_missing_source("web", detail),
                 "aistudio": _doctor_missing_source("aistudio", detail),
                 "audit": audit}
-    lock = _try_lock(pdir)
+    lock = _try_lock(pdir, "doctor")
     if lock is None:
-        return {"ok": False, "error": "busy",
-                "detail": "another bridge call is running for gemini",
-                "profile": alias, "profile_exists": True, "audit": audit}
+        return _busy_result(pdir, profile=alias, profile_exists=True, audit=audit)
     port = None
     proc = None
     launched = False
@@ -6851,7 +6946,8 @@ async def run_review_diff(repo=".", base: str | None = None, staged: bool = Fals
                           model: str = DEFAULT_MODEL, wait: float | None = None, lang: str = "ko",
                           instructions: str | None = None, profile: str | None = "default",
                           max_chars: int = git_diff.MAX_DIFF_CHARS, force: bool = False,
-                          dry_run: bool = False, no_sandbox: bool = False, root: Path | None = None) -> dict:
+                          dry_run: bool = False, no_sandbox: bool = False, root: Path | None = None,
+                          lock_wait: float = 0.0, retries: int = 1) -> dict:
     """Review a git diff. The source is --source, then GEMINI_BRIDGE_SOURCE, then auto (the logged-in
     browser). The official API can be billed, so it is only used when it was chosen."""
     source = source or os.environ.get(SOURCE_ENV) or DEFAULT_DIFF_SOURCE
@@ -6874,7 +6970,7 @@ async def run_review_diff(repo=".", base: str | None = None, staged: bool = Fals
         if wait is None:
             wait = {"api": gemini_api.API_WAIT, "aistudio": AI_STUDIO_WAIT}.get(source, DEFAULT_WAIT)
         result = await run_review(prompt, model=model, wait=wait, source=source, profile=profile,
-                                  force=force, no_sandbox=no_sandbox)
+                                  force=force, no_sandbox=no_sandbox, lock_wait=lock_wait, retries=retries)
     # The diff was masked before run_review saw it, so add those counts here.
     result["secrets_masked"] = result.get("secrets_masked", 0) + diff.masked
     result["masked_types"] = list(dict.fromkeys([*diff.masked_types, *result.get("masked_types", [])]))
@@ -6934,6 +7030,17 @@ class _ModeAction(argparse.Action):
                 setattr(namespace, "dedupe_window", DEEP_RESEARCH_DEDUPE_WINDOW)
 
 
+def _queue_options(args) -> dict:
+    return {name: value for name in ("lock_wait", "retries") if (value := getattr(args, name, 0))}
+
+
+def _seconds(value: str) -> float:
+    number = float(value)
+    if not 0 <= number < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or more seconds")
+    return number
+
+
 def _non_negative_int(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -6973,6 +7080,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Drive Gemini web in a persistent Chromium profile and run fresh-chat code reviews.")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = ap.add_subparsers(dest="action", required=True)
+
+    def add_lock_wait(parser, default=0.0):
+        parser.add_argument(
+            "--lock-wait", dest="lock_wait", type=_seconds, default=default, metavar="SECONDS",
+            help="wait this long for another bridge call on the profile instead of failing with busy "
+                 f"(default: {default:g})")
+
+    def add_retries(parser):
+        parser.add_argument(
+            "--retries", dest="retries", type=_non_negative_int, default=1, metavar="N",
+            help="try again after a failure from before anything was sent (default: 1)")
 
     def add_exit_code(parser):
         parser.add_argument("--exit-code", dest="exit_code", action="store_true", default=False,
@@ -7039,6 +7157,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_p.add_argument("--profile", default="default", help="profile alias (default: default)")
     fetch_p.add_argument("--wait", type=float, default=30.0,
                          help="seconds to wait for a complete reply (default: 30)")
+    add_lock_wait(fetch_p)
     add_no_sandbox(fetch_p)
     add_memory(fetch_p)
     doctor_p = sub.add_parser(
@@ -7102,6 +7221,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_image_options(rev)
     add_strict_model(rev)
     add_temp_chat(rev)
+    add_lock_wait(rev)
+    add_retries(rev)
     add_no_sandbox(rev)
     add_memory(rev)
     add_keep(rev)
@@ -7128,12 +7249,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="print exactly what would be sent, after masking, and send nothing")
     rd.add_argument("--json", dest="as_json", action="store_true", help="print the full result as JSON")
     rd.add_argument("--force", action="store_true", help="send again even if the same review just ran")
+    add_lock_wait(rd)
     add_no_sandbox(rd)
     mcp_p = sub.add_parser("mcp", help="run as an MCP server on stdio (needs the mcp extra)")
     mcp_p.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
                        help=f"backend for every tool call (default: ${SOURCE_ENV} or {DEFAULT_DIFF_SOURCE})")
     mcp_p.add_argument("--root", default=".",
                        help="tools can only read files and repositories in this folder (default: current folder)")
+    add_lock_wait(mcp_p, MCP_LOCK_WAIT)
     img = sub.add_parser(
         "image", help="generate image(s) in a new Gemini web chat and save them to a local directory")
     img.add_argument("prompt", nargs="?", default=None, help='prompt text, or "-" to read stdin')
@@ -7155,6 +7278,8 @@ def build_parser() -> argparse.ArgumentParser:
                      default=True,
                      help="disable automatic secret masking before sending (default: masking enabled)")
     add_temp_chat(img)
+    add_lock_wait(img)
+    add_retries(img)
     add_no_sandbox(img)
     add_memory(img)
     add_keep(img)
@@ -7222,7 +7347,7 @@ def main(argv: list[str] | None = None) -> None:
         except ImportError as exc:
             sys.exit(f"gemini-web-bridge mcp needs the mcp package ({exc.name} is missing): "
                      'install "gemini-web-bridge[mcp]"')
-        gemini_web_bridge_mcp.serve(root=args.root, source=args.source)
+        gemini_web_bridge_mcp.serve(root=args.root, source=args.source, lock_wait=args.lock_wait)
         return
     try:
         if args.action == "setup":
@@ -7241,6 +7366,8 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 fetch_kwargs["no_sandbox"] = True
             fetch_kwargs.update(_browser_options(args))
+            if getattr(args, "lock_wait", 0):
+                fetch_kwargs["lock_wait"] = args.lock_wait
             result = _run_async(run_fetch, args.url, **fetch_kwargs)
         elif args.action == "doctor":
             doctor_kwargs = {"profile": args.profile}
@@ -7296,13 +7423,15 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "attach", None):
                 review_kwargs["attach"] = args.attach
             review_kwargs.update(_browser_options(args))
+            review_kwargs.update(_queue_options(args))
             result = _run_async(run_review, prompt, **review_kwargs)
         elif args.action == "review-diff":
             result = _run_async(
                 run_review_diff, args.repo, base=args.base, staged=args.staged, commit=args.commit,
                 source=args.source, model=args.model, wait=args.wait, lang=args.lang,
                 instructions=args.instructions, profile=args.profile, max_chars=args.max_chars,
-                force=args.force, dry_run=args.dry_run, no_sandbox=args.no_sandbox)
+                force=args.force, dry_run=args.dry_run, no_sandbox=args.no_sandbox,
+                lock_wait=args.lock_wait)
         elif args.action == "image":
             prompt = resolve_prompt(args.prompt, args.prompt_file)
             review_kwargs = {"source": "web", "model": args.model,
@@ -7321,6 +7450,7 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
             review_kwargs.update(_browser_options(args))
+            review_kwargs.update(_queue_options(args))
             result = _run_async(run_review, prompt, **review_kwargs)
         else:
             result = {"ok": False, "error": "unknown_action"}
