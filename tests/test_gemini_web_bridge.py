@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -158,6 +159,11 @@ def schema_errors(value, schema, path="result"):
         for i, item in enumerate(value):
             errors += schema_errors(item, schema["items"], f"{path}[{i}]")
     return errors
+
+
+def fake_clock(clock):
+    """The bridge reads this clock; asyncio and everything else keep the real one."""
+    return mock.patch.object(g, "time", types.SimpleNamespace(**{**vars(time), "time": clock, "monotonic": clock}))
 
 
 class BridgeTestCase(_OrigTestCase):
@@ -464,6 +470,114 @@ class TestModelSelectionIsVerified(BridgeTestCase):
             self.assertIs(seen.pop("strict_model"), True)
             g.main(["image", "x", "--out-dir", "o", "--strict-model"])
             self.assertIs(seen.pop("strict_model"), True)
+
+
+class TestBrowserStartFailure(BridgeTestCase):
+    """Why a headless browser did not start, and the one retry after a dead profile lock."""
+
+    LOCKED = b"[123:123:ERROR:process_singleton_posix.cc] The profile appears to be in use by another process\n"
+
+    def proc(self, stderr=b""):
+        proc = FakeProc()
+        proc._gemini_stderr = io.BytesIO(stderr)
+        return proc
+
+    def start(self, profile, ports, procs, live=None, pid=None):
+        ports = iter(ports)
+        launched = []
+
+        def launch(*_a, **_k):
+            launched.append(procs[len(launched)])
+            return launched[-1]
+
+        async def wait(*_a):
+            return next(ports)
+        with mock.patch.object(g, "_launch_headless", launch), \
+                mock.patch.object(g, "_wait_for_launch", wait), \
+                mock.patch.object(g, "_live_port", return_value=live), \
+                mock.patch.object(g, "_headless_browser_pid", return_value=pid):
+            return asyncio.run(g._start_headless(profile, "about:blank", False, None)), launched
+
+    def test_the_reason_comes_from_stderr(self):
+        for stderr, reason in ((self.LOCKED, "profile_in_use"),
+                               (b"x: error while loading shared libraries: libnss3.so", "missing_libraries"),
+                               (b"cannot open display", None), (b"", None)):
+            with self.subTest(stderr=stderr):
+                failed = g._browser_start_failed(proc=self.proc(stderr))
+                self.assertEqual((failed["error"], failed.get("reason")), ("browser_start_failed", reason), failed)
+        self.assertEqual(g._browser_start_failed(proc=self.proc())["detail"], "browser did not open a DevTools port")
+
+    @unittest.skipIf(g.IS_WINDOWS, "Windows has no Singleton files")
+    def test_a_lock_from_another_computer_is_removed_and_the_start_retried_once(self):
+        _, profile = make_profile()
+        os.symlink("some-other-host-1234", profile / "SingletonLock")
+        (profile / "SingletonCookie").write_text("x")
+        (proc, port, failure), launched = self.start(profile, [None, 9333], [self.proc(self.LOCKED), self.proc()])
+        self.assertEqual((port, failure, len(launched)), (9333, None, 2))
+        self.assertIs(proc, launched[1])
+        self.assertTrue(launched[0].waited)  # the failed one was reaped first
+        self.assertFalse(os.path.lexists(profile / "SingletonLock"))
+        self.assertFalse((profile / "SingletonCookie").exists())
+
+        os.symlink("some-other-host-1234", profile / "SingletonLock")
+        (proc, port, failure), launched = self.start(
+            profile, [None, None, 9333], [self.proc(self.LOCKED) for _ in range(3)])
+        self.assertEqual((proc, failure["reason"], len(launched)), (None, "profile_in_use", 2))
+
+    @unittest.skipIf(g.IS_WINDOWS, "Windows has no Singleton files")
+    def test_the_lock_of_a_browser_that_is_there_is_kept(self):
+        here = f"{g.socket.gethostname()}-{os.getpid()}"
+        for target, live, pid in ((here, None, None), ("other-1", 9222, None), ("other-1", None, 55)):
+            with self.subTest(target=target, live=live, pid=pid):
+                _, profile = make_profile()
+                os.symlink(target, profile / "SingletonLock")
+                (_, _, failure), launched = self.start(profile, [None], [self.proc()], live=live, pid=pid)
+                self.assertEqual((failure["error"], len(launched)), ("browser_start_failed", 1))
+                self.assertTrue(os.path.lexists(profile / "SingletonLock"))
+
+    def test_a_cancelled_start_leaves_no_browser(self):
+        _, profile = make_profile()
+        proc = self.proc()
+
+        async def cancelled(*_a):
+            raise asyncio.CancelledError
+        with mock.patch.object(g, "_launch_headless", return_value=proc), \
+                mock.patch.object(g, "_wait_for_launch", cancelled), \
+                mock.patch.object(g, "_live_port", return_value=None):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(g._start_headless(profile, "about:blank", False, None))
+        self.assertTrue(proc.waited)
+
+
+class TestMistypedProfile(BridgeTestCase):
+    def names(self):
+        return sorted(p.name for p in (g.BRIDGE / "profiles").glob("*"))
+
+    def test_no_folder_appears_for_a_profile_that_does_not_exist(self):
+        for source in ("web", "aistudio", "auto", "both", "api"):
+            with self.subTest(source=source):
+                result = asyncio.run(g.run_review("x", source=source, profile="typo"))
+                errors = {part["error"] for part in (result.get("aistudio"), result.get("web")) if part} \
+                    if source == "both" else {result["error"]}
+                self.assertEqual((result["ok"], errors, result["sent"]), (False, {"no_profile"}, False), result)
+                self.assertEqual(self.names(), [])
+        for result in (asyncio.run(g.run_fetch("https://gemini.google.com/app/abc", profile="typo")),
+                       asyncio.run(g.run_status(profile="typo")), g.login_close(profile="typo"),
+                       asyncio.run(g.run_doctor(profile="typo"))):
+            self.assertEqual(self.names(), [], result)
+
+    def test_a_missing_primary_profile_still_falls_back_and_only_the_real_one_is_written(self):
+        profile = g.profile_dir_for("real")
+        profile.mkdir(parents=True)
+
+        async def fake(prompt, profile_dir=None, **kw):
+            if profile_dir == profile:
+                return {"ok": True, "complete": True, "source": "web", "reply": "답"}
+            return {"ok": False, "error": "no_profile", "source": "web"}
+        with mock.patch.object(g, "_run_single_review", fake):
+            result = asyncio.run(g.run_review("x", source="web", profile="typo", fallback_profiles="real"))
+        self.assertEqual((result["ok"], result["used_profile"]), (True, "real"), result)
+        self.assertEqual(self.names(), ["gemini-real"])
 
 
 class TestStrictModelCache(BridgeTestCase):
@@ -3902,7 +4016,7 @@ class TestTemporaryChat(BridgeTestCase):
         with mock.patch.object(g.asyncio, "sleep", _no_sleep), \
                 mock.patch.object(g, "time") as fake_time:
             ticks = iter(range(0, 1000))
-            fake_time.time.side_effect = lambda: next(ticks)
+            fake_time.monotonic.side_effect = lambda: next(ticks)
             self.assertEqual(asyncio.run(g.set_temporary_chat(cdp, True, timeout=3)),
                              (False, "temporary_chat_toggle_failed"))
 
@@ -6437,7 +6551,7 @@ class TestSendOnce(BridgeTestCase):
                     def clock():
                         now[0] += 0.5
                         return now[0]
-                    with mock.patch.object(g.time, "time", clock):
+                    with fake_clock(clock):
                         result, cdp = flow.run_flow(flow.success_states()[:1], replies={**replies, script: answer})[:2]
                     self.assertEqual((result["error"], result["send_unclear"]), ("send_unconfirmed", True))
                     self.assertEqual(result["fallback_skipped_reason"], "send_unclear_no_duplicate")
@@ -6483,7 +6597,7 @@ class TestReplyCompletion(BridgeTestCase):
         async def sleep(_s):
             now[0] += step
         cdp = FakeCdp(states=states)
-        with mock.patch.object(g.asyncio, "sleep", sleep), mock.patch.object(g.time, "time", lambda: now[0]):
+        with mock.patch.object(g.asyncio, "sleep", sleep), fake_clock(lambda: now[0]):
             text, error, last = asyncio.run(g._wait_reply(cdp, 0, wait))
         return text, error, last, now[0] - 1000.0
 
@@ -6617,7 +6731,7 @@ class TestReplyCompletion(BridgeTestCase):
             return fresh_state(user_turns=int(now[0] > 30), stop_visible=stop)
         for stop, expected in ((True, None), (False, "send_unconfirmed")):
             now[0] = 0.0
-            with mock.patch.object(g.asyncio, "sleep", sleep), mock.patch.object(g.time, "time", lambda: now[0]):
+            with mock.patch.object(g.asyncio, "sleep", sleep), fake_clock(lambda: now[0]):
                 self.assertEqual(asyncio.run(g._wait_sent(mock.Mock(js=js), "x", 0))[1], expected)
 
 
@@ -6847,7 +6961,7 @@ class ReliabilityTests(unittest.TestCase):
                 mock.patch.object(g, "_live_port", lambda d: 1234), \
                 mock.patch.object(g, "_close_browser", no_close), \
                 mock.patch.object(g.time, "sleep", lambda s: None), \
-                mock.patch.object(g.time, "time", mock.Mock(side_effect=range(0, 1000, 5))):
+                fake_clock(mock.Mock(side_effect=range(0, 1000, 5))):
             result = g.login_close(profile_dir=Path(tmp))
         self.assertEqual((result["ok"], result["error"]), (False, "close_timeout"))
 

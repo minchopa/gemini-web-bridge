@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -204,6 +205,12 @@ def profile_dir_for(profile: str | None = "default") -> Path:
     if alias == "default":
         return _default_profile_dir()
     return BRIDGE / "profiles" / f"gemini-{alias}" / "browser-profile"
+
+
+def _has_profile_folder(profile_dir: Path) -> bool:
+    """Whether this profile is real. Locks and records make parent folders, so they are only written
+    for one that is: a mistyped --profile must not show up in `profiles` afterwards."""
+    return Path(profile_dir).is_dir() or Path(profile_dir).parent.is_dir()
 
 
 def _parse_fallback_profiles(fallback_profiles) -> list[str]:
@@ -931,9 +938,9 @@ def _register_browser(proc, port: int, profile_dir: Path, options: BrowserOption
         pass  # nothing would ever close it, so it is closed with this call instead
 
 
-def _headless_browser_pid(profile_dir: Path) -> int | None:
+def _headless_browser_pid(profile_dir: Path, headless_only: bool = True) -> int | None:
     """Main process of a headless Chromium on this profile (Linux), whoever started it. A login
-    window is not headless, so it never matches."""
+    window is not headless, so it only matches with headless_only=False."""
     if not IS_LINUX:
         return None
     # Chromium rewrites its command line with spaces instead of NULs, so match on text.
@@ -944,7 +951,7 @@ def _headless_browser_pid(profile_dir: Path) -> int | None:
         except OSError:
             continue
         line = raw.decode("utf-8", "replace").replace("\0", " ") + " "
-        if (wanted in line and " --headless=new " in line and " --type=" not in line
+        if (wanted in line and (not headless_only or " --headless=new " in line) and " --type=" not in line
                 and "chrom" in os.path.basename(line.split(" --", 1)[0])):
             return pid
     return None
@@ -1154,9 +1161,80 @@ def _sandbox_failure_detail(exc=None, proc=None, no_sandbox: bool = False) -> st
 
 def _browser_start_failed(exc=None, proc=None, no_sandbox: bool = False, **extra) -> dict:
     detail = _sandbox_failure_detail(exc=exc, proc=proc, no_sandbox=no_sandbox)
+    reason = "sandbox_unavailable" if detail is not None else None
+    if detail is None:
+        probe = f"{exc or ''}\n{_proc_stderr_text(proc)}"
+        for name, pattern, hint in _LOGIN_EXIT_PATTERNS:
+            # A headless browser needs no display; its lines about one are only noise.
+            if name != "no_display" and pattern.search(probe):
+                reason, detail = name, f"Chromium could not start. {hint}"
+                break
     if detail is None:
         detail = _exception_detail(exc, 200) if exc is not None else "browser did not open a DevTools port"
-    return {"ok": False, "error": "browser_start_failed", "detail": detail, **extra}
+    return {"ok": False, "error": "browser_start_failed", "detail": detail,
+            **({"reason": reason} if reason else {}), **extra}
+
+
+SINGLETON_FILES = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+
+
+def _singleton_in_use(profile_dir: Path) -> bool:
+    """Whether a Chromium may still be using this profile, so its Singleton* files must stay."""
+    if _live_port(profile_dir) is not None or _headless_browser_pid(profile_dir, headless_only=False) is not None:
+        return True
+    try:  # "<host>-<pid>"; a profile copied from another computer names that one
+        host, _, pid = os.readlink(Path(profile_dir) / "SingletonLock").rpartition("-")
+    except OSError:
+        return False
+    if host != socket.gethostname() or not pid.isdigit():
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _clear_stale_singletons(profile_dir: Path) -> bool:
+    """Remove the profile lock files a Chromium that is gone left behind. The caller holds the
+    profile lock. True when something was removed."""
+    # Windows locks the profile with an open handle instead, and os.kill(pid, 0) would kill there.
+    if IS_WINDOWS or not os.path.lexists(Path(profile_dir) / "SingletonLock") or _singleton_in_use(profile_dir):
+        return False
+    removed = False
+    for name in SINGLETON_FILES:
+        with contextlib.suppress(OSError):
+            (Path(profile_dir) / name).unlink()
+            removed = True
+    return removed
+
+
+async def _start_headless(profile_dir: Path, url: str, no_sandbox: bool, options: "BrowserOptions | None",
+                          progress: dict | None = None, **extra) -> tuple:
+    """(proc, port, None), or (None, None, failure) with nothing left running. A start that failed on
+    a leftover profile lock is tried once more without it."""
+    retried = False
+    while True:
+        try:
+            proc = _launch_headless(profile_dir, url, **_launch_kwargs(no_sandbox, options))
+        except Exception as exc:
+            return None, None, _browser_start_failed(exc=exc, no_sandbox=no_sandbox, **extra)
+        if progress is not None:
+            progress["browser_info"] = _browser_info(proc)
+        try:
+            port = await _wait_for_launch(proc, profile_dir)
+        except BaseException:
+            await _shutdown_launched_browser(proc, None, profile_dir)
+            raise
+        if port is not None:
+            return proc, port, None
+        failure = _browser_start_failed(proc=proc, no_sandbox=no_sandbox, **extra)  # reads stderr
+        await _shutdown_launched_browser(proc, None, profile_dir)
+        if retried or not _clear_stale_singletons(profile_dir):
+            return None, None, failure
+        retried = True
 
 
 # A page that stops answering must not hold the profile lock forever.
@@ -1378,8 +1456,8 @@ def _live_port(profile_dir: Path) -> int | None:
 
 
 async def _wait_for_port(profile_dir: Path, seconds: float) -> int | None:
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         port = _live_port(profile_dir)
         if port is not None:
             return port
@@ -1528,8 +1606,8 @@ async def _new_target(port: int, url: str) -> tuple[str, str]:
     async with _ws_connect(ver["webSocketDebuggerUrl"]) as ws:
         created = await Cdp(ws).call("Target.createTarget", url=url)
     target_id = created.get("targetId")
-    deadline = time.time() + 10
-    while time.time() < deadline:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         for t in _http(port, "/json/list"):
             if t.get("id") == target_id and t.get("webSocketDebuggerUrl"):
                 return t["webSocketDebuggerUrl"], target_id
@@ -3916,8 +3994,8 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
 
 async def _wait_state(cdp: Cdp, seconds: float, state_js: str = STATE_JS) -> dict:
     state: dict = {}
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         state = await _read_state(cdp, state_js)
         if state.get("input_ready") or state.get("login_required"):
             break
@@ -3933,8 +4011,8 @@ async def ensure_empty_new_chat(cdp: Cdp, state: dict) -> tuple[dict, str | None
     if not result.get("clicked"):
         return state, "new_chat_failed"
     last = state
-    deadline = time.time() + 15
-    while time.time() < deadline:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
         await asyncio.sleep(0.5)
         last = await _read_state(cdp, STATE_JS)
         if last.get("login_required"):
@@ -4054,8 +4132,8 @@ CLICK_SEND_JS = r"""const __sendButton = () => {
 
 
 async def _wait_for_model_button(cdp: Cdp, timeout: float = 5.0) -> str | None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         st = await _read_state(cdp, STATE_JS)
         lbl = clean_model_label(st.get("model"))
         if lbl:
@@ -4333,8 +4411,8 @@ async def set_temporary_chat(cdp: Cdp, enabled: bool, timeout: float | None = No
     clicked = await _try_js(cdp, TEMP_CHAT_TOGGLE_JS)
     if not clicked:
         return bool(st.get("active")), "temporary_chat_toggle_failed"
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
         await asyncio.sleep(0.4)
         st = await _try_js(cdp, TEMP_CHAT_STATE_JS) or {}
         if st.get("found") and bool(st.get("active")) == bool(enabled):
@@ -4493,10 +4571,10 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
                                     poll_s: float | None = None,
                                     state_js: str = STATE_JS):
     poll_s = POLL_S if poll_s is None else poll_s
-    deadline = time.time() + wait
+    deadline = time.monotonic() + wait
     started = None
     last: dict = {}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         already = await _try_js(cdp, DEEP_RESEARCH_STARTED_JS)
         if already:
             started = "auto"
@@ -4525,7 +4603,7 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
         return bool(state.get("deep_research_panel") or state.get("deep_research_report"))
 
     panel_seen = has_panel(last)
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         await asyncio.sleep(poll_s)
         last = await _read_state(cdp, state_js)
         if last.get("login_required"):
@@ -4816,12 +4894,12 @@ SENT_GRACE_S = 45.0
 
 async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: float = 15.0,
                      state_js: str = STATE_JS):
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     snippet = " ".join(prompt.split())[:40]
     last: dict = {}
     # A page that is already generating did take the prompt; give it longer to show it, because
     # giving up here makes the caller send the prompt somewhere else as well.
-    while time.time() < deadline + (SENT_GRACE_S if last.get("stop_visible") else 0):
+    while time.monotonic() < deadline + (SENT_GRACE_S if last.get("stop_visible") else 0):
         last = await _read_state(cdp, state_js)
         if last.get("login_required"):
             return last, "logged_out"
@@ -4854,7 +4932,7 @@ STUCK_STOP_POLLS = 90
 
 
 def _flag_missing_stop(state: dict, stop_seen: bool, started: float) -> dict:
-    if stop_seen or time.time() - started < STOP_SIGNAL_MIN_S:
+    if stop_seen or time.monotonic() - started < STOP_SIGNAL_MIN_S:
         return state
     return {**state, "stop_signal_seen": False}
 
@@ -4873,7 +4951,7 @@ def _apply_stop_signals(result: dict, state: dict) -> None:
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
                       state_js: str = STATE_JS, stop_seen: bool = False):
     poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
-    started = time.time()
+    started = time.monotonic()
     deadline = started + wait
     stuck = 0
     stuck_text: str | None = None
@@ -4881,7 +4959,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     stable = failed = 0
     ended_since: float | None = None
     last: dict = {}
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         await asyncio.sleep(poll_s)
         state = await _read_state(cdp, state_js)
         if not state:  # the page did not answer; keep what is known
@@ -4925,8 +5003,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         if text or stop or count <= baseline_responses or not last.get("reply_finished"):
             ended_since = None
         elif ended_since is None:
-            ended_since = time.time()
-        elif time.time() - ended_since >= EMPTY_REPLY_S:
+            ended_since = time.monotonic()
+        elif time.monotonic() - ended_since >= EMPTY_REPLY_S:
             return None, "empty_reply", last
     # An error box that came up just before the end is still a finished failure.
     return None, "aistudio_model_error" if failed else "timeout", last
@@ -5075,7 +5153,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
     """(text, images, error, state). With "timeout" the text and the loaded images that are on screen
     are still returned: the request cannot be sent again, so what there is must be saved."""
     poll_s = POLL_S if poll_s is None else poll_s
-    started = time.time()
+    started = time.monotonic()
     deadline = started + wait
     prev_text: str | None = None
     text_stable = 0
@@ -5084,7 +5162,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
     last: dict = {}
     text = ""
     loaded_images: list = []
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         await asyncio.sleep(poll_s)
         state = await _read_state(cdp, STATE_JS)
         if not state:  # the page did not answer; keep what is known
@@ -5613,6 +5691,9 @@ def login_open(profile_dir: Path | None = None, env: dict | None = None,
 def login_close(profile_dir: Path | None = None, profile: str | None = None) -> dict:
     """Close the visible login browser cleanly through CDP Browser.close so the session is saved."""
     profile_dir = Path(profile_dir) if profile_dir else profile_dir_for(profile or "default")
+    if not _has_profile_folder(profile_dir):
+        return {"ok": False, "error": "no_profile",
+                "detail": f"{profile_dir} missing; check --profile"}
     lock = _try_lock(profile_dir, "login-close")
     if lock is None:
         return _busy_result(profile_dir)
@@ -5621,8 +5702,8 @@ def login_close(profile_dir: Path | None = None, profile: str | None = None) -> 
         if port is None:
             return {"ok": True, "detail": "no browser running"}
         asyncio.run(_close_browser(port))
-        deadline = time.time() + 8
-        while time.time() < deadline and _live_port(profile_dir) is not None:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and _live_port(profile_dir) is not None:
             time.sleep(0.2)
         if _live_port(profile_dir) is not None:
             return {"ok": False, "error": "close_timeout",
@@ -5747,14 +5828,9 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
     try:
         port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
-            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
-            try:
-                proc = _launch_headless(profile_dir, url, **launch_kwargs)
-            except Exception as exc:
-                return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_launch(proc, profile_dir)
-            if port is None:
-                return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
+            proc, port, failure = await _start_headless(profile_dir, url, no_sandbox, browser_opts)
+            if failure:
+                return failure
             launched = True
             _register_browser(proc, port, profile_dir, browser_opts)
         ws_url, target_id = await _existing_or_new_page(port, prefix, url)
@@ -6002,6 +6078,11 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 **_shield_fields(secret_shield)}
     if source == "api":
         targets = targets[:1]  # one API key: another browser profile would only send it again
+        alias, pdir = targets[0]  # it only keeps records there, and only the default one may be made
+        if alias != "default" and not _has_profile_folder(pdir):
+            return {"ok": False, "error": "no_profile", "profile": alias, "source": "api",
+                    "detail": f"there is no profile {alias!r}; check --profile",
+                    **_shield_fields(secret_shield)}
 
     if secret_shield:
         masked_prompt, prompt_masked, prompt_types = mask_secrets(prompt)
@@ -6048,6 +6129,10 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
 
     reason_for_fallback = None
     last_result = None
+
+    def keeps_records(alias: str, pdir: Path) -> bool:
+        # An API call records in the default profile even before any browser login made it.
+        return _has_profile_folder(pdir) or source == "api" and alias == "default"
 
     def already_sent(idx: int, alias: str, pdir: Path) -> dict | None:
         """The answer (or the refusal to resend) if this profile sent the same request recently."""
@@ -6194,7 +6279,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                 result["fallback_skipped_reason"] = no_resend
             unanswered = None if save_images is not None else _unanswered_reason(result)
             # Every profile that was tried gets its own record, not only the last one.
-            if not _append_audit(pdir, _audit_record(
+            if keeps_records(alias, pdir) and not _append_audit(pdir, _audit_record(
                     prompt_sha256=prompt_sha256, prompt_len=prompt_len,
                     source=record_source, mode=mode, profile=primary_profile,
                     result=result, secrets_masked=secrets_masked, deduped=False,
@@ -6217,7 +6302,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         return await send_once()
     key = _dedupe_cache_key(prompt_sha256, mode, record_source, system_sha256, model=model_key,
                             attachments_sha256=attachments_sha256)
-    with _request_lock([pdir for _, pdir in targets], key) as free:
+    with _request_lock([pdir for alias, pdir in targets if keeps_records(alias, pdir)], key) as free:
         if not free and not force and dedupe_window > 0:
             return {"ok": False, "error": "busy", "mode": mode, "sent": False, "deduped": False,
                     "detail": "the same request is being sent by another call right now; it was not sent again",
@@ -6408,15 +6493,10 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
     try:
         port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
-            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
-            try:
-                proc = _launch_headless(profile_dir, "about:blank", **launch_kwargs)
-                progress["browser_info"] = _browser_info(proc)
-            except Exception as exc:
-                return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_launch(proc, profile_dir)
-            if port is None:
-                return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
+            proc, port, failure = await _start_headless(
+                profile_dir, "about:blank", no_sandbox, browser_opts, progress=progress)
+            if failure:
+                return failure
             launched = True
             progress["browser"] = proc
             _register_browser(proc, port, profile_dir, browser_opts)
@@ -6767,14 +6847,9 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
     try:
         port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
-            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
-            try:
-                proc = _launch_headless(pdir, "about:blank", **launch_kwargs)
-            except Exception as exc:
-                return _browser_start_failed(exc=exc, no_sandbox=no_sandbox)
-            port = await _wait_for_launch(proc, pdir)
-            if port is None:
-                return _browser_start_failed(proc=proc, no_sandbox=no_sandbox)
+            proc, port, failure = await _start_headless(pdir, "about:blank", no_sandbox, browser_opts)
+            if failure:
+                return failure
             launched = True
             _register_browser(proc, port, pdir, browser_opts)
         ws_url, target_id = await _new_target(port, url)
@@ -6789,7 +6864,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                 return {"ok": False, "error": "page_not_ready",
                         "detail": "conversation page did not respond",
                         "profile": alias, "source": source, "conversation_url": url}
-            deadline = time.time() + max(0.0, float(wait or 0))
+            deadline = time.monotonic() + max(0.0, float(wait or 0))
             last_reply, quiet = None, 0
             while True:
                 conv_url = state.get("url") or url
@@ -6817,7 +6892,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "in_progress": False, "timed_out": False,
                             "reply": reply, "stop_visible": False,
                             "selected_model": model}
-                if time.time() >= deadline:
+                if time.monotonic() >= deadline:
                     return {"ok": True, "source": source, "profile": alias,
                             "used_profile": alias,
                             "conversation_url": conv_url, "url": conv_url,
@@ -6968,18 +7043,11 @@ async def run_doctor(profile_dir: Path | None = None,
     try:
         port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
-            launch_kwargs = _launch_kwargs(no_sandbox, browser_opts)
-            try:
-                proc = _launch_headless(pdir, "about:blank", **launch_kwargs)
-            except Exception as exc:
-                return _browser_start_failed(
-                    exc=exc, no_sandbox=no_sandbox, profile=alias,
-                    profile_exists=True, audit=audit)
-            port = await _wait_for_launch(proc, pdir)
-            if port is None:
-                return _browser_start_failed(
-                    proc=proc, no_sandbox=no_sandbox, profile=alias,
-                    profile_exists=True, audit=audit)
+            proc, port, failure = await _start_headless(
+                pdir, "about:blank", no_sandbox, browser_opts, profile=alias,
+                profile_exists=True, audit=audit)
+            if failure:
+                return failure
             launched = True
             _register_browser(proc, port, pdir, browser_opts)
         for source in ("web", "aistudio"):
