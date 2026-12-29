@@ -962,6 +962,23 @@ class TestMcp(RepoCase):
             self.assertEqual(asyncio.run(web.deep_research_result(bad))["error"], "invalid_url", bad)
         self.assertEqual((len(started), len(fetched)), (1, 1))
 
+    def test_chat_text_without_a_report_is_not_a_finished_research(self):
+        answer = {"ok": True, "complete": True, "status": "complete", "reply": "계획",
+                  "conversation_url": "https://gemini.google.com/app/abc"}
+
+        async def fake(*_args, **_kwargs):
+            return g._finalize_result(dict(answer))
+
+        web = self.module.Tools(self.repo, "web")
+        with mock.patch.object(g, "run_fetch", fake):
+            result = asyncio.run(web.deep_research_result(answer["conversation_url"]))
+            self.assertEqual((result["complete"], result["status"], result["next_action"]),
+                             (False, "unconfirmed", "fetch_conversation"), result)
+            self.assertIn("research_report_not_found", result["warnings"])
+            answer["research_report"] = True
+            result = asyncio.run(web.deep_research_result(answer["conversation_url"]))
+        self.assertEqual((result["complete"], result["status"], result["warnings"]), (True, "complete", []))
+
     def test_images_are_saved_only_inside_the_root(self):
         seen = self.calls("run_review")
         web = self.module.Tools(self.repo, "web")

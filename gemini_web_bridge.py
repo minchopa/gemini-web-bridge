@@ -7114,7 +7114,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "complete": finished and not stopped,
                             "in_progress": False, "timed_out": False,
                             "reply": shown, "reply_format": reply_format, "stop_visible": False,
-                            "selected_model": model,
+                            "selected_model": model, **({"research_report": True} if report else {}),
                             **({"warnings": ["research_panel_not_read"]} if unread_report else {})}
                 if time.monotonic() >= deadline and not holding:
                     return {"ok": True, "source": source, "profile": alias,
@@ -7124,7 +7124,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "status": "in_progress", "complete": False,
                             "in_progress": True, "timed_out": True,
                             "reply": shown, "reply_format": reply_format, "stop_visible": stop,
-                            "selected_model": model}
+                            "selected_model": model, **({"research_report": True} if report else {})}
                 await asyncio.sleep(POLL_S)
                 state = await _read_state(cdp, state_js) or state
                 if state.get("login_required"):

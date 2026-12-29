@@ -6628,6 +6628,7 @@ class TestFetchResearchPanel(BridgeTestCase):
                 self.assertEqual((result["reply"], result["complete"], result["status"]),
                                  ("전체 보고서", True, "complete"), result)
                 self.assertEqual(cdp.js_exprs.count(g.DEEP_RESEARCH_OPEN_PANEL_JS), 1)
+                self.assertTrue(result["research_report"])
 
     def test_a_report_that_never_shows_is_not_called_complete(self):
         result, _ = self.fetch([self.state()], "research")

@@ -143,8 +143,16 @@ class Tools:
             return bridge._finalize_result({
                 "ok": False, "error": "invalid_url",
                 "detail": "conversation_url must be a gemini.google.com/app/... conversation"})
-        return await bridge.run_fetch(conversation_url, wait=max(0.0, min(float(wait), MAX_TOOL_WAIT)),
-                                      lock_wait=self.lock_wait)
+        result = await bridge.run_fetch(conversation_url, wait=max(0.0, min(float(wait), MAX_TOOL_WAIT)),
+                                        lock_wait=self.lock_wait)
+        if result.get("ok") and not result.get("research_report"):
+            # The chat's own text (the plan, "research started") must not pass for the report.
+            result["complete"] = False
+            if result.get("status") == "complete":
+                result["status"] = "unconfirmed"
+            bridge._add_warning(result, "research_report_not_found")
+            result = bridge._finalize_result(result)
+        return result
 
     async def generate_image(self, prompt: str, out_dir: str = ".",
                              aspect_ratio: Literal["1:1", "9:16", "3:4", "4:3", "16:9"] | None = None,
