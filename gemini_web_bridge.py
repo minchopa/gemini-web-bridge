@@ -1111,28 +1111,55 @@ CDP_CALL_TIMEOUT = 60.0
 CDP_IMAGE_TIMEOUT = 180.0
 
 
+class PageGone(RuntimeError):
+    """The tab can no longer be used: its renderer crashed, the connection closed or it stopped
+    answering. Waiting longer cannot help, so no wait loop may swallow this."""
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(detail)
+        self.reason = reason  # "page_crashed", "connection_closed" or "page_unresponsive"
+
+
 class Cdp:
     def __init__(self, ws):
         self.ws, self._id = ws, 0
         self.timeout = CDP_CALL_TIMEOUT
+        self._timeouts = 0  # calls in a row without any answer
+        self._gone: PageGone | None = None
 
     async def call(self, method: str, **params):
+        if self._gone is not None:
+            raise PageGone(self._gone.reason, str(self._gone))
         try:
             async with asyncio.timeout(self.timeout):
                 return await self._call(method, params)
         except TimeoutError as exc:
-            raise RuntimeError(f"{method}: no answer from the page within {self.timeout:g}s") from exc
+            self._timeouts += 1
+            detail = f"{method}: no answer from the page within {self.timeout:g}s"
+            if self._timeouts < 2:
+                raise RuntimeError(detail) from exc
+            raise self._lost("page_unresponsive", f"{detail}, twice in a row") from exc
+
+    def _lost(self, reason: str, detail: str) -> PageGone:
+        self._gone = PageGone(reason, detail)
+        return self._gone
 
     async def _call(self, method: str, params: dict):
         self._id += 1
         mid = self._id
-        await self.ws.send(json.dumps({"id": mid, "method": method, "params": params}))
-        while True:
-            msg = json.loads(await self.ws.recv())
-            if msg.get("id") == mid:
-                if "error" in msg:
-                    raise RuntimeError(f"{method}: {msg['error']}")
-                return msg.get("result", {})
+        try:
+            await self.ws.send(json.dumps({"id": mid, "method": method, "params": params}))
+            while True:
+                msg = json.loads(await self.ws.recv())
+                if msg.get("method") == "Inspector.targetCrashed":
+                    raise self._lost("page_crashed", "the tab crashed")
+                if msg.get("id") == mid:
+                    self._timeouts = 0
+                    if "error" in msg:
+                        raise RuntimeError(f"{method}: {msg['error']}")
+                    return msg.get("result", {})
+        except websockets.ConnectionClosed as exc:
+            raise self._lost("connection_closed", f"{method}: the connection to the page closed") from exc
 
     async def js(self, expr: str):
         res = await self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
@@ -1303,7 +1330,10 @@ async def _close_target(port: int, target_id: str) -> None:
 @contextlib.asynccontextmanager
 async def _cdp_session(ws_url: str):
     async with _ws_connect(ws_url) as ws:
-        yield Cdp(ws)
+        cdp = Cdp(ws)
+        with contextlib.suppress(RuntimeError):  # reports a crashed tab; without it calls only time out
+            await cdp.call("Inspector.enable")
+        yield cdp
 
 
 async def _new_target(port: int, url: str) -> tuple[str, str]:
@@ -3659,10 +3689,7 @@ async def _wait_state(cdp: Cdp, seconds: float, state_js: str = STATE_JS) -> dic
     state: dict = {}
     deadline = time.time() + seconds
     while time.time() < deadline:
-        try:
-            state = await cdp.js(state_js) or {}
-        except Exception:
-            state = {}
+        state = await _read_state(cdp, state_js)
         if state.get("input_ready") or state.get("login_required"):
             break
         await asyncio.sleep(1)
@@ -3673,20 +3700,14 @@ async def ensure_empty_new_chat(cdp: Cdp, state: dict) -> tuple[dict, str | None
     if (is_new_chat_url(state.get("url", "")) and int(state.get("turns") or 0) == 0
             and int(state.get("user_turns") or 0) == 0 and int(state.get("response_count") or 0) == 0):
         return state, None
-    try:
-        result = await cdp.js(NEW_CHAT_JS) or {}
-    except Exception:
-        result = {}
+    result = await _try_js(cdp, NEW_CHAT_JS) or {}
     if not result.get("clicked"):
         return state, "new_chat_failed"
     last = state
     deadline = time.time() + 15
     while time.time() < deadline:
         await asyncio.sleep(0.5)
-        try:
-            last = await cdp.js(STATE_JS) or {}
-        except Exception:
-            last = {}
+        last = await _read_state(cdp, STATE_JS)
         if last.get("login_required"):
             return last, "logged_out"
         if (is_new_chat_url(last.get("url", "")) and last.get("input_ready")
@@ -3700,11 +3721,10 @@ async def _press_escape(cdp: Cdp) -> None:
         for kind in ("keyDown", "keyUp"):
             await cdp.call("Input.dispatchKeyEvent", type=kind, key="Escape", code="Escape",
                            windowsVirtualKeyCode=27, nativeVirtualKeyCode=27)
+    except PageGone:
+        raise
     except Exception:
-        try:
-            await cdp.js("(() => { if (document.body) document.body.click(); return true; })()")
-        except Exception:
-            pass
+        await _try_js(cdp, "(() => { if (document.body) document.body.click(); return true; })()")
 
 
 THINKING_LEVEL_OPEN_JS = "(() => {" + JS_HELPERS + r"""
@@ -3769,6 +3789,8 @@ async def _select_thinking_level(cdp: Cdp, requested: str) -> str | None:
             return None
         await asyncio.sleep(0.4)
         return label
+    except PageGone:
+        raise
     except Exception:
         await _press_escape(cdp)
         return None
@@ -3805,10 +3827,7 @@ CLICK_SEND_JS = r"""const __sendButton = () => {
 async def _wait_for_model_button(cdp: Cdp, timeout: float = 5.0) -> str | None:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        try:
-            st = await cdp.js(STATE_JS) or {}
-        except Exception:
-            st = {}
+        st = await _read_state(cdp, STATE_JS)
         lbl = clean_model_label(st.get("model"))
         if lbl:
             return lbl
@@ -3830,27 +3849,18 @@ async def select_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | Non
     elif current and base_requested and model_match_score(base_requested, current) >= 0:
         chosen = current
     else:
-        try:
-            opened = await cdp.js(MODEL_OPEN_JS)
-        except Exception:
-            opened = False
+        opened = await _try_js(cdp, MODEL_OPEN_JS)
         if not opened:
             return current, True
         await asyncio.sleep(0.5)
-        try:
-            options = await cdp.js(MODEL_OPTIONS_JS) or []
-        except Exception:
-            options = []
+        options = await _try_js(cdp, MODEL_OPTIONS_JS) or []
         idx = choose_model_option(requested, options)
         if idx is None and base_requested and base_requested != requested:
             idx = choose_model_option(base_requested, options)
         if idx is None:
             await _press_escape(cdp)
             return current, True
-        try:
-            clicked = await cdp.js(model_click_js(idx))
-        except Exception:
-            clicked = False
+        clicked = await _try_js(cdp, model_click_js(idx))
         if not clicked:
             await _press_escape(cdp)
             return current, True
@@ -3869,10 +3879,7 @@ async def select_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | Non
 
 
 async def _check_ai_studio_api_key(cdp: Cdp) -> dict:
-    try:
-        status = await cdp.js(API_KEY_STATUS_JS)
-    except Exception:
-        status = None
+    status = await _try_js(cdp, API_KEY_STATUS_JS)
     if isinstance(status, dict):
         return status
     return {"found": False, "aria_label": "", "text": str(status or "")}
@@ -3889,6 +3896,8 @@ async def apply_ai_studio_system_instruction(cdp: Cdp, text: str | None) -> bool
             return False
         await asyncio.sleep(0.5)
         return bool(await cdp.js(ai_system_set_js(text)))
+    except PageGone:
+        raise
     except Exception:
         return False
 
@@ -3909,30 +3918,23 @@ async def select_ai_studio_thinking(cdp: Cdp, requested: str, state: dict | None
             current_raw = str(res.get("value") or "")
         elif res:
             current_raw = str(res)
+    except PageGone:
+        raise
     except Exception:
         current_raw = str((state or {}).get("thinking_level") or "")
     current = " ".join(current_raw.split())
     if _thinking_text_matches(current, target):
         return target
-    try:
-        opened = await cdp.js(AI_THINKING_OPEN_JS)
-    except Exception:
-        opened = False
+    opened = await _try_js(cdp, AI_THINKING_OPEN_JS)
     if not opened:
         return current or None
     await asyncio.sleep(0.5)
-    try:
-        options = await cdp.js(AI_THINKING_OPTIONS_JS) or []
-    except Exception:
-        options = []
+    options = await _try_js(cdp, AI_THINKING_OPTIONS_JS) or []
     idx = choose_ai_thinking_option(target, options)
     if idx is None:
         await _press_escape(cdp)
         return current or None
-    try:
-        clicked = await cdp.js(ai_thinking_click_js(idx))
-    except Exception:
-        clicked = False
+    clicked = await _try_js(cdp, ai_thinking_click_js(idx))
     if not clicked:
         await _press_escape(cdp)
         return current or None
@@ -3951,27 +3953,18 @@ async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict,
     if current and model_match_score(base, current) >= 0:
         chosen = current
     else:
-        try:
-            opened = await cdp.js(AI_MODEL_OPEN_JS)
-        except Exception:
-            opened = False
+        opened = await _try_js(cdp, AI_MODEL_OPEN_JS)
         if not opened:
             chosen, fallback = current, True
         else:
             await asyncio.sleep(0.5)
-            try:
-                options = await cdp.js(AI_MODEL_OPTIONS_JS) or []
-            except Exception:
-                options = []
+            options = await _try_js(cdp, AI_MODEL_OPTIONS_JS) or []
             idx = choose_ai_studio_model(base, options)
             if idx is None:
                 await _press_escape(cdp)
                 chosen, fallback = current, True
             else:
-                try:
-                    clicked = await cdp.js(ai_model_click_js(idx))
-                except Exception:
-                    clicked = False
+                clicked = await _try_js(cdp, ai_model_click_js(idx))
                 if not clicked:
                     await _press_escape(cdp)
                     chosen, fallback = current, True
@@ -3988,39 +3981,42 @@ TEMP_CHAT_TOGGLE_TIMEOUT = 6.0
 async def set_temporary_chat(cdp: Cdp, enabled: bool, timeout: float | None = None) -> tuple[bool, str | None]:
     """Turn Gemini web Temporary Chat on/off. Returns (active_now, error)."""
     timeout = TEMP_CHAT_TOGGLE_TIMEOUT if timeout is None else timeout
-    try:
-        st = await cdp.js(TEMP_CHAT_STATE_JS) or {}
-    except Exception:
-        st = {}
+    st = await _try_js(cdp, TEMP_CHAT_STATE_JS) or {}
     if not st.get("found"):
         return False, "temporary_chat_button_missing"
     if bool(st.get("active")) == bool(enabled):
         return bool(st.get("active")), None
     if st.get("disabled"):
         return bool(st.get("active")), "temporary_chat_button_disabled"
-    try:
-        clicked = await cdp.js(TEMP_CHAT_TOGGLE_JS)
-    except Exception:
-        clicked = False
+    clicked = await _try_js(cdp, TEMP_CHAT_TOGGLE_JS)
     if not clicked:
         return bool(st.get("active")), "temporary_chat_toggle_failed"
     deadline = time.time() + timeout
     while time.time() < deadline:
         await asyncio.sleep(0.4)
-        try:
-            st = await cdp.js(TEMP_CHAT_STATE_JS) or {}
-        except Exception:
-            st = {}
+        st = await _try_js(cdp, TEMP_CHAT_STATE_JS) or {}
         if st.get("found") and bool(st.get("active")) == bool(enabled):
             return bool(enabled), None
     return bool(st.get("active")), "temporary_chat_toggle_failed"
 
 
 async def _try_js(cdp: Cdp, script: str):
+    """The script's answer, or None when it failed. A page that is gone still raises."""
     try:
         return await cdp.js(script)
+    except PageGone:
+        raise
     except Exception:
         return None
+
+
+async def _read_state(cdp: Cdp, state_js: str) -> dict:
+    """The page state, or {} when the page did not answer. The last real one is kept on the session,
+    for the partial reply of a call whose tab is lost."""
+    state = await _try_js(cdp, state_js) or {}
+    if state:
+        cdp.last_state = state
+    return state
 
 
 async def _poll_js(cdp: Cdp, script: str, tries: int = 12):
@@ -4107,25 +4103,16 @@ def _check_image_options(options, save_images) -> tuple[dict, str | None]:
 
 
 async def select_web_deep_research(cdp: Cdp) -> bool:
-    try:
-        opened = await cdp.js(DEEP_RESEARCH_TOOLS_OPEN_JS)
-    except Exception:
-        opened = False
+    opened = await _try_js(cdp, DEEP_RESEARCH_TOOLS_OPEN_JS)
     if not opened:
         return False
     await asyncio.sleep(0.5)
-    try:
-        more = await cdp.js(DEEP_RESEARCH_MORE_TOOLS_JS)
-    except Exception:
-        more = False
+    more = await _try_js(cdp, DEEP_RESEARCH_MORE_TOOLS_JS)
     if not more:
         await _press_escape(cdp)
         return False
     await asyncio.sleep(0.5)
-    try:
-        selected = await cdp.js(DEEP_RESEARCH_SELECT_JS)
-    except Exception:
-        selected = False
+    selected = await _try_js(cdp, DEEP_RESEARCH_SELECT_JS)
     if not selected:
         await _press_escape(cdp)
         return False
@@ -4165,31 +4152,19 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
     started = None
     last: dict = {}
     while time.time() < deadline:
-        try:
-            already = await cdp.js(DEEP_RESEARCH_STARTED_JS)
-        except Exception:
-            already = False
+        already = await _try_js(cdp, DEEP_RESEARCH_STARTED_JS)
         if already:
             started = "auto"
             break
-        try:
-            started = await cdp.js(DEEP_RESEARCH_START_JS)
-        except Exception:
-            started = None
+        started = await _try_js(cdp, DEEP_RESEARCH_START_JS)
         if started:
             break
         await asyncio.sleep(poll_s)
     if not started:
-        try:
-            last = await cdp.js(state_js) or {}
-        except Exception:
-            last = {}
+        last = await _read_state(cdp, state_js)
         return None, "deep_research_plan_timeout", last
 
-    try:
-        last = await cdp.js(state_js) or {}
-    except Exception:
-        last = {}
+    last = await _read_state(cdp, state_js)
     if last.get("login_required"):
         return None, "logged_out", last
     initial_text = _deep_research_text(last, baseline_responses)
@@ -4202,17 +4177,11 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
     start_clicked = started != "auto"
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
-        try:
-            last = await cdp.js(state_js) or {}
-        except Exception:
-            last = {}
+        last = await _read_state(cdp, state_js)
         if last.get("login_required"):
             return None, "logged_out", last
         if not start_clicked:
-            try:
-                clicked_now = await cdp.js(DEEP_RESEARCH_START_JS)
-            except Exception:
-                clicked_now = None
+            clicked_now = await _try_js(cdp, DEEP_RESEARCH_START_JS)
             if clicked_now:
                 start_clicked = True
                 initial_text = _deep_research_text(last, baseline_responses)
@@ -4425,10 +4394,7 @@ def _prompt_box_js(action: str, ai_studio: bool, text: str = "") -> str:
 
 
 async def _prompt_box(cdp: Cdp, action: str, ai_studio: bool, text: str = "") -> bool:
-    try:
-        return await cdp.js(_prompt_box_js(action, ai_studio, text)) is True
-    except Exception:
-        return False
+    return await _try_js(cdp, _prompt_box_js(action, ai_studio, text)) is True
 
 
 async def _enter_prompt(cdp: Cdp, text: str, ai_studio: bool) -> bool:
@@ -4457,6 +4423,8 @@ async def _send_prompt(cdp: Cdp, prompt: str, ai_studio: bool) -> str:
     for _ in range(20):
         try:
             outcome = await cdp.js(script)
+        except PageGone:
+            raise  # the caller already counts the send as unclear
         except Exception:
             return SEND_UNCLEAR
         if outcome == "clicked":
@@ -4470,6 +4438,8 @@ async def _send_prompt(cdp: Cdp, prompt: str, ai_studio: bool) -> str:
         return SEND_MISMATCH
     try:
         await (_press_ctrl_enter if ai_studio else _press_enter)(cdp)
+    except PageGone:
+        raise
     except Exception:
         return SEND_UNCLEAR
     return SEND_DONE
@@ -4500,10 +4470,7 @@ async def _wait_sent(cdp: Cdp, prompt: str, before_user_turns: int, timeout: flo
     # A page that is already generating did take the prompt; give it longer to show it, because
     # giving up here makes the caller send the prompt somewhere else as well.
     while time.time() < deadline + (SENT_GRACE_S if last.get("stop_visible") else 0):
-        try:
-            last = await cdp.js(state_js) or {}
-        except Exception:
-            last = {}
+        last = await _read_state(cdp, state_js)
         if last.get("login_required"):
             return last, "logged_out"
         user_turns = int(last.get("user_turns") or 0)
@@ -4536,10 +4503,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
     last: dict = {}
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
-        try:
-            state = await cdp.js(state_js) or {}
-        except Exception:
-            state = {}
+        state = await _read_state(cdp, state_js)
         if not state:  # the page did not answer; keep what is known
             prev_text, stable, ended_since = None, 0, None
             continue
@@ -4727,10 +4691,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
     last: dict = {}
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
-        try:
-            last = await cdp.js(STATE_JS) or {}
-        except Exception:
-            last = {}
+        last = await _read_state(cdp, STATE_JS)
         if last.get("login_required"):
             return None, [], "logged_out", last
         count = int(last.get("response_count") or 0)
@@ -4788,6 +4749,9 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
         try:
             cdp.timeout = CDP_IMAGE_TIMEOUT  # downloads the whole image inside the page
             res = await cdp.js(_image_fetch_js(idx)) or {}
+        except PageGone:
+            errors.append(f"image {idx}: page_crashed")
+            break  # nothing more can be read; what was saved stays
         except Exception as exc:
             errors.append(f"image {idx}: fetch_failed ({str(exc)[:80]})")
             continue
@@ -4877,10 +4841,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
             return {**attach_error, "source": "aistudio", "selected_model": selected_model,
                     "model_fallback": bool(model_fallback), "thinking_level": thinking_level}
 
-    try:
-        focused = await cdp.js(AI_STUDIO_FOCUS_JS)
-    except Exception:
-        focused = False
+    focused = await _try_js(cdp, AI_STUDIO_FOCUS_JS)
     if not focused:
         return {"ok": False, "error": "input_missing", "source": "aistudio",
                 "selected_model": selected_model, "model_fallback": bool(model_fallback),
@@ -4909,7 +4870,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         return mismatch
 
     before_user_turns = int(state.get("user_turns") or 0)
-    baseline_responses = int(state.get("response_count") or 0)
+    baseline_responses = progress["baseline_responses"] = int(state.get("response_count") or 0)
     sent_state, sent_err = await _wait_sent(cdp, prompt, before_user_turns, state_js=AI_STUDIO_STATE_JS)
     if sent_err:
         detail = ("session expired or login required" if sent_err == "logged_out"
@@ -5338,6 +5299,8 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
                 detail = "AI Studio page did not respond" if source == "aistudio" else "Gemini page did not respond"
                 return {"ok": False, "error": "page_not_ready", "detail": detail}
             return _status_result(state, source=source)
+    except PageGone as exc:
+        return _page_gone_result(exc, source)
     finally:
         try:
             await _release_browser(proc, port, launched, profile_dir, target_id, browser_opts)
@@ -5372,7 +5335,8 @@ browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_pl
 deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
 image_tool_unavailable input_mismatch input_missing interrupted
 invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
-logged_out new_chat_failed no_display no_images_found no_profile page_not_ready paid_api_key_selected private_key_found reply_stopped
+logged_out new_chat_failed no_display no_images_found no_profile page_crashed page_not_ready paid_api_key_selected private_key_found
+reply_stopped
 send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
 """.split())
 UNKNOWN_ERROR = "unknown_error"
@@ -5756,6 +5720,11 @@ def _stage_timings(progress: dict, started: float) -> dict:
     return timings
 
 
+def _page_gone_result(exc: PageGone, source: str) -> dict:
+    return {"ok": False, "error": "page_crashed", "source": source, "reason": exc.reason,
+            "detail": f"the browser tab was lost: {exc}"}
+
+
 async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict:
     """One send to one source. An unexpected exception becomes a normal failure, so fallback and
     the audit log still work and a prompt that was already sent is reported as sent. If the
@@ -5766,6 +5735,8 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
     async def guarded() -> dict:
         try:
             return await _single_review(prompt, source=source, progress=progress, **kwargs)
+        except PageGone as exc:
+            return _page_gone_result(exc, source)
         except Exception as exc:
             return {"ok": False, "error": "bridge_failed", "source": source, "detail": str(exc)[:300]}
 
@@ -5809,6 +5780,8 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
         return result
     if progress.get("sent") and not result.get("ok"):
         result["sent"] = True
+        if result.get("error") in ("page_crashed", "browser_crashed", "browser_memory_limit"):
+            _add_last_reply(result, progress)
     elif progress.get("send_unclear") and not result.get("ok"):
         result["send_unclear"] = True
     result["timings"] = _stage_timings(progress, started)
@@ -5816,6 +5789,17 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
         result["browser_memory_limit"] = info["memory_limit"]
         result["browser_memory_max_mb"] = info.get("memory_max_mb")
     return result
+
+
+def _add_last_reply(result: dict, progress: dict) -> None:
+    """What the page showed the last time it answered."""
+    state = getattr(progress.get("cdp"), "last_state", None)
+    if not state:
+        return
+    result.update(_partial_reply(state, progress.get("baseline_responses", 0)))
+    url = state.get("url") or ""
+    if _conversation_url_source(url) and not result.get("conversation_url"):
+        result["conversation_url"] = url
 
 
 async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFAULT_WAIT,
@@ -5872,6 +5856,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             # Context isolation: every AI Studio review opens a brand-new new_chat tab.
             ws_url, target_id = await _new_target(port, AI_STUDIO_URL)
             async with _cdp_session(ws_url) as cdp:
+                progress["cdp"] = cdp
                 return await _review_aistudio_page(
                     cdp, prompt, model, wait, LOAD_WAIT if launched else 25,
                     system_instruction=system_instruction, progress=progress,
@@ -5880,6 +5865,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
         # Context isolation: never reuse an existing tab; always create a new one at /app.
         ws_url, target_id = await _new_target(port, GEMINI_APP_URL)
         async with _cdp_session(ws_url) as cdp:
+            progress["cdp"] = cdp
             state = await _wait_state(cdp, LOAD_WAIT if launched else 25)
             if state.get("login_required"):
                 return {"ok": False, "error": "logged_out",
@@ -5967,10 +5953,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                             "selected_model": selected_model, "model_fallback": model_fallback,
                             **temp_meta}
 
-            try:
-                focused = await cdp.js(FOCUS_INPUT_JS)
-            except Exception:
-                focused = False
+            focused = await _try_js(cdp, FOCUS_INPUT_JS)
             if not focused:
                 return {"ok": False, "error": "input_missing",
                         "selected_model": selected_model, "model_fallback": model_fallback,
@@ -6009,7 +5992,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return mismatch
 
             before_user_turns = int(state.get("user_turns") or 0)
-            baseline_responses = int(state.get("response_count") or 0)
+            baseline_responses = progress["baseline_responses"] = int(state.get("response_count") or 0)
             sent_state, sent_err = await _wait_sent(cdp, prompt, before_user_turns)
             if sent_err:
                 detail = ("session expired or login required" if sent_err == "logged_out"
@@ -6228,16 +6211,15 @@ async def run_fetch(url: str, profile: str | None = "default", wait: float = 30.
                             "reply": reply, "stop_visible": stop,
                             "selected_model": model}
                 await asyncio.sleep(POLL_S)
-                try:
-                    state = await cdp.js(state_js) or state
-                except Exception:
-                    state = state
+                state = await _read_state(cdp, state_js) or state
                 if state.get("login_required"):
                     return {"ok": False, "error": "logged_out",
                             "detail": "session expired or login required during fetch",
                             "profile": alias, "source": source,
                             "conversation_url": state.get("url") or url,
                             "url": state.get("url")}
+    except PageGone as exc:
+        return {**_page_gone_result(exc, source), "profile": alias, "conversation_url": url}
     finally:
         try:
             await _release_browser(proc, port, launched, pdir, target_id, browser_opts)
@@ -6288,10 +6270,7 @@ async def _doctor_inspect(cdp: Cdp, source: str, timeout: float) -> dict:
     state_js = AI_STUDIO_STATE_JS if source == "aistudio" else STATE_JS
     probe_js = DOCTOR_AI_SELECTORS_JS if source == "aistudio" else DOCTOR_WEB_SELECTORS_JS
     state = await _wait_state(cdp, timeout, state_js=state_js)
-    try:
-        probe = await cdp.js(probe_js) or {}
-    except Exception:
-        probe = {}
+    probe = await _try_js(cdp, probe_js) or {}
     input_found = bool(probe.get("input")) or bool(state.get("input_ready"))
     result = {
         "ok": True,

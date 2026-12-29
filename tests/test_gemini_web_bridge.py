@@ -107,8 +107,11 @@ class FakeCdp:
             if self._state_index < len(self.states) - 1:
                 state = self.states[self._state_index]
                 self._state_index += 1
-                return state
-            return self.states[-1]
+            else:
+                state = self.states[-1]
+            if isinstance(state, Exception):
+                raise state
+            return state
         if expr in self.replies:
             value = self.replies[expr]
             return value() if callable(value) else value
@@ -2838,6 +2841,115 @@ class TestProductionHardening(BridgeTestCase):
         self.assertEqual(web_cdp.js_exprs.count(g.STATE_JS), 1)
         self.assertEqual(ai_cdp.js_exprs.count(g.AI_STUDIO_STATE_JS), 1)
 
+
+
+class FakeSocket:
+    """Answers each CDP message with what `script` returns for its id: messages, an exception to
+    raise, or nothing at all (the page does not answer)."""
+
+    def __init__(self, script):
+        self.script, self.sent, self.queue = script, [], asyncio.Queue()
+
+    async def send(self, raw):
+        message = json.loads(raw)
+        self.sent.append(message)
+        for item in self.script(message["id"]):
+            self.queue.put_nowait(item)
+
+    async def recv(self):
+        item = await self.queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return json.dumps(item)
+
+
+class TestPageGone(BridgeTestCase):
+    """A tab that crashed, closed or stopped answering ends the call instead of the wait running out."""
+
+    def calls(self, script, count, timeout=5.0):
+        ws = FakeSocket(script)
+        errors = []
+
+        async def run():
+            cdp = g.Cdp(ws)
+            cdp.timeout = timeout
+            for _ in range(count):
+                try:
+                    errors.append(await cdp.call("Runtime.evaluate"))
+                except RuntimeError as exc:
+                    errors.append(exc)
+        asyncio.run(run())
+        return errors, ws
+
+    def test_a_crashed_tab_is_reported_at_once(self):
+        first, second = self.calls(lambda _id: [{"method": "Inspector.targetCrashed", "params": {}}], 2)[0]
+        self.assertIsInstance(first, g.PageGone)
+        self.assertEqual((first.reason, second.reason), ("page_crashed", "page_crashed"))
+
+    def test_nothing_is_sent_to_a_lost_tab(self):
+        _, ws = self.calls(lambda _id: [{"method": "Inspector.targetCrashed"}], 3)
+        self.assertEqual(len(ws.sent), 1)
+
+    def test_a_closed_connection(self):
+        closed = g.websockets.ConnectionClosedError(None, None)
+        error = self.calls(lambda _id: [closed], 1)[0][0]
+        self.assertIsInstance(error, g.PageGone)
+        self.assertEqual(error.reason, "connection_closed")
+
+    def test_two_timeouts_in_a_row(self):
+        first, second = self.calls(lambda _id: [], 2, timeout=0.02)[0]
+        self.assertNotIsInstance(first, g.PageGone)
+        self.assertIsInstance(second, g.PageGone)
+        self.assertEqual(second.reason, "page_unresponsive")
+
+    def test_an_answer_between_two_timeouts_starts_the_count_again(self):
+        answers = {2: [{"id": 2, "result": {}}], 3: [], 4: [{"id": 4, "error": "x"}], 5: []}
+        results = self.calls(lambda mid: answers.get(mid, []), 5, timeout=0.02)[0]
+        self.assertFalse(any(isinstance(r, g.PageGone) for r in results), results)
+
+    def test_script_helpers_do_not_swallow_it(self):
+        async def js(_expr):
+            raise g.PageGone("page_crashed", "the tab crashed")
+        cdp = mock.Mock(js=js, ws=None)
+        for coro in (g._try_js(cdp, "1"), g._read_state(cdp, g.STATE_JS), g._wait_state(cdp, 5),
+                     g._wait_reply(cdp, 0, 5, poll_s=0), g._wait_image_reply(cdp, 0, 5, poll_s=0),
+                     g._wait_sent(cdp, "p", 0), g._wait_deep_research_reply(cdp, 0, 5, poll_s=0),
+                     g._send_prompt(cdp, "p", False), g.set_temporary_chat(cdp, True),
+                     g.select_model(cdp, "Pro", fresh_state())):
+            with self.assertRaises(g.PageGone):
+                asyncio.run(coro)
+
+    def test_a_crash_after_the_send_keeps_what_was_written(self):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            initial, sent, stream, _ = flow.success_states()
+            states = [initial, sent, stream, g.PageGone("page_crashed", "the tab crashed")]
+            result, cdp, proc, *_ = flow.run_flow(states, requested="Gemini 2.5 Flash", wait=600.0,
+                                                  replies={g.FOCUS_INPUT_JS: True})
+        finally:
+            flow.tearDown()
+        self.assertEqual((result["ok"], result["error"], result["reason"], result["sent"]),
+                         (False, "page_crashed", "page_crashed", True), result)
+        self.assertEqual(result["partial_reply"], "부분")
+        self.assertEqual(result["conversation_url"], "https://gemini.google.com/app/conv-123")
+        self.assertEqual(result["fallback_skipped_reason"], "sent_no_duplicate")
+        self.assertEqual(cdp.js_exprs.count(g.STATE_JS), 4)  # not one poll more
+        self.assertTrue(proc.waited)
+
+    def test_a_crash_during_the_click_is_never_sent_again(self):
+        flow = TestReviewFlow()
+        flow.setUp()
+
+        def click():
+            raise g.PageGone("page_crashed", "the tab crashed")
+        try:
+            result, *_ = flow.run_flow([fresh_state()], requested="Gemini 2.5 Flash",
+                                       replies={g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: click})
+        finally:
+            flow.tearDown()
+        self.assertEqual((result["error"], result["send_unclear"]), ("page_crashed", True), result)
+        self.assertNotIn("partial_reply", result)
 
 
 class FakeImageMode:
