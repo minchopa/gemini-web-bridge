@@ -2270,7 +2270,7 @@ AUDIT_FIELDS = {
     "model", "profile", "used_profile", "selected_model", "ok", "error", "fallback_triggered",
     "secrets_masked", "conversation_url", "deduped", "request_id", "reply_cache",
     "fallback_reason", "reply_len", "timings", "fallback_timings", "thinking_level", "complete",
-    "unanswered",
+    "unanswered", "detached",
 }
 
 
@@ -6495,6 +6495,157 @@ class _DomBuilder(HTMLParser):
         self.stack[-1][2].append(data)
 
 
+
+class TestDetach(BridgeTestCase):
+    """review --detach leaves once the chat has an address; fetch reads the answer later."""
+
+    OFF = {"temp_chat": "off", "requested": "Gemini 2.5 Flash"}
+    REPLIES = {g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: True}
+
+    def flow(self, states, replies=None, **kwargs):
+        return TestReviewFlow.run_flow(self, states, replies=replies or self.REPLIES, **{**self.OFF, **kwargs})
+
+    def test_returns_in_progress_as_soon_as_the_chat_has_an_address(self):
+        states = TestReviewFlow.success_states(self)[:3]  # still generating when the call returns
+        result, _cdp, _proc, profile, _new, closed, _targets = self.flow(states, detach=True)
+        self.assertEqual((result["ok"], result["status"], result["detached"], result["complete"], result["sent"]),
+                         (True, "in_progress", True, False, True), result)
+        self.assertEqual(result["conversation_url"], "https://gemini.google.com/app/conv-123")
+        self.assertEqual(result["next_action"], "fetch_conversation")
+        self.assertNotIn("reply", result)
+        self.assertEqual(len(closed), 1)  # the browser it started is closed
+        record = json.loads(g._audit_path(profile).read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((record["detached"], record["complete"], record["reply_cache"]), (True, False, "skipped"))
+
+    def test_the_same_request_again_is_not_resent_and_points_to_the_chat(self):
+        states = TestReviewFlow.success_states(self)[:3]
+        tmp, profile = make_profile()
+        with mock.patch.object(sys.modules[__name__], "make_profile", return_value=(tmp, profile)):
+            self.flow(states, detach=True)
+            again, *_ = self.flow(states, detach=True)
+        self.assertEqual((again["error"], again["reason"], again["sent"]),
+                         ("dedupe_cache_unverified", "detached", False), again)
+        self.assertEqual(again["conversation_url"], "https://gemini.google.com/app/conv-123")
+        self.assertEqual(again["next_action"], "fetch_conversation")
+
+    def test_a_temporary_chat_is_refused_before_anything_starts(self):
+        for temp_chat in ("require", "prefer"):
+            with self.subTest(temp_chat=temp_chat):
+                result, _cdp, _proc, _profile, new_calls, *_ = self.flow([], detach=True, temp_chat=temp_chat)
+                self.assertEqual((result["error"], result["sent"]), ("invalid_temp_chat", False), result)
+                self.assertEqual(new_calls, [])
+        with mock.patch.dict(os.environ, {g.TEMP_CHAT_ENV: ""}):
+            result = asyncio.run(g.run_review("p", detach=True))
+        self.assertEqual(result["error"], "invalid_temp_chat")
+
+    def test_only_gemini_web_can_be_left(self):
+        for kwargs, error in (({"source": "aistudio"}, "invalid_source"), ({"source": "auto"}, "invalid_source"),
+                              ({"source": "api"}, "invalid_source"), ({"source": "both"}, "invalid_source"),
+                              ({"source": "web", "save_images": tempfile.mkdtemp()}, "invalid_mode")):
+            with self.subTest(**kwargs):
+                result = asyncio.run(g.run_review("p", detach=True, temp_chat="off", **kwargs))
+                self.assertEqual((result["error"], result["sent"]), (error, False), result)
+
+    def test_deep_research_leaves_only_after_research_was_started(self):
+        conv = "https://gemini.google.com/app/conv-deep-detach"
+        base = {"url": conv, "user_turns": 1, "user_texts": ["review this"], "model": "Neon High"}
+        sent = fresh_state(turns=1, response_count=0, stop_visible=True, **base)
+        plan = fresh_state(turns=2, response_count=1, last_response="계획", stop_visible=False, **base)
+        clicks = iter([False, "Start research"])
+        replies = {**self.REPLIES, g.DEEP_RESEARCH_TOOLS_OPEN_JS: True, g.DEEP_RESEARCH_SELECT_JS: "Deep Research",
+                   g.DEEP_RESEARCH_STARTED_JS: False, g.DEEP_RESEARCH_START_JS: lambda: next(clicks, False)}
+        for temp_chat in (None, "off"):
+            with self.subTest(temp_chat=temp_chat):
+                clicks = iter([False, "Start research"])
+                result, cdp, *_ = self.flow([fresh_state(model="Neon High"), sent, plan], replies, detach=True,
+                                            mode="deep-research", requested="네온 하이", temp_chat=temp_chat)
+                self.assertEqual((result["ok"], result.get("status"), result["conversation_url"]),
+                                 (True, "in_progress", conv), result)
+                self.assertEqual(cdp.js_exprs.count(g.DEEP_RESEARCH_START_JS), 2)
+
+    def test_without_an_address_it_waits_as_usual(self):
+        states = TestReviewFlow.success_states(self)
+        states = [states[0], *({**state, "url": "https://gemini.google.com/app"} for state in states[1:])]
+        result, *_ = self.flow(states, detach=True)
+        self.assertNotIn("detached", result)
+        self.assertEqual(result["reply"], "최종 답변")
+
+    def test_cli_picks_the_web_and_passes_the_flag(self):
+        seen = {}
+
+        async def fake_review(prompt, **kwargs):
+            seen.update(kwargs)
+            return {"ok": True}
+
+        with mock.patch.object(g, "run_review", fake_review), mock.patch("builtins.print"):
+            g.main(["review", "hello", "--detach", "--no-temp-chat"])
+        self.assertEqual((seen["detach"], seen["source"], seen["temp_chat"]), (True, "web", "off"))
+
+
+class TestFetchResearchPanel(BridgeTestCase):
+    URL = "https://gemini.google.com/app/conv-fetch"
+
+    def fetch(self, states, clicked, wait=30.0, panel_wait=10.0):
+        tmp, profile = make_profile()
+        cdp = FakeCdp(states=states, replies={g.DEEP_RESEARCH_OPEN_PANEL_JS: clicked})
+
+        async def fake_new_target(port, url):
+            return "ws://fake", "target-1"
+
+        async def fake_release(*_args, **_kwargs):
+            return None
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield cdp
+
+        clock = [0.0]
+
+        async def tick(seconds, *_args):
+            clock[0] += seconds
+
+        async def fake_reusable(*_args, **_kwargs):
+            return 9333
+
+        with mock.patch.object(g, "_reusable_port", fake_reusable), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_release_browser", fake_release), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g, "PANEL_WAIT_S", panel_wait), \
+                mock.patch.object(g.asyncio, "sleep", tick), fake_clock(lambda: clock[0]):
+            result = asyncio.run(g.run_fetch(self.URL, profile_dir=profile, wait=wait))
+        return result, cdp
+
+    def state(self, **extra):
+        return fresh_state(url=self.URL, turns=2, user_turns=1, response_count=1, last_response="연구를 마쳤어요",
+                           stop_visible=False, reply_finished=True, **extra)
+
+    def test_a_closed_report_panel_is_opened_and_read(self):
+        opened = self.state(deep_research_panel=True, deep_research_report="전체 보고서")
+        for wait in (30.0, 0.0):
+            with self.subTest(wait=wait):
+                result, cdp = self.fetch([self.state(), opened], "research", wait=wait)
+                self.assertEqual((result["reply"], result["complete"], result["status"]),
+                                 ("전체 보고서", True, "complete"), result)
+                self.assertEqual(cdp.js_exprs.count(g.DEEP_RESEARCH_OPEN_PANEL_JS), 1)
+
+    def test_a_report_that_never_shows_is_not_called_complete(self):
+        result, _ = self.fetch([self.state()], "research")
+        self.assertEqual((result["reply"], result["complete"], result["status"]),
+                         ("연구를 마쳤어요", False, "unconfirmed"), result)
+        self.assertIn("research_panel_not_read", result["warnings"])
+
+    def test_a_card_that_opens_something_else_leaves_the_chat_answer_complete(self):
+        result, _ = self.fetch([self.state()], "chip")
+        self.assertEqual((result["reply"], result["complete"]), ("연구를 마쳤어요", True), result)
+        self.assertNotIn("research_panel_not_read", result["warnings"])
+
+    def test_nothing_to_open_changes_nothing(self):
+        result, cdp = self.fetch([self.state()], "")
+        self.assertEqual((result["reply"], result["complete"]), ("연구를 마쳤어요", True), result)
+        self.assertNotIn("research_panel_not_read", result["warnings"])
+
+
 NODE_DOM = r"""
 const build = (n, parent) => {
   if (typeof n === 'string') return {nodeType: 3, textContent: n, childNodes: []};
@@ -6586,6 +6737,22 @@ class TestPageScripts(BridgeTestCase):
         html = ("<message-content><code-block><div class='code-block-decoration'><span>코드 스니펫</span></div>"
                 "<pre><code>a = 1</code></pre></code-block></message-content>")
         self.assertEqual(self.node(html, "__webMarkdown(root)"), "```\na = 1\n```")
+
+    def test_the_research_card_opens_the_report_panel(self):
+        def turn(inner, answer="<p>요약</p>"):
+            return f"<model-response><message-content>{answer}</message-content>{inner}</model-response>"
+        card = "<deep-research-entry-chip><button>양자 컴퓨팅 동향</button></deep-research-entry-chip>"
+        cases = [(turn(card), "research", ["양자 컴퓨팅 동향"]),
+                 (turn("<immersive-entry-chip>문서 제목</immersive-entry-chip>"), "chip", ["문서 제목"]),
+                 (turn("<button>보고서 열기</button>"), "research", ["보고서 열기"]),
+                 (turn('<button aria-label="Open research report">+</button>'), "research", ["+"]),
+                 (turn("<button>연구 계획 보기</button><button>Show thinking</button><button>복사</button>"), "", []),
+                 (turn("", "<button>Show report</button>"), "", []),
+                 (turn(card) + "<deep-research-immersive-panel></deep-research-immersive-panel>", "", [])]
+        for html, expected, clicked in cases:
+            with self.subTest(html=html):
+                self.assertEqual(self.node(html, f"[{g.DEEP_RESEARCH_OPEN_PANEL_JS}, globalThis.clicked ?? []]"),
+                                 [expected, clicked])
 
     def test_the_tools_menu_listing_names_the_tools_without_clicking(self):
         def item(name, role="menuitemcheckbox", attrs=""):

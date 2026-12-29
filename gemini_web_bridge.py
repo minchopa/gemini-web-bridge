@@ -2495,6 +2495,34 @@ DEEP_RESEARCH_STARTED_JS = "(() => {" + JS_HELPERS + r"""
   return false;
 })()"""
 
+# A finished research conversation shows its report as a card, and a freshly loaded page may leave the
+# side panel with the text closed. Returns what was clicked: "research" for a control that names a
+# research report, "chip" for a general card (it may open something else), "" when nothing was.
+DEEP_RESEARCH_OPEN_PANEL_JS = "(() => {" + JS_HELPERS + r"""
+  if (document.querySelectorAll('deep-research-immersive-panel').length) return '';
+  const usable = (el) => __visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+  for (const [selector, kind] of [['deep-research-entry-chip', 'research'], ['immersive-entry-chip', 'chip']]) {
+    for (const chip of [...document.querySelectorAll(selector)].reverse()) {
+      if (!__visible(chip)) continue;
+      ([...chip.querySelectorAll('button, [role="button"]')].find(usable) || chip).click();
+      return kind;
+    }
+  }
+  const open = /(열기|보기|\bopen\b|\bshow\b|\bview\b)/i;
+  const report = /(보고서|리포트|리서치|연구|조사|report|research)/i;
+  const other = /(계획|생각|plan|thinking)/i;
+  for (const turn of [...document.querySelectorAll('model-response')].reverse()) {
+    for (const el of turn.querySelectorAll('button, [role="button"]')) {
+      if (!usable(el) || el.closest('message-content')) continue;
+      const names = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+      if (names.length > 80 || !open.test(names) || !report.test(names) || other.test(names)) continue;
+      el.click();
+      return 'research';
+    }
+  }
+  return '';
+})()"""
+
 DOCTOR_WEB_SELECTORS_JS = "(() => {" + JS_HELPERS + r"""
   const sendSelectors = [
     'button.send-button',
@@ -3937,6 +3965,7 @@ _DEDUPE_CACHE_DETAILS = {
     "audit_legacy": "the latest audit record was written by an older version (without a "
                     "request_id or model), so it cannot be matched to the cached reply",
     "unanswered": "it got no usable answer (or it is not certain that it was sent)",
+    "detached": "it was sent with --detach, so no answer was kept here (read it with fetch)",
     "skipped": "its reply was empty, error-like or possibly cut off and was not cached",
     "audit_missing": "the audit log is missing, so the cached reply cannot be matched to the "
                      "send that produced it",
@@ -3961,7 +3990,8 @@ def _dedupe_cache_error(status: str, history: dict | None,
                               if cache_mtime is not None else None)
         history = {}
     else:
-        lead = ("an identical request was already sent within the dedupe window, but " if status == "unanswered"
+        lead = ("an identical request was already sent within the dedupe window, but "
+                if status in ("unanswered", "detached")
                 else "an identical request already succeeded within the dedupe window, but ")
         original_timestamp = history.get("timestamp")
     return {
@@ -3999,6 +4029,8 @@ def _dedupe_decision(profile_dir: Path, prompt_sha256: str, mode: str, source: s
         return "block", "audit_legacy", history, None
     if not history.get("ok"):
         return "block", "unanswered", history, None
+    if history.get("detached"):
+        return "block", "detached", history, None
     if history.get("reply_cache") == REPLY_CACHE_SKIPPED:
         return "block", "skipped", history, None
     cached, status = _load_cached_reply(
@@ -4090,6 +4122,7 @@ def _audit_record(*, prompt_sha256: str, prompt_len: int, source: str, mode: str
         "secrets_masked": int(secrets_masked or 0),
         "conversation_url": result.get("conversation_url"),
         "deduped": bool(deduped),
+        "detached": bool(result.get("detached")),
         "request_id": (result.get("request_id")
                        if _valid_request_id(result.get("request_id")) else None),
         "reply_cache": reply_cache,
@@ -4687,7 +4720,7 @@ def _deep_research_text(state: dict, baseline_responses: int) -> str:
 
 async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: float,
                                     poll_s: float | None = None,
-                                    state_js: str = STATE_JS):
+                                    state_js: str = STATE_JS, detach: bool = False):
     poll_s = POLL_S if poll_s is None else poll_s
     deadline = time.monotonic() + wait
     started = None
@@ -4736,6 +4769,9 @@ async def _wait_deep_research_reply(cdp: Cdp, baseline_responses: int, wait: flo
                 prev_text = None
                 stable = 0
                 continue
+        # Only after a whole poll since the click, and never while it is only the plan being written.
+        if detach and (start_clicked or panel_seen) and _conversation_url_source(last.get("url") or "") == "web":
+            return None, "detached", last
         text = _deep_research_text(last, baseline_responses)
         stop = bool(last.get("stop_visible"))
         if stop:
@@ -5074,7 +5110,8 @@ def _apply_stop_signals(result: dict, state: dict) -> None:
 
 
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
-                      state_js: str = STATE_JS, stop_seen: bool = False, signals: dict | None = None):
+                      state_js: str = STATE_JS, stop_seen: bool = False, signals: dict | None = None,
+                      detach: bool = False):
     poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
     started = time.monotonic()
     deadline = started + wait
@@ -5093,6 +5130,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         last = state
         if last.get("login_required"):
             return None, "logged_out", last
+        if detach and _conversation_url_source(last.get("url") or "") == "web":
+            return None, "detached", last
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
@@ -6042,7 +6081,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             temp_chat: str | bool = "prefer", no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
                             keep_level: bool = False, image_options: dict | None = None,
-                            strict_model: bool = False, lock_wait: float = 0.0, retries: int = 0) -> dict:
+                            strict_model: bool = False, lock_wait: float = 0.0, retries: int = 0,
+                            detach: bool = False) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
         try:
@@ -6066,6 +6106,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
             kwargs["strict_model"] = True
         if lock_wait:
             kwargs["lock_wait"] = lock_wait
+        if detach:
+            kwargs["detach"] = True
         attempt = 1
         while True:
             result = await _run_single_review(prompt, model=model, wait=wait,
@@ -6145,7 +6187,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      temp_chat: str | bool | None = None, no_sandbox: bool = False,
                      attach=None, browser_opts: BrowserOptions | None = None,
                      image_options: dict | None = None, strict_model: bool = False,
-                     lock_wait: float = 0.0, retries: int = 0) -> dict:
+                     lock_wait: float = 0.0, retries: int = 0, detach: bool = False) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty",
                 **_shield_fields(secret_shield)}
@@ -6182,6 +6224,21 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                           f"(--temp-chat or {TEMP_CHAT_ENV}); nothing was sent",
                 **_shield_fields(secret_shield)}
     temp_chat = temp_mode
+    if detach:  # return once the conversation has an address; the answer is read later with fetch
+        refused = None
+        if source != "web":
+            # AI Studio writes its answer into the open tab, so closing it would lose the answer.
+            refused = ("invalid_source", "--detach works with Gemini web only; use --source web")
+        elif save_images is not None:
+            refused = ("invalid_mode", "--detach returns before the answer, so no images could be saved")
+        elif temp_mode == "require" or temp_mode == "prefer" and mode != "deep-research":
+            refused = ("invalid_temp_chat",
+                       "--detach needs a saved chat: a Temporary Chat has no address to fetch the answer from. "
+                       "Add --no-temp-chat (--temp-chat off)")
+        if refused:
+            return {"ok": False, "error": refused[0], "detail": f"{refused[1]}; nothing was sent",
+                    **_shield_fields(secret_shield)}
+        temp_chat = temp_mode = "off"  # research chats are saved ones anyway
     keep_level = bool(fallback_web and source == "aistudio")  # aistudio was named: use the level asked for
     if temp_mode == "require":
         # Only Gemini web has Temporary Chat. "auto" may pick it; a source that was named is not changed.
@@ -6358,6 +6415,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     extra["lock_wait"] = lock_wait
                 if retries:
                     extra["retries"] = retries
+                if detach:
+                    extra["detach"] = True
                 result = await _run_source_chain(
                     masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
                     system_instruction=masked_system, mode=mode, save_images=save_images,
@@ -6598,7 +6657,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None,
                               image_options: dict | None = None, strict_model: bool = False,
-                              lock_wait: float = 0.0, signals: dict | None = None) -> dict:
+                              lock_wait: float = 0.0, signals: dict | None = None,
+                              detach: bool = False) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -6811,7 +6871,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             image_timed_out = False
             if mode == "deep-research":
                 reply, reply_err, final_state = await _wait_deep_research_reply(
-                    cdp, baseline_responses, wait)
+                    cdp, baseline_responses, wait, **({"detach": True} if detach else {}))
             elif save_images is not None:
                 reply, image_metas, reply_err, final_state = await _wait_image_reply(
                     cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")))
@@ -6822,9 +6882,14 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     signals["stop_button_seen"] = bool(sent_state.get("stop_visible"))
                 reply, reply_err, final_state = await _wait_reply(
                     cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")),
-                    signals=signals)
+                    signals=signals, **({"detach": True} if detach else {}))
                 if signals is not None:
                     signals["end_marker_seen"] = bool(final_state.get("reply_finished"))
+            if reply_err == "detached":  # --detach: the answer is read later, with fetch
+                model_meta.update(_answered_model(final_state, info.get("label")))
+                return {"ok": True, "sent": True, "complete": False, "status": "in_progress", "detached": True,
+                        "source": "web", "mode": mode, "conversation_url": final_state.get("url"),
+                        **model_meta, "requested_model": model, **temp_meta}
             if not reply_err and not image_metas and final_state.get("reply_stopped"):
                 reply_err = "reply_stopped"
             if not reply_err:
@@ -6933,6 +6998,9 @@ def _conversation_url_source(url: str) -> str | None:
     return None
 
 
+PANEL_WAIT_S = 10.0  # for the report panel fetch has just opened
+
+
 def _fetch_reply_text(state: dict, source: str, baseline_responses: int = 0) -> str:
     if not isinstance(state, dict):
         return ""
@@ -7003,7 +7071,21 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                         "profile": alias, "source": source, "conversation_url": url}
             deadline = time.monotonic() + max(0.0, float(wait or 0))
             last_reply, quiet = None, 0
+            opened, opened_at = "", 0.0
             while True:
+                if source == "web" and not opened and not state.get("deep_research_panel"):
+                    opened = await _try_js(cdp, DEEP_RESEARCH_OPEN_PANEL_JS) or ""
+                    if opened:  # the report takes a moment to appear; read the page again first
+                        opened_at, last_reply, quiet = time.monotonic(), None, 0
+                        await asyncio.sleep(POLL_S)
+                        state = await _read_state(cdp, state_js) or state
+                        continue
+                report = bool(source == "web" and state.get("deep_research_report"))
+                # The short chat text under a research card is not the report, and a panel just opened still
+                # fills: give it time, until the report has stayed the same for one poll.
+                unread_report = opened == "research" and not report
+                # The short chat text under a research card is not the report, and a panel just opened
+                # still fills: hold the result until the report has stayed the same for one poll.
                 conv_url = state.get("url") or url
                 reply = _fetch_reply_text(state, source)
                 shown, reply_format = _web_reply(state, reply) if source == "web" else (reply, "markdown")
@@ -7019,8 +7101,11 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                 quiet = quiet + 1 if reply and not stop and reply == last_reply else 0
                 last_reply = reply
                 stopped = bool(state.get("reply_stopped"))
-                finished = bool(state.get("reply_finished") or source == "web" and state.get("deep_research_report"))
-                if reply and not stop and (stopped or finished or quiet >= QUIET_POLLS_UNMARKED):
+                finished = bool(state.get("reply_finished") or report) and not unread_report
+                holding = bool(opened and time.monotonic() - opened_at < PANEL_WAIT_S and not (report and quiet))
+                gave_up = unread_report and quiet >= 1  # the panel had its time; no report came
+                if reply and not stop and not holding and (
+                        stopped or finished or gave_up or quiet >= QUIET_POLLS_UNMARKED):
                     return {"ok": True, "source": source, "profile": alias,
                             "used_profile": alias,
                             "conversation_url": conv_url, "url": conv_url,
@@ -7029,8 +7114,9 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "complete": finished and not stopped,
                             "in_progress": False, "timed_out": False,
                             "reply": shown, "reply_format": reply_format, "stop_visible": False,
-                            "selected_model": model}
-                if time.monotonic() >= deadline:
+                            "selected_model": model,
+                            **({"warnings": ["research_panel_not_read"]} if unread_report else {})}
+                if time.monotonic() >= deadline and not holding:
                     return {"ok": True, "source": source, "profile": alias,
                             "used_profile": alias,
                             "conversation_url": conv_url, "url": conv_url,
@@ -7391,6 +7477,7 @@ DOCTOR_UNCHECKED = {
     "NEW_CHAT_JS": "only used when a tab is not an empty chat; the button may be inactive on one",
     "DEEP_RESEARCH_SELECT_JS": "clicking would change the mode; web.tools_menu matches by the same pattern",
     "DEEP_RESEARCH_START_JS": "only there after a prompt was sent",
+    "DEEP_RESEARCH_OPEN_PANEL_JS": "needs a finished research conversation",
     "DEEP_RESEARCH_STARTED_JS": "only there after a prompt was sent",
     "KEEP_BLOBS_JS": "only matters for generated images",
 }
@@ -7887,6 +7974,10 @@ def _image_options(args) -> dict:
     return {"image_options": given} if given else {}
 
 
+class _DefaultSource(str):
+    """--source was not given, which is not the same as asking for that source."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gemini-web-bridge",
@@ -8000,8 +8091,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="upload a UTF-8 text or code file with the prompt; repeat for more files "
                           f"(up to {MAX_ATTACHMENTS}, {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB each; "
                           "secrets are masked in the uploaded copy)")
-    rev.add_argument("--source", choices=("aistudio", "web", "both", "auto", "api"), default="aistudio",
-                     help="backend to use (default: aistudio). api: the official Gemini API with "
+    rev.add_argument("--source", choices=("aistudio", "web", "both", "auto", "api"), default=_DefaultSource("aistudio"),
+                     help="backend to use (default: aistudio; web with --detach). api: the official Gemini API with "
                           f"{gemini_api.API_KEY_ENV}, no browser. auto: aistudio at the Low thinking level, "
                           "which answers in about a minute, then web; aistudio and both use the level in "
                           "--model, and High takes 3 to 8 minutes")
@@ -8037,6 +8128,10 @@ def build_parser() -> argparse.ArgumentParser:
     rev.add_argument("--save-images", dest="save_images", default=None, metavar="DIR",
                      help="download generated images from the web reply into DIR "
                           "(forces --source web and skips cached reply reuse for this call)")
+    rev.add_argument("--detach", action="store_true", default=False,
+                     help="return as soon as the prompt is sent and the chat has an address (status "
+                          "in_progress); read the answer later with fetch. Gemini web only; a standard "
+                          "review also needs --no-temp-chat")
     add_image_options(rev)
     add_strict_model(rev)
     add_temp_chat(rev)
@@ -8213,6 +8308,8 @@ def main(argv: list[str] | None = None) -> None:
             prompt = resolve_prompt(args.prompt, args.prompt_file)
             system_instruction = resolve_system_instruction(
                 args.system_instruction, args.system_file)
+            if args.detach and isinstance(args.source, _DefaultSource):
+                args.source = "web"  # only the web can be left; a source that was named is not changed
             wait = args.wait
             if (isinstance(wait, _DefaultWait) and args.source in ("aistudio", "both")
                     and not getattr(args, "save_images", None)):  # images always come from web
@@ -8235,6 +8332,8 @@ def main(argv: list[str] | None = None) -> None:
                 review_kwargs["dedupe_window"] = float(args.dedupe_window)
             if getattr(args, "force", False):
                 review_kwargs["force"] = True
+            if getattr(args, "detach", False):
+                review_kwargs["detach"] = True
             if getattr(args, "save_images", None):
                 review_kwargs["save_images"] = args.save_images
             review_kwargs.update(_image_options(args))
