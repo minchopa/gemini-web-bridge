@@ -31,8 +31,9 @@ class Tools:
 
     @staticmethod
     def _outside(path: str) -> dict:
-        return {"ok": False, "error": "path_outside_root",
-                "detail": f"only paths inside the server's --root folder can be read: {path[:200]}"}
+        return bridge._finalize_result({
+            "ok": False, "error": "path_outside_root",
+            "detail": f"only paths inside the server's --root folder can be read: {path[:200]}"})
 
     async def review_diff(self, repo: str = ".", base: str | None = None, staged: bool = False,
                           commit: str | None = None, instructions: str | None = None,
@@ -70,8 +71,9 @@ class Tools:
             given = Path(os.path.normpath(self.root / name))
             inside = [path.relative_to(self.root).as_posix() for path in (given, full) if path.is_relative_to(self.root)]
             if any(bridge.git_diff.is_sensitive_path(path, bridge.SENSITIVE_ATTACHMENT_NAMES) for path in inside):
-                return {"ok": False, "error": "attachment_sensitive_name",
-                        "detail": f"this looks like a credential file and is never sent: {name[:200]}"}
+                return bridge._finalize_result({
+                    "ok": False, "error": "attachment_sensitive_name",
+                    "detail": f"this looks like a credential file and is never sent: {name[:200]}"})
             paths.append(self.root / name)
         wait = {"api": bridge.gemini_api.API_WAIT, "aistudio": bridge.AI_STUDIO_WAIT}.get(
             self.source, bridge.DEFAULT_WAIT)

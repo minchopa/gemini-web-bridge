@@ -132,9 +132,38 @@ async def _no_sleep(*_args, **_kwargs):
 _OrigTestCase = unittest.TestCase
 
 
+_JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "integer": int,
+               "null": type(None)}
+
+
+def schema_errors(value, schema, path="result"):
+    """What of value does not fit, for the few keywords RESULT_SCHEMA uses (no jsonschema dependency)."""
+    if "type" in schema:
+        wanted = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(isinstance(value, _JSON_TYPES[name]) and not (name == "integer" and isinstance(value, bool))
+                   for name in wanted):
+            return [f"{path}: {value!r} is not {wanted}"]
+    errors = []
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: {value!r} is not {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: {value!r} is not one of {schema['enum']}")
+    if "minimum" in schema and isinstance(value, int) and value < schema["minimum"]:
+        errors.append(f"{path}: {value!r} is too small")
+    errors += [f"{path}: {name} is missing" for name in schema.get("required", ()) if name not in value]
+    for name, sub in schema.get("properties", {}).items():
+        if isinstance(value, dict) and name in value:
+            errors += schema_errors(value[name], sub, f"{path}.{name}")
+    if "items" in schema and isinstance(value, list):
+        for i, item in enumerate(value):
+            errors += schema_errors(item, schema["items"], f"{path}[{i}]")
+    return errors
+
+
 class BridgeTestCase(_OrigTestCase):
     def setUp(self):
         super().setUp()
+        self._check_every_result()
         self._orig_bridge = g.BRIDGE
         self._test_bridge = Path(tempfile.mkdtemp(prefix="gemini-bridge-test-"))
         g.BRIDGE = self._test_bridge
@@ -144,6 +173,24 @@ class BridgeTestCase(_OrigTestCase):
         env = mock.patch.dict(os.environ, {g.MEMORY_MAX_ENV: "0"})
         env.start()
         self.addCleanup(env.stop)
+
+    def _check_every_result(self):
+        """Every result any test produces must follow the published schema."""
+        finalize, broken = g._finalize_result, []
+
+        def checked(result):
+            done = finalize(result)
+            if isinstance(done, dict):
+                parts = [done.get("aistudio"), done.get("web")] if done.get("source") == "both" else []
+                for part in (done, *filter(None, parts)):
+                    broken.extend(schema_errors(part, g.RESULT_SCHEMA))
+                json.dumps(done, ensure_ascii=False).encode("utf-8")
+            return done
+
+        patcher = mock.patch.object(g, "_finalize_result", checked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: self.assertEqual(broken, []))  # runs after the test, patch still on
 
     def tearDown(self):
         g.LOGIN_OPEN_STARTUP_CHECK_SECONDS = self._orig_startup_check
@@ -592,6 +639,82 @@ class TestLockQueueAndRetries(BridgeTestCase):
         for bad in ("-1", "nan", "inf"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 parser.parse_args(["review", "x", "--lock-wait", bad])
+
+
+class TestResultSchema(BridgeTestCase):
+    def test_the_published_file_is_the_schema_in_the_code(self):
+        published = Path(g.__file__).parent / "docs" / "result.schema.json"
+        self.assertEqual(json.loads(published.read_text(encoding="utf-8")), g.RESULT_SCHEMA)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            g.main(["schema"])
+        self.assertEqual(json.loads(out.getvalue()), g.RESULT_SCHEMA)
+
+    def test_every_error_code_gives_a_valid_result(self):
+        for code in sorted(g.ERROR_CODES):
+            with self.subTest(code=code):
+                g._finalize_result({"ok": False, "error": code})
+
+    def test_what_to_do_next(self):
+        url = "https://gemini.google.com/app/abc"
+        table = [
+            ({"error": "logged_out"}, (False, None, "login_required")),
+            ({"error": "no_profile"}, (False, None, "login_required")),
+            ({"error": "busy"}, (True, 30, "wait_and_retry")),
+            ({"error": "page_not_ready"}, (True, 5, "wait_and_retry")),
+            ({"error": "api_rate_limited"}, (True, 60, "wait_and_retry")),
+            # The site refused it, so sending again is safe although it was sent.
+            ({"error": "aistudio_rate_limited", "sent": True}, (True, 60, "wait_and_retry")),
+            ({"error": "invalid_prompt"}, (False, None, "fix_input")),
+            ({"error": "attachment_too_large"}, (False, None, "fix_input")),
+            ({"error": "attachment_upload_timeout"}, (True, 5, "wait_and_retry")),
+            ({"error": "model_unavailable"}, (False, None, "fix_input")),
+            ({"error": "timeout", "sent": True, "conversation_url": url}, (False, None, "fetch_conversation")),
+            ({"error": "timeout", "sent": True}, (False, None, "use_force")),
+            ({"error": "page_crashed", "send_unclear": True}, (False, None, "use_force")),
+            ({"error": "interrupted", "send_unclear": True}, (False, None, "use_force")),
+            ({"error": "interrupted"}, (True, 5, "wait_and_retry")),
+            ({"error": "dedupe_cache_unverified", "sent": False}, (False, None, "use_force")),
+            ({"error": "no_images_found", "sent": True}, (False, None, "none")),
+            ({"error": "bridge_failed"}, (False, None, "none")),
+            ({"ok": True, "complete": False, "conversation_url": url}, (False, None, "fetch_conversation")),
+            ({"ok": True, "complete": True, "conversation_url": url}, (False, None, "none")),
+        ]
+        for given, expected in table:
+            with self.subTest(given=given):
+                result = g._finalize_result({"ok": False, **given})
+                self.assertEqual((result["retryable"], result["retry_after_s"], result["next_action"]), expected)
+
+    def test_keys_are_added_and_none_removed(self):
+        before = {"ok": False, "error": "input_missing", "url": "u", "timings": {"browser": 1.0, "setup": 2.0,
+                  "total": 3.0}, "record_warnings": ["audit_log_failed"], "warnings": ["stop_signal_stuck"]}
+        result = g._finalize_result(dict(before))
+        self.assertEqual({key: result[key] for key in ("url", "record_warnings")},
+                         {key: before[key] for key in ("url", "record_warnings")})
+        self.assertEqual((result["stage"], result["sent"], result["complete"], result["source"]),
+                         ("setup", False, False, None))
+        self.assertEqual(result["warnings"], ["stop_signal_stuck", "audit_log_failed"])
+        self.assertEqual(g._finalize_result(result), result)  # a second pass changes nothing
+
+    def test_both_sources_and_the_api(self):
+        result = g._finalize_result({"ok": False, "source": "both",
+                                     "aistudio": {"ok": True, "sent": True, "complete": True},
+                                     "web": {"ok": False, "error": "timeout", "sent": True}})
+        self.assertEqual((result["sent"], result["complete"], result["next_action"]), (True, False, "use_force"))
+        self.assertEqual((result["aistudio"]["source"], result["web"]["next_action"]), ("aistudio", "use_force"))
+        api = g._finalize_result({"ok": True, "source": "api", "complete": True})
+        self.assertEqual((api["sent"], api["used_source"]), (True, "api"))
+
+    def test_a_failed_review_names_its_source_and_stage(self):
+        _tmp, profile = make_profile()
+        lock = g._try_lock(profile)
+        try:
+            result = asyncio.run(g.run_review("x", source="web", profile_dir=profile))
+        finally:
+            lock.close()
+        self.assertEqual((result["error"], result["source"], result["sent"], result["next_action"]),
+                         ("busy", "web", False, "wait_and_retry"))
+        self.assertEqual(result["stage"], "browser")
 
 
 class TestLoginAndLaunch(BridgeTestCase):
@@ -3346,7 +3469,7 @@ class TestImageTool(BridgeTestCase):
 
     def assertNotSent(self, result, cdp):
         self.assertFalse(result["ok"], result)
-        self.assertNotIn("sent", result)
+        self.assertFalse(result["sent"])
         self.assertNotIn(g.CLICK_SEND_JS, cdp.js_exprs)
 
     def test_time_out_saves_what_is_on_screen_and_says_so(self):
@@ -3381,7 +3504,7 @@ class TestImageTool(BridgeTestCase):
         self.assertEqual(mode.clicks, 1)
         order = cdp.js_exprs
         self.assertLess(order.index(g.IMAGE_TOOL_CLICK_JS), order.index(g.CLICK_SEND_JS))
-        self.assertEqual(result["error"] if "error" in result else result["image_error"], "no_images_found")
+        self.assertEqual(result["error"] or result["image_error"], "no_images_found")
 
     def test_a_still_image_is_not_a_gif(self):
         shown = {"index": 0, "source_kind": "blob", "loaded": True, "width": 640, "height": 360, "mime": ""}
@@ -6247,7 +6370,7 @@ class TestSendOnce(BridgeTestCase):
                 return True
             with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_enter_prompt", enter):
                 result, cdp = flow.run_flow(flow.success_states(), replies=replies)[:2]
-            self.assertEqual((result["error"], result.get("sent")), ("input_mismatch", None))
+            self.assertEqual((result["error"], result["sent"]), ("input_mismatch", False))
             self.assertNotIn(script, cdp.js_exprs)
             self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
 
@@ -6291,7 +6414,7 @@ class TestSendOnce(BridgeTestCase):
                 return False
             with self.subTest(flow=type(flow).__name__), mock.patch.object(g, "_enter_prompt", enter):
                 result, cdp = flow.run_flow(flow.success_states(), replies={**replies, script: disabled_then_changed})[:2]
-            self.assertEqual((result["error"], result.get("sent")), ("input_mismatch", None))
+            self.assertEqual((result["error"], result["sent"]), ("input_mismatch", False))
             self.assertEqual(cdp.js_exprs.count(script), 1)
             self.assertFalse([c for c in cdp.calls if c[1].get("key") == "Enter"])
 

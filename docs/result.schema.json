@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gemini-web-bridge result, version 1",
+  "description": "What review, image, review-diff, fetch, status, doctor and the MCP tools return. These keys are always there; other keys may be added and depend on the command.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "error code, null on success"
+    },
+    "detail": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "the backend asked for"
+    },
+    "used_source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "the backend that answered or failed"
+    },
+    "mode": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "profile": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sent": {
+      "type": "boolean",
+      "description": "the prompt reached Gemini"
+    },
+    "send_unclear": {
+      "type": "boolean",
+      "description": "it may have; do not send it again"
+    },
+    "complete": {
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "description": "the end of the answer was seen"
+    },
+    "deduped": {
+      "type": "boolean"
+    },
+    "timings": {
+      "type": "object"
+    },
+    "stage": {
+      "enum": [
+        null,
+        "browser",
+        "page",
+        "setup",
+        "input",
+        "send",
+        "reply",
+        "close"
+      ],
+      "description": "the stage a failed call ended in"
+    },
+    "retryable": {
+      "type": "boolean",
+      "description": "the same call may simply be made again"
+    },
+    "retry_after_s": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "next_action": {
+      "enum": [
+        "none",
+        "login_required",
+        "wait_and_retry",
+        "fetch_conversation",
+        "use_force",
+        "fix_input"
+      ]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "answered_model": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model_changed": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "model_fallback_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "ok",
+    "error",
+    "detail",
+    "source",
+    "used_source",
+    "mode",
+    "profile",
+    "sent",
+    "send_unclear",
+    "complete",
+    "deduped",
+    "timings",
+    "stage",
+    "retryable",
+    "retry_after_s",
+    "next_action",
+    "warnings",
+    "answered_model",
+    "model_changed",
+    "model_fallback_reason"
+  ]
+}

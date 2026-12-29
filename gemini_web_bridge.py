@@ -1200,8 +1200,8 @@ def _exception_detail(exc: BaseException, limit: int = 300) -> str:
     return _private_text(str(exc))[:limit]  # cut afterwards, so no half of a secret stays
 
 
-def _finalize_result(result):
-    """The last step of every result, before it is printed or returned to an MCP client."""
+def _sanitize_result(result):
+    """Make any result safe to print: no half characters, no home folder or secrets in error texts."""
     if not isinstance(result, dict):
         return result
     result = _scrub(result)
@@ -1212,6 +1212,91 @@ def _finalize_result(result):
             part["detail"] = _private_text(part["detail"])
         if isinstance(part.get("image_errors"), list):
             part["image_errors"] = [_private_text(str(item)) for item in part["image_errors"]]
+    return result
+
+
+SCHEMA_VERSION = 1
+# Failures that say "sign in by hand", "the same call may work shortly" and "change the call first".
+_LOGIN_ERRORS = frozenset({"logged_out", "no_profile", "attachment_consent_required"})
+_RATE_ERRORS = frozenset({"aistudio_rate_limited", "api_rate_limited"})
+_TRANSIENT_ERRORS = frozenset({
+    "aistudio_model_error", "api_unreachable", "attachment_upload_timeout", "browser_crashed",
+    "browser_start_failed", "empty_reply", "input_missing", "interrupted", "new_chat_failed", "page_crashed",
+    "page_not_ready", "temporary_chat_lost"})
+_FIX_INPUT_ERRORS = frozenset({
+    "api_auth_failed", "api_blocked", "api_key_missing", "api_model_not_found", "api_payment_required",
+    "browser_memory_limit", "diff_too_large", "git_failed", "image_option_unavailable", "model_unavailable",
+    "no_display", "paid_api_key_selected", "path_outside_root", "private_key_found", "temporary_chat_exit_failed",
+    "temporary_chat_unavailable", "too_many_attachments"})
+BUSY_RETRY_S, RATE_RETRY_S, TRANSIENT_RETRY_S = 30, 60, 5
+
+
+def _retry_advice(result: dict) -> tuple[bool, int | None, str]:
+    """(may the same call be made again, after how many seconds, what to do next)."""
+    url = result.get("conversation_url")
+    if result.get("ok"):
+        return False, None, "fetch_conversation" if result.get("complete") is False and url else "none"
+    error = result.get("error")
+    error = error if isinstance(error, str) else ""
+    if error in ("no_images_found", "image_save_failed"):  # asking again makes new images
+        return False, None, "fetch_conversation" if url else "none"
+    if error == "dedupe_cache_unverified" or _unanswered_reason(result):
+        return False, None, "fetch_conversation" if url else "use_force"
+    if error in _LOGIN_ERRORS:
+        return False, None, "login_required"
+    if error in _RATE_ERRORS:
+        return True, RATE_RETRY_S, "wait_and_retry"
+    if error == "busy":
+        return True, BUSY_RETRY_S, "wait_and_retry"
+    if error in _TRANSIENT_ERRORS:
+        return True, TRANSIENT_RETRY_S, "wait_and_retry"
+    if error in _FIX_INPUT_ERRORS or error.startswith(("invalid_", "attachment_")):
+        return False, None, "fix_input"
+    return False, None, "none"
+
+
+def _apply_schema(result: dict) -> None:
+    """Result schema v1: the same keys whatever happened. Keys are only added; see RESULT_SCHEMA."""
+    ok = bool(result.get("ok"))
+    parts = [part for part in (result.get("aistudio"), result.get("web")) if isinstance(part, dict)]
+    result["schema_version"] = SCHEMA_VERSION
+    result["ok"] = ok
+    for key in ("error", "detail", "source", "mode", "answered_model", "model_fallback_reason"):
+        result[key] = result.get(key) or None
+    result["used_source"] = result.get("used_source") or (
+        result["source"] if result["source"] in ("web", "aistudio", "api") else None)
+    result["profile"] = result.get("profile") or result.get("used_profile") or None
+    result["sent"] = bool(result.get("sent") or any(part.get("sent") for part in parts)
+                          or ok and result["used_source"] == "api" and not result.get("deduped"))
+    result["send_unclear"] = bool(result.get("send_unclear") or any(part.get("send_unclear") for part in parts))
+    complete = result.get("complete")
+    if complete is None and parts and all(part.get("complete") is not None for part in parts):
+        complete = all(part["complete"] for part in parts)
+    # None: the call has no answer to be complete or not (status, doctor).
+    result["complete"] = bool(complete) if complete is not None else None if ok else False
+    result["deduped"] = bool(result.get("deduped"))
+    result["timings"] = result.get("timings") or {}
+    stages = [name for name in result["timings"] if name != "total"]
+    result["stage"] = None if ok or not stages else stages[-1]
+    result["model_changed"] = result.get("model_changed")
+    warnings = [code for part in (result, *parts)
+                for name in ("warnings", "record_warnings") for code in part.get(name) or []]
+    result["warnings"] = list(dict.fromkeys(warnings))
+    result["retryable"], result["retry_after_s"], result["next_action"] = _retry_advice(result)
+
+
+def _finalize_result(result):
+    """The last step of every review, fetch, status and doctor result, before it is printed or returned
+    to an MCP client."""
+    result = _sanitize_result(result)
+    if not isinstance(result, dict):
+        return result
+    if result.get("source") == "both":
+        for name in ("aistudio", "web"):
+            if isinstance(result.get(name), dict):
+                result[name].setdefault("source", name)
+                _apply_schema(result[name])
+    _apply_schema(result)
     return result
 
 
@@ -6125,6 +6210,43 @@ BROWSER_WATCH_S = 1.0
 
 STAGES = ("browser", "page", "setup", "input", "send", "reply", "close")
 
+_TEXT = {"type": ["string", "null"]}
+_FLAG = {"type": "boolean"}
+RESULT_SCHEMA = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "gemini-web-bridge result, version 1",
+    "description": "What review, image, review-diff, fetch, status, doctor and the MCP tools return. These keys "
+                   "are always there; other keys may be added and depend on the command.",
+    "type": "object",
+    "properties": {
+        "schema_version": {"const": SCHEMA_VERSION},
+        "ok": _FLAG,
+        "error": {**_TEXT, "description": "error code, null on success"},
+        "detail": _TEXT,
+        "source": {**_TEXT, "description": "the backend asked for"},
+        "used_source": {**_TEXT, "description": "the backend that answered or failed"},
+        "mode": _TEXT,
+        "profile": _TEXT,
+        "sent": {**_FLAG, "description": "the prompt reached Gemini"},
+        "send_unclear": {**_FLAG, "description": "it may have; do not send it again"},
+        "complete": {"type": ["boolean", "null"], "description": "the end of the answer was seen"},
+        "deduped": _FLAG,
+        "timings": {"type": "object"},
+        "stage": {"enum": [None, *STAGES], "description": "the stage a failed call ended in"},
+        "retryable": {**_FLAG, "description": "the same call may simply be made again"},
+        "retry_after_s": {"type": ["integer", "null"], "minimum": 0},
+        "next_action": {"enum": ["none", "login_required", "wait_and_retry", "fetch_conversation", "use_force",
+                                 "fix_input"]},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "answered_model": _TEXT,
+        "model_changed": {"type": ["boolean", "null"]},
+        "model_fallback_reason": _TEXT,
+    },
+}
+RESULT_SCHEMA["required"] = list(RESULT_SCHEMA["properties"])
+# The commands whose output follows it; the others only report on this computer.
+RESULT_COMMANDS = ("review", "image", "review-diff", "fetch", "status", "doctor")
+
 
 def _stage_done(progress: dict | None, stage: str) -> None:
     if progress is not None:
@@ -6211,6 +6333,7 @@ async def _run_single_review(prompt: str, source: str = "web", **kwargs) -> dict
     elif progress.get("send_unclear") and not result.get("ok"):
         result["send_unclear"] = True
     result = _scrub(result)  # before the reply is cached and counted
+    result.setdefault("source", source)
     waited = progress.get("lock_waited_s", 0.0)
     result["timings"] = _stage_timings(progress, started + waited)  # stages begin after the queue
     if waited:
@@ -7251,6 +7374,7 @@ def build_parser() -> argparse.ArgumentParser:
     rd.add_argument("--force", action="store_true", help="send again even if the same review just ran")
     add_lock_wait(rd)
     add_no_sandbox(rd)
+    sub.add_parser("schema", help="print the JSON Schema of review, fetch, status and doctor results")
     mcp_p = sub.add_parser("mcp", help="run as an MCP server on stdio (needs the mcp extra)")
     mcp_p.add_argument("--source", choices=[s for s in SOURCES if s != "both"], default=None,
                        help=f"backend for every tool call (default: ${SOURCE_ENV} or {DEFAULT_DIFF_SOURCE})")
@@ -7341,6 +7465,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     _stop_signal = None
     args = build_parser().parse_args(argv)
+    if args.action == "schema":
+        print(json.dumps(RESULT_SCHEMA, ensure_ascii=False, indent=2))
+        return
     if args.action == "mcp":
         try:
             import gemini_web_bridge_mcp
@@ -7460,7 +7587,7 @@ def main(argv: list[str] | None = None) -> None:
         result = {"ok": False, "error": "invalid_prompt", "detail": str(exc)[:300]}
     except Exception as exc:
         result = {"ok": False, "error": "bridge_failed", "detail": _exception_detail(exc)}
-    result = _finalize_result(result)
+    result = (_finalize_result if args.action in RESULT_COMMANDS else _sanitize_result)(result)
     if args.action == "review-diff" and not args.as_json:
         body, notes = _diff_text_output(result)
         if notes:
