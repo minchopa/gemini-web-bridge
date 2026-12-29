@@ -3245,7 +3245,7 @@ class TestImageTool(BridgeTestCase):
     def test_time_out_saves_what_is_on_screen_and_says_so(self):
         image = {"index": 0, "source_kind": "blob", "loaded": True, "width": 1024, "height": 1024}
 
-        async def slow(cdp, baseline, wait, poll_s=None):
+        async def slow(cdp, baseline, wait, **_kwargs):
             return "", [image], "timeout", {"url": g.GEMINI_APP_URL, "stop_visible": True}
 
         png = {"ok": True, "b64": TestImageWaitAndSave.PNG, "method": "kept"}
@@ -5748,7 +5748,7 @@ const build = (n, parent) => {
       for (let e = el; e; e = e.parent) if (e.getAttribute('hidden') !== null) size = 0;
       return {width: size, height: size}; },
     closest: sel => { for (let e = el; e; e = e.parent)
-      if (sel.split(', ').includes(e.tagName.toLowerCase())) return e; return null; }};
+      if (matches(e, sel)) return e; return null; }};
   el.childNodes = n[2].map(c => build(c, el));
   Object.defineProperty(el, 'textContent', {get: () => el.childNodes.map(c => c.textContent).join('')});
   Object.defineProperty(el, 'innerText', {get: () => el.textContent});
@@ -5757,6 +5757,7 @@ const build = (n, parent) => {
   return el;
 };
 const matches = (el, sel) => {
+  if (sel.includes(', ')) return sel.split(', ').some(one => matches(el, one));
   if (sel[0] === '.') return el.classList.contains(sel.slice(1));
   const [, tag, attr, value] = /^([\w-]*)(?:\[([\w-]+)="(.*)"\])?$/.exec(sel);
   return (!tag || el.tagName === tag.toUpperCase()) && (!attr || el.getAttribute(attr) === value);
@@ -5813,6 +5814,10 @@ class TestPageScripts(BridgeTestCase):
             with self.subTest(other=other):
                 self.assertIs(self.node(other, g.IMAGE_MODE_STATE_JS)["active"], False)
         self.assertEqual(self.node(ko, f'[{g.image_option_open_js("resolution")}, globalThis.clicked ?? []]'), [False, []])
+        elsewhere = '<div><button aria-label="이미지 전체 선택 해제"></button></div><input-area-v2></input-area-v2>'
+        self.assertIs(self.node(elsewhere, g.IMAGE_MODE_STATE_JS)["active"], False)
+        inside = '<input-area-v2><button aria-label="이미지 선택 해제"></button></input-area-v2>'
+        self.assertIs(self.node(inside, g.IMAGE_MODE_STATE_JS)["active"], True)
         self.assertIs(self.node(ko, g.image_option_open_js("aspect_ratio")), True)
 
     def test_an_image_is_read_from_the_kept_blob(self):
@@ -5923,7 +5928,14 @@ class TestPageScripts(BridgeTestCase):
                  ("<model-response><button>Stop research</button></model-response>", True),
                  ("<ms-items-scrollbar><div><button aria-label='코드를 봐 주세요.\n# stop...'></button></div>"
                   "</ms-items-scrollbar>", False),
-                 ("<div><button aria-label='임시 채팅 사용 중지'></button></div>", False)]
+                 ("<div><button aria-label='임시 채팅 사용 중지'></button></div>", False),
+                 ("<user-query><button aria-label='stop_words.txt'></button></user-query>", False),
+                 ("<uploader-file-preview><button aria-label='중지.md'></button></uploader-file-preview>", False),
+                 ("<model-response><message-content><button>Stop the server</button></message-content>"
+                  "</model-response>", False),
+                 ("<div><button>how to stop a runaway process without killing the parent</button></div>", False),
+                 ("<div class='text-input-field'><button aria-label='Stop generating this response and keep what was "
+                  "written'></button></div>", True)]
         for html, expected in cases:
             with self.subTest(html=html):
                 self.assertIs(self.node(html, "__stopVisible()"), expected)
@@ -6215,6 +6227,28 @@ class TestReplyCompletion(BridgeTestCase):
         text, error, last, _ = self.wait(part)
         self.assertEqual((text, error), (None, "timeout"))
         self.assertTrue(g._partial_reply(last, 0)["still_generating"])
+
+    def test_a_long_answer_that_never_showed_a_stop_button_is_flagged(self):
+        states = [self.page("부분")] * 5 + [self.page("부분과 끝", done=True)]
+        text, error, last, _ = self.wait(states)
+        self.assertEqual(error, None)
+        self.assertNotIn("stop_signal_seen", last)  # settled within STOP_SIGNAL_MIN_S: nothing to say
+        _, error, last, _ = self.wait([*[self.page("")] * 25, self.page("답", done=True)])
+        self.assertEqual((error, last.get("stop_signal_seen")), (None, False))
+        result = {"complete": True}
+        g._apply_stop_signals(result, last)
+        self.assertEqual(result, {"complete": False, "stop_signal_seen": False,
+                                  "warnings": ["stop_signal_not_seen"]})
+        _, _, last, _ = self.wait([self.page("", stop=True), *[self.page("")] * 25, self.page("답", done=True)])
+        self.assertNotIn("stop_signal_seen", last)
+
+    def test_a_stop_button_that_never_leaves_does_not_cost_the_answer(self):
+        states = [self.page("답", stop=True, done=True)]
+        text, error, last, took = self.wait(states, wait=300.0)
+        self.assertEqual((text, error, took), ("답", None, float(g.STUCK_STOP_POLLS)))
+        result = {"complete": True}
+        g._apply_stop_signals(result, last)
+        self.assertEqual((result["complete"], result["warnings"]), (False, ["stop_signal_stuck"]))
 
     def test_an_error_box_ends_the_wait(self):
         box = {**self.page(), "reply_error": "You've reached your rate limit."}

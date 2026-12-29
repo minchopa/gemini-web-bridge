@@ -1476,19 +1476,25 @@ const __collectModelOptions = () => {
   }
   return out;
 };
-// Only a button that stops generation counts. Buttons inside an AI Studio turn carry the model's own
-// words (a thought titled "Checking stop conditions"), and Gemini's temporary chat switch says "중지"
-// too. The scrollbar of a long AI Studio chat has a button named after the first words of the prompt:
-// "# stop..." there kept a finished answer "generating" until the timeout.
-// model-response is not excluded: Deep Research may keep its stop button there.
-const __notStopScope = 'ms-chat-turn, ms-items-scrollbar, ms-run-settings, bard-sidenav, nav';
+// Only a button that stops generation counts. Buttons inside a turn carry other people's words (a
+// thought titled "Checking stop conditions", an attached "stop_words.txt", a button in the answer), and
+// Gemini's temporary chat switch says "중지" too. The scrollbar of a long AI Studio chat has a button
+// named after the first words of the prompt: "# stop..." there kept a finished answer "generating"
+// until the timeout. model-response itself is not excluded: Deep Research may keep its button there.
+const __notStopScope = 'ms-chat-turn, ms-items-scrollbar, ms-run-settings, bard-sidenav, nav, '
+  + 'user-query, message-content, uploader-file-preview';
+// Where the prompt is typed: Gemini web's and AI Studio's own containers.
+const __promptAreas = 'input-area-v2, input-container, ms-prompt-box, ms-prompt-input-wrapper, .text-input-field';
 const __stopVisible = () => {
-  const re = /(stop|중지|멈춤|생성 중지|응답 중지|생각 중지)/i;
+  const re = /(stop|중지|멈춤)/i;
   for (const el of document.querySelectorAll('button')) {
     if (!__visible(el) || el.closest(__notStopScope)) continue;
-    const t = [el.getAttribute('aria-label') || '', el.getAttribute('mattooltip') || '', el.innerText || '']
-      .join(' ').trim();
-    if (t && re.test(t) && !/(임시|temporary)/i.test(t)) return true;
+    const labels = [el.getAttribute('aria-label'), el.getAttribute('mattooltip'), el.innerText]
+      .map(t => (t || '').trim()).filter(Boolean);
+    if (labels.some(t => /(임시|temporary)/i.test(t))) continue;
+    // Away from the prompt a long label is a title or a sentence, not a control.
+    const atPrompt = !!el.closest(__promptAreas);
+    if (labels.some(t => re.test(t) && (atPrompt || t.length <= 40))) return true;
   }
   return false;
 };
@@ -2142,7 +2148,11 @@ _IMAGE_CHIP_JS = r"""
 # The tool is on when the prompt box shows its chip, a button named "Deselect Images".
 IMAGE_MODE_STATE_JS = "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + r"""
   const re = /^이미지.*선택\s*해제$|^deselect\s.*images?$/i;
-  const active = [...document.querySelectorAll('button')].some(el =>
+  // Only the chip at the prompt box counts, not a like-named button elsewhere on the page.
+  const areas = [...document.querySelectorAll(__promptAreas)];
+  const buttons = areas.length ? areas.flatMap(a => [...a.querySelectorAll('button')])
+    : [...document.querySelectorAll('button')];
+  const active = buttons.some(el =>
     __visible(el) && re.test((el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()));
   const options = {};
   for (const name of Object.keys(__labels)) {
@@ -4699,10 +4709,38 @@ QUIET_POLLS_UNMARKED = 20
 EMPTY_REPLY_S = 5.0
 
 
+# The stop button is the one sign that an answer is still being written, and a changed page can break
+# it either way. Never seen during an answer this long: it is probably not found any more.
+STOP_SIGNAL_MIN_S = 20.0
+# On screen next to the end-of-reply controls while the text does not change for this many polls:
+# something else is being taken for it.
+STUCK_STOP_POLLS = 90
+
+
+def _flag_missing_stop(state: dict, stop_seen: bool, started: float) -> dict:
+    if stop_seen or time.time() - started < STOP_SIGNAL_MIN_S:
+        return state
+    return {**state, "stop_signal_seen": False}
+
+
+def _apply_stop_signals(result: dict, state: dict) -> None:
+    """An answer whose end could not be told apart from a pause is not complete."""
+    if state.get("stop_signal_seen") is False:
+        result["stop_signal_seen"] = False
+        result["complete"] = False
+        _add_warning(result, "stop_signal_not_seen")
+    if state.get("stop_signal_stuck"):
+        result["complete"] = False
+        _add_warning(result, "stop_signal_stuck")
+
+
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
-                      state_js: str = STATE_JS):
+                      state_js: str = STATE_JS, stop_seen: bool = False):
     poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
-    deadline = time.time() + wait
+    started = time.time()
+    deadline = started + wait
+    stuck = 0
+    stuck_text: str | None = None
     prev_text: str | None = None
     stable = failed = 0
     ended_since: float | None = None
@@ -4719,6 +4757,12 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         count = int(last.get("response_count") or 0)
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
+        stop_seen = stop_seen or stop
+        marked_but_busy = bool(stop and text and last.get("reply_finished"))
+        stuck = (stuck + 1 if marked_but_busy and text == stuck_text else int(marked_but_busy))
+        stuck_text = text
+        if stuck >= STUCK_STOP_POLLS:
+            return text, None, {**last, "stop_signal_stuck": True}
         failed = failed + 1 if last.get("reply_error") and count > baseline_responses and not stop else 0
         if failed >= QUIET_POLLS_FINISHED:
             return None, "aistudio_model_error", last
@@ -4736,7 +4780,7 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
             if stable >= QUIET_POLLS_FINISHED and last.get("reply_stopped"):
                 return None, "reply_stopped", last
             if stable >= (QUIET_POLLS_FINISHED if last.get("reply_finished") else QUIET_POLLS_UNMARKED):
-                return text, None, last
+                return text, None, _flag_missing_stop(last, stop_seen, started)
         else:
             prev_text = None
             stable = 0
@@ -4891,11 +4935,12 @@ IMAGE_UNMARKED_POLLS = 10
 
 
 async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
-                            poll_s: float | None = None):
+                            poll_s: float | None = None, stop_seen: bool = False):
     """(text, images, error, state). With "timeout" the text and the loaded images that are on screen
     are still returned: the request cannot be sent again, so what there is must be saved."""
     poll_s = POLL_S if poll_s is None else poll_s
-    deadline = time.time() + wait
+    started = time.time()
+    deadline = started + wait
     prev_text: str | None = None
     text_stable = 0
     prev_sig = None
@@ -4927,6 +4972,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
             and int(im.get("height") or 0) >= IMAGE_MIN_DIMENSION
         ]
         stop = bool(last.get("stop_visible"))
+        stop_seen = stop_seen or stop
         finished = bool(last.get("reply_finished"))
         if loaded_images and not stop:
             sig = tuple((im.get("index"), im.get("width"), im.get("height"),
@@ -4938,7 +4984,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
                 image_stable = 1
             settled = finished and len(loaded_images) == len(raw_images)
             if image_stable >= (STABLE_POLLS if settled else IMAGE_UNMARKED_POLLS):
-                return text, loaded_images, None, last
+                return text, loaded_images, None, _flag_missing_stop(last, stop_seen, started)
         else:
             prev_sig = None
             image_stable = 0
@@ -4950,10 +4996,12 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
                 prev_text = text
                 text_stable = 1
             if text_stable >= (STABLE_POLLS if finished else QUIET_POLLS_UNMARKED):
-                return text, [], None, last
+                return text, [], None, _flag_missing_stop(last, stop_seen, started)
         else:
             prev_text = None
             text_stable = 0
+    if last.get("stop_visible") and last.get("reply_finished") and (text or loaded_images):
+        last = {**last, "stop_signal_stuck": True}
     return text, loaded_images, "timeout", last
 
 
@@ -5146,7 +5194,8 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     _stage_done(progress, "send")
 
     reply, reply_err, final_state = await _wait_reply(
-        cdp, baseline_responses, wait, state_js=AI_STUDIO_STATE_JS)
+        cdp, baseline_responses, wait, state_js=AI_STUDIO_STATE_JS,
+        stop_seen=bool(sent_state.get("stop_visible")))
     if not reply_err:
         _stage_done(progress, "reply")
     conv_url = final_state.get("url") or sent_state.get("url")
@@ -5170,7 +5219,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     if err_detail:
         return {**_aistudio_reply_error_payload(
             err_detail, conv_url, selected_model, model_fallback, thinking_level, model), **model_meta}
-    return {
+    result = {
         "ok": True, "sent": True, "complete": bool(final_state.get("reply_finished")),
         "source": "aistudio",
         "api_key_status": "no_api_key_selected",
@@ -5180,6 +5229,8 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         "requested_model": model,
         "system_instruction_applied": bool(system_applied),
     }
+    _apply_stop_signals(result, final_state)
+    return result
 
 
 # What may follow "quota exceeded" or "you've reached your limit" in a notice: nothing, the model or
@@ -6323,11 +6374,12 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     cdp, baseline_responses, wait)
             elif save_images is not None:
                 reply, image_metas, reply_err, final_state = await _wait_image_reply(
-                    cdp, baseline_responses, wait)
+                    cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")))
                 if reply_err == "timeout" and image_metas:  # save what is there
                     reply_err, image_timed_out = None, True
             else:
-                reply, reply_err, final_state = await _wait_reply(cdp, baseline_responses, wait)
+                reply, reply_err, final_state = await _wait_reply(
+                    cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")))
             if not reply_err and not image_metas and final_state.get("reply_stopped"):
                 reply_err = "reply_stopped"
             if not reply_err:
@@ -6364,6 +6416,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 "requested_model": model,
                 **temp_meta,
             }
+            _apply_stop_signals(result, final_state)
             if save_images is not None:
                 saved, errors = await _save_generated_images(cdp, save_images, image_metas)
                 result.update({
