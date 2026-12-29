@@ -6424,8 +6424,8 @@ def _install_chromium() -> str | None:
     """Download Chromium with Playwright. Returns an error message, or None when it worked."""
     if importlib.util.find_spec("playwright"):
         cmd = [sys.executable, "-m", "playwright"]
-    elif shutil.which("uvx"):
-        cmd = [shutil.which("uvx"), "playwright"]
+    elif uvx := git_diff.find_program("uvx"):  # setup runs in any folder: never take uvx.exe from there
+        cmd = [uvx, "playwright"]
     else:
         return "install uv (https://docs.astral.sh/uv/) or the playwright package, then run setup again"
     try:

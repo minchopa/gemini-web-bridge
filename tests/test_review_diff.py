@@ -784,6 +784,86 @@ class TestInstall(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
 
 
+class TestProgramLookup(RepoCase):
+    """git and uvx come from an absolute PATH folder, never from the folder the call runs in."""
+
+    def program(self, folder, name):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        return path
+
+    def exe(self, name):
+        return f"{name}.exe" if os.name == "nt" else name
+
+    def test_the_current_folder_is_not_searched(self):
+        trusted = self.program(self.tmp / "tools", self.exe("git"))
+        self.program(self.repo, self.exe("git"))
+        self.program(self.repo / "bin", self.exe("git"))
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.repo)
+        path = os.pathsep.join(["", ".", "bin", str(trusted.parent)])
+        self.assertEqual(gd.find_program("git", environ={"PATH": path}), str(trusted))
+        self.assertIsNone(gd.find_program("git", environ={"PATH": os.pathsep.join(["", ".", "bin"])}))
+
+    def test_folders_of_the_reviewed_repository_are_skipped(self):
+        self.program(self.repo / "bin", self.exe("git"))
+        trusted = self.program(self.tmp / "tools", self.exe("git"))
+        environ = {"PATH": os.pathsep.join([str(self.repo / "bin"), str(trusted.parent)])}
+        self.assertEqual(gd.find_program("git", exclude=self.repo, environ=environ), str(trusted))
+        (self.repo / "sub").mkdir()
+        self.assertEqual(gd._repository_root(self.repo / "sub"), self.repo)
+        if os.name != "nt":  # a link outside the repository that points into it
+            (self.tmp / "linked").mkdir()
+            (self.tmp / "linked" / "git").symlink_to(self.repo / "bin" / "git")
+            environ = {"PATH": str(self.tmp / "linked")}
+            self.assertIsNone(gd.find_program("git", exclude=self.repo, environ=environ))
+
+    def test_windows_takes_only_the_exe(self):
+        for name in ("git.cmd", "git.bat"):
+            self.program(self.tmp / "scripts", name)
+        exe = self.program(self.tmp / "tools", "git.exe")
+        environ = {"PATH": os.pathsep.join([str(self.tmp / "scripts"), f'"{exe.parent}"'])}
+        self.assertEqual(gd.find_program("git", environ=environ, windows=True), str(exe))
+
+    def test_git_runs_by_its_absolute_path(self):
+        self.write("app.py", "a = 2\n")
+        run = subprocess.run
+        seen = []
+
+        def spy(cmd, **kwargs):
+            seen.append(cmd[0])
+            return run(cmd, **kwargs)
+        with mock.patch.object(gd.subprocess, "run", spy):
+            self.collect()
+        self.assertTrue(seen)
+        self.assertTrue(all(os.path.isabs(program) for program in seen), seen)
+
+    def test_the_git_override(self):
+        other = self.program(self.tmp / "other", self.exe("mygit"))
+        with mock.patch.dict(os.environ, {gd.GIT_ENV: str(other)}):
+            self.assertEqual(gd._git_program(self.repo), str(other))
+        for bad in ("git", str(self.tmp / "missing"), str(self.program(self.tmp / "other", "git.cmd"))):
+            with mock.patch.dict(os.environ, {gd.GIT_ENV: bad}), self.assertRaises(gd.DiffError) as ctx:
+                gd._git_program(self.repo)
+            self.assertEqual(ctx.exception.code, "git_failed", bad)
+
+    def test_setup_does_not_take_uvx_from_the_current_folder(self):
+        with mock.patch.object(g.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(gd, "find_program", return_value=None) as find, \
+                mock.patch.object(g.shutil, "which", side_effect=AssertionError("which")), \
+                mock.patch.object(g.subprocess, "run", side_effect=AssertionError("ran")):
+            self.assertIn("install uv", g._install_chromium())
+        find.assert_called_once_with("uvx")
+        with mock.patch.object(g.importlib.util, "find_spec", return_value=None), \
+                mock.patch.object(gd, "find_program", return_value="/opt/uv/uvx"), \
+                mock.patch.object(g.subprocess, "run", return_value=mock.Mock(returncode=0)) as ran:
+            self.assertIsNone(g._install_chromium())
+        self.assertEqual(ran.call_args.args[0][0], "/opt/uv/uvx")
+
+
 try:
     import mcp  # noqa: F401
 except ImportError:

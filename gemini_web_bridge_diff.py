@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 MAX_DIFF_CHARS = 200_000
+GIT_ENV = "GEMINI_BRIDGE_GIT"  # absolute path of the git program to run
 GIT_TIMEOUT = 60
 MAX_LISTED = 100  # names per list in a result; an agent reads the whole result
 WHOLE_FILE = "-U1000000"  # context lines
@@ -45,6 +46,57 @@ class DiffError(ValueError):
         self.extra = extra
 
 
+def find_program(name: str, *, exclude=None, environ=None, windows: bool | None = None) -> str | None:
+    """The absolute path of a program, searched only in the absolute folders of PATH.
+
+    Windows looks for a bare name in the current folder before PATH, and shutil.which does the same, so a
+    git.exe or uvx.exe committed to the folder the call runs in would be started. Empty and relative PATH
+    entries are skipped, and so is anything inside the `exclude` folder. Only .exe counts on Windows: a
+    .cmd or .bat goes through cmd.exe, which parses the arguments again."""
+    windows = os.name == "nt" if windows is None else windows
+    environ = os.environ if environ is None else environ
+    filename = f"{name}.exe" if windows else name
+    root = None if exclude is None else os.path.realpath(exclude)
+    for entry in environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip('"') if windows else entry
+        # "\\tools" has a root but no drive: it means the drive of the current folder.
+        if not os.path.isabs(entry) or (os.name == "nt" and not os.path.splitdrive(entry)[0]):
+            continue
+        path = os.path.join(entry, filename)
+        if not os.path.isfile(path) or not (windows or os.access(path, os.X_OK)):
+            continue
+        if root is not None and (_is_inside(entry, root) or _is_inside(path, root)):
+            continue
+        return path
+    return None
+
+
+def _is_inside(path: str, root: str) -> bool:
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
+def _repository_root(folder) -> Path:
+    """The nearest folder that holds .git, without asking git (which is what is being looked for)."""
+    folder = Path(os.path.realpath(folder))
+    return next((path for path in (folder, *folder.parents) if os.path.exists(path / ".git")), folder)
+
+
+def _git_program(repo) -> str:
+    given = os.environ.get(GIT_ENV)
+    if given:
+        if not os.path.isabs(given) or not os.path.isfile(given) or given.lower().endswith((".cmd", ".bat")):
+            raise DiffError("git_failed", f"{GIT_ENV} must be the absolute path of the git program")
+        return given
+    found = find_program("git", exclude=_repository_root(repo))
+    if found is None:
+        raise DiffError("git_failed", "git is not installed or not on PATH (only absolute PATH folders "
+                                      f"outside the repository are searched; {GIT_ENV} can name it)")
+    return found
+
+
 @dataclass
 class Diff:
     target: str
@@ -63,8 +115,9 @@ class Diff:
 
 def _git(repo: Path, env: dict | None, *args: str, errors: str = "replace") -> str:
     config = [arg for setting in SAFE_CONFIG for arg in ("-c", setting)]
+    program = _git_program(repo)
     try:
-        done = subprocess.run(["git", *config, "-C", str(repo), *args], env=env,
+        done = subprocess.run([program, *config, "-C", str(repo), *args], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=GIT_TIMEOUT)
     except FileNotFoundError:
         raise DiffError("git_failed", "git is not installed or not on PATH") from None
