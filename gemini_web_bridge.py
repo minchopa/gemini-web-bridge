@@ -17,7 +17,9 @@ never read into this script or printed.
     gemini_web_bridge.py image "draw ..." --out-dir out_dir [--profile NAME] [--model "네온 하이"]
 
 Gemini web (gemini.google.com) calls open a Temporary Chat by default, so they do not
-appear in the account's recent chats; pass --no-temp-chat for a normal saved chat.
+appear in the account's recent chats; pass --no-temp-chat (--temp-chat off) for a normal saved
+chat, or --temp-chat require to send nothing when Temporary Chat cannot be turned on. The default
+"prefer" goes on in a normal chat then. GEMINI_BRIDGE_TEMP_CHAT sets the same for every call.
 A Temporary Chat has no /app/<id> URL, so `conversation_url` is null and the reply cannot
 be re-fetched later. Deep Research is not offered inside Temporary Chat; such calls fall
 back to a normal chat automatically (see temporary_chat / temporary_chat_fallback_reason).
@@ -4142,6 +4144,34 @@ async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict, level: s
 
 
 TEMP_CHAT_TOGGLE_TIMEOUT = 6.0
+TEMP_CHAT_ENV = "GEMINI_BRIDGE_TEMP_CHAT"
+TEMP_CHAT_MODES = ("prefer", "require", "off")
+
+
+def _temp_chat_mode(value=None) -> str | None:
+    """The call's setting, else the environment's, else "prefer". None when it is none of the three:
+    guessing "prefer" would save a chat that the caller may have meant to keep out."""
+    if value is None:
+        value = os.environ.get(TEMP_CHAT_ENV, "").strip().lower() or "prefer"
+    if value is True or value is False:
+        return "prefer" if value else "off"
+    return value if value in TEMP_CHAT_MODES else None
+
+
+def _correct_temp_chat(temp_meta: dict, url: str | None) -> None:
+    """A Temporary Chat never gets its own address. One that did was saved after all."""
+    if (temp_meta.get("temporary_chat") and url and urlparse(url).hostname == "gemini.google.com"
+            and not is_new_chat_url(url)):
+        temp_meta["temporary_chat"] = False
+        temp_meta["temporary_chat_fallback_reason"] = "temporary_chat_not_kept"
+        _add_warning(temp_meta, "temporary_chat_not_kept")
+
+
+def _add_warning(result: dict, code: str) -> None:
+    warnings = list(result.get("warnings") or [])
+    if code not in warnings:
+        result["warnings"] = [*warnings, code]
+
 
 
 async def set_temporary_chat(cdp: Cdp, enabled: bool, timeout: float | None = None) -> tuple[bool, str | None]:
@@ -5516,10 +5546,11 @@ attachment_upload_timeout bridge_failed browser_already_running browser_crashed 
 browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
 deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
 image_tool_unavailable input_mismatch input_missing interrupted
-invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
+invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source
+invalid_temp_chat invalid_url
 logged_out model_unavailable new_chat_failed no_display no_images_found no_profile page_crashed page_not_ready paid_api_key_selected private_key_found
 reply_stopped
-send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
+send_unconfirmed temporary_chat_exit_failed temporary_chat_lost temporary_chat_unavailable timeout too_many_attachments unknown_action
 """.split())
 UNKNOWN_ERROR = "unknown_error"
 
@@ -5540,7 +5571,7 @@ def _result_reason(result) -> str:
 async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: Path | None,
                             source: str, system_instruction: str | None, mode: str,
                             save_images=None, require_images: bool = False,
-                            temp_chat: bool = True, no_sandbox: bool = False,
+                            temp_chat: str | bool = "prefer", no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
                             keep_level: bool = False, image_options: dict | None = None,
                             strict_model: bool = False) -> dict:
@@ -5626,7 +5657,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      fallback_web: bool = False, secret_shield: bool = True,
                      dedupe_window: float | None = None, force: bool = False,
                      save_images=None, require_images: bool = False,
-                     temp_chat: bool = True, no_sandbox: bool = False,
+                     temp_chat: str | bool | None = None, no_sandbox: bool = False,
                      attach=None, browser_opts: BrowserOptions | None = None,
                      image_options: dict | None = None, strict_model: bool = False) -> dict:
     if not prompt or not prompt.strip():
@@ -5658,7 +5689,23 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
             source = "web"
     if mode == "deep-research" and source != "web":
         source = "web"
+    temp_mode = _temp_chat_mode(temp_chat)
+    if temp_mode is None:
+        return {"ok": False, "error": "invalid_temp_chat",
+                "detail": f"temp chat must be one of {', '.join(TEMP_CHAT_MODES)} "
+                          f"(--temp-chat or {TEMP_CHAT_ENV}); nothing was sent",
+                **_shield_fields(secret_shield)}
+    temp_chat = temp_mode
     keep_level = bool(fallback_web and source == "aistudio")  # aistudio was named: use the level asked for
+    if temp_mode == "require":
+        # Only Gemini web has Temporary Chat. "auto" may pick it; a source that was named is not changed.
+        if source in ("aistudio", "api", "both") or keep_level:
+            return {"ok": False, "error": "temporary_chat_unavailable", "source": source,
+                    "temporary_chat": False,
+                    "detail": "only Gemini web has Temporary Chat; use --source web; nothing was sent",
+                    **_shield_fields(secret_shield)}
+        if source == "auto":
+            source = "web"
     if keep_level:
         source = "auto"
     # The Low answer of a plain auto call must not be reused for a call that asked for High.
@@ -6003,7 +6050,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               profile_dir: Path | None = None, source: str = "web",
                               system_instruction: str | None = None,
                               mode: str = "standard", save_images=None,
-                              require_images: bool = False, temp_chat: bool = True,
+                              require_images: bool = False, temp_chat: str | bool = "prefer",
                               no_sandbox: bool = False, progress: dict | None = None,
                               attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None,
@@ -6090,14 +6137,20 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return {"ok": False, "error": chat_err, "detail": detail, "url": state.get("url")}
 
             # Temporary Chat (default on): keeps one-off bridge calls out of the user's
-            # recent-chat sidebar and personalization. Falls back to a normal new chat when
-            # the toggle is missing or a requested tool is unavailable in temporary chat.
+            # recent-chat sidebar and personalization. "prefer" falls back to a normal new chat when
+            # the toggle is missing or a requested tool is unavailable in temporary chat;
+            # "require" sends nothing then.
+            temp_mode = _temp_chat_mode(temp_chat)
             temp_meta = {"temporary_chat": False}
-            if temp_chat:
+            if temp_mode != "off":
                 temp_active, temp_err = await set_temporary_chat(cdp, True)
                 temp_meta["temporary_chat"] = bool(temp_active)
                 if not temp_active:
                     temp_meta["temporary_chat_fallback_reason"] = temp_err or "temporary_chat_unavailable"
+                    if temp_mode == "require":
+                        return {"ok": False, "error": "temporary_chat_unavailable", "source": "web",
+                                "mode": mode, "url": state.get("url"), **temp_meta,
+                                "detail": "Temporary Chat could not be turned on; nothing was sent"}
             else:
                 temp_meta["temporary_chat_fallback_reason"] = "disabled_by_flag"
 
@@ -6106,7 +6159,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             selected_model, model_fallback = await select_model(cdp, model, state, info)
             if save_images is not None:
                 tool_error = await select_web_image_tool(cdp)
-                if tool_error and temp_meta["temporary_chat"]:
+                if tool_error and temp_meta["temporary_chat"] and temp_mode != "require":
                     off_active, off_err = await set_temporary_chat(cdp, False)
                     if off_active:
                         return {"ok": False, "error": "temporary_chat_exit_failed", "source": "web",
@@ -6125,7 +6178,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                             "mode": mode, "url": state.get("url"), **temp_meta}
             if mode == "deep-research":
                 activated = await select_web_deep_research(cdp)
-                if not activated and temp_meta["temporary_chat"]:
+                if not activated and temp_meta["temporary_chat"] and temp_mode != "require":
                     await _press_escape(cdp)
                     off_active, off_err = await set_temporary_chat(cdp, False)
                     if off_active:
@@ -6182,6 +6235,17 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     return {**option_error, "source": "web", "mode": mode, **model_meta,
                             "url": state.get("url"), **temp_meta}
                 await _try_js(cdp, KEEP_BLOBS_JS)
+            if temp_meta["temporary_chat"]:
+                # Model, tools and files were handled since it was turned on: read it again.
+                check = await _try_js(cdp, TEMP_CHAT_STATE_JS) or {}
+                gone = not check.get("found")
+                # A button that is out of sight says nothing; "prefer" goes on and checks the address.
+                if (not gone and not check.get("active")) or (gone and temp_mode == "require"):
+                    temp_meta["temporary_chat"] = False
+                    temp_meta["temporary_chat_fallback_reason"] = "temporary_chat_lost"
+                    return {"ok": False, "error": "temporary_chat_lost", "source": "web", "mode": mode,
+                            "detail": "Temporary Chat was off again before sending; nothing was sent",
+                            **model_meta, "url": state.get("url"), **temp_meta}
             _stage_done(progress, "input")
             progress["send_unclear"] = True  # from the click until the chat shows the prompt
             outcome = await _send_prompt(cdp, prompt, False)
@@ -6193,6 +6257,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             baseline_responses = progress["baseline_responses"] = int(state.get("response_count") or 0)
             sent_state, sent_err = await _wait_sent(cdp, prompt, before_user_turns)
             if sent_err:
+                _correct_temp_chat(temp_meta, sent_state.get("url"))
                 detail = ("session expired or login required" if sent_err == "logged_out"
                           else "the prompt did not appear in the chat; it may or may not have been sent")
                 return {"ok": False, "error": sent_err, "detail": detail,
@@ -6217,6 +6282,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             if isinstance(reply, str):
                 reply = strip_web_response_label(reply)
             conv_url = final_state.get("url") or sent_state.get("url")
+            _correct_temp_chat(temp_meta, conv_url)
             if temp_meta.get("temporary_chat") and is_new_chat_url(conv_url or ""):
                 # Temporary Chat never gets a /app/<id> URL; don't present /app as fetchable.
                 conv_url = None
@@ -6820,6 +6886,16 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"with --keep-browser: close it after this long without a call "
                  f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
 
+    def add_temp_chat(parser):
+        group = parser.add_mutually_exclusive_group()  # --no-temp-chat must not quietly undo "require"
+        group.add_argument(
+            "--temp-chat", dest="temp_chat", choices=TEMP_CHAT_MODES, default=None,
+            help="Gemini web Temporary Chat: prefer (default; a normal chat when it cannot be turned on), "
+                 f"require (send nothing then), off; {TEMP_CHAT_ENV} sets the default")
+        group.add_argument(
+            "--no-temp-chat", dest="temp_chat", action="store_const", const="off", default=None,
+            help="same as --temp-chat off: a normal (saved) new chat")
+
     def add_strict_model(parser):
         parser.add_argument(
             "--strict-model", dest="strict_model", action="store_true", default=False,
@@ -6911,8 +6987,7 @@ def build_parser() -> argparse.ArgumentParser:
                           "(forces --source web and skips cached reply reuse for this call)")
     add_image_options(rev)
     add_strict_model(rev)
-    rev.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
-                     help="Gemini web: use a normal (saved) new chat instead of the default Temporary Chat")
+    add_temp_chat(rev)
     add_no_sandbox(rev)
     add_memory(rev)
     add_keep(rev)
@@ -6965,8 +7040,7 @@ def build_parser() -> argparse.ArgumentParser:
     img.add_argument("--no-secret-shield", dest="secret_shield", action="store_false",
                      default=True,
                      help="disable automatic secret masking before sending (default: masking enabled)")
-    img.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
-                     help="use a normal (saved) new chat instead of the default Temporary Chat")
+    add_temp_chat(img)
     add_no_sandbox(img)
     add_memory(img)
     add_keep(img)
@@ -7101,8 +7175,8 @@ def main(argv: list[str] | None = None) -> None:
             review_kwargs.update(_image_options(args))
             if getattr(args, "strict_model", False):
                 review_kwargs["strict_model"] = True
-            if not getattr(args, "temp_chat", True):
-                review_kwargs["temp_chat"] = False
+            if getattr(args, "temp_chat", None) is not None:
+                review_kwargs["temp_chat"] = args.temp_chat
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
             if getattr(args, "attach", None):
@@ -7128,8 +7202,8 @@ def main(argv: list[str] | None = None) -> None:
             review_kwargs["secret_shield"] = bool(getattr(args, "secret_shield", True))
             if args.strict_model:
                 review_kwargs["strict_model"] = True
-            if not getattr(args, "temp_chat", True):
-                review_kwargs["temp_chat"] = False
+            if getattr(args, "temp_chat", None) is not None:
+                review_kwargs["temp_chat"] = args.temp_chat
             if getattr(args, "no_sandbox", False):
                 review_kwargs["no_sandbox"] = True
             review_kwargs.update(_browser_options(args))

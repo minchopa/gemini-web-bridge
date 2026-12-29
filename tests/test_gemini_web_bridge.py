@@ -3524,7 +3524,10 @@ class TestTemporaryChat(BridgeTestCase):
                 g.TEMP_CHAT_STATE_JS: lambda: {"found": True, "active": cdp_box["active"]},
                 g.TEMP_CHAT_TOGGLE_JS: lambda: cdp_box.__setitem__("active", True) or True,
             }
-            result, cdp, *_ = flow.run_flow(flow.success_states(), replies=replies)
+            states = flow.success_states()
+            for state in states:  # a Temporary Chat keeps the new-chat address
+                state["url"] = g.GEMINI_APP_URL
+            result, cdp, *_ = flow.run_flow(states, replies=replies)
             self.assertTrue(result["ok"], result)
             self.assertTrue(result["temporary_chat"])
             self.assertNotIn("temporary_chat_fallback_reason", result)
@@ -3651,10 +3654,14 @@ class TestTemporaryChat(BridgeTestCase):
         self.assertFalse(result["conversation_fetchable"])
 
     def test_cli_no_temp_chat_flag(self):
-        self.assertTrue(g.build_parser().parse_args(["review", "x"]).temp_chat)
-        self.assertFalse(g.build_parser().parse_args(["review", "x", "--no-temp-chat"]).temp_chat)
-        self.assertFalse(g.build_parser().parse_args(
-            ["image", "x", "--out-dir", "/tmp/o", "--no-temp-chat"]).temp_chat)
+        self.assertIsNone(g.build_parser().parse_args(["review", "x"]).temp_chat)
+        self.assertEqual(g.build_parser().parse_args(["review", "x", "--no-temp-chat"]).temp_chat, "off")
+        self.assertEqual(g.build_parser().parse_args(
+            ["image", "x", "--out-dir", "/tmp/o", "--no-temp-chat"]).temp_chat, "off")
+        self.assertEqual(g.build_parser().parse_args(["review", "x", "--temp-chat", "require"]).temp_chat,
+                         "require")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            g.build_parser().parse_args(["review", "x", "--temp-chat", "require", "--no-temp-chat"])
         seen = {}
 
         async def fake_review(prompt, **kw):
@@ -3662,11 +3669,97 @@ class TestTemporaryChat(BridgeTestCase):
             return {"ok": True}
         with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
             g.main(["review", "x", "--source", "web", "--no-temp-chat"])
-        self.assertIs(seen.get("temp_chat"), False)
+        self.assertEqual(seen.get("temp_chat"), "off")
         seen.clear()
         with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
             g.main(["review", "x", "--source", "web"])
         self.assertNotIn("temp_chat", seen)
+
+
+class TestTemporaryChatGuarantee(BridgeTestCase):
+    def flow(self, state_reads, temp_chat=None, url="https://gemini.google.com/app", replies=None):
+        """state_reads: what TEMP_CHAT_STATE_JS answers, one per read; the last one repeats."""
+        reads = list(state_reads)
+        sent = fresh_state(url=url, turns=1, user_turns=1, user_texts=["review this"],
+                           response_count=1, last_response="답")
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            result, cdp, *_ = flow.run_flow([fresh_state(), sent], temp_chat=temp_chat, replies={
+                g.TEMP_CHAT_STATE_JS: lambda: reads.pop(0) if len(reads) > 1 else reads[0],
+                g.TEMP_CHAT_TOGGLE_JS: True, g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: True,
+                **(replies or {})})
+        finally:
+            flow.tearDown()
+        return result, cdp
+
+    OFF = {"found": True, "active": False}
+    ON = {"found": True, "active": True}
+    MISSING = {"found": False, "active": False}
+
+    def assertNothingSent(self, result, cdp):
+        self.assertFalse(result["ok"], result)
+        self.assertFalse(result.get("sent"), result)
+        self.assertNotIn(g.CLICK_SEND_JS, cdp.js_exprs)
+        self.assertFalse([c for c in cdp.calls if c[0] == "Input.dispatchKeyEvent" and c[1].get("key") == "Enter"])
+
+    def test_chat_that_turned_itself_off_before_sending_stops_the_call(self):
+        for mode in ("prefer", "require"):
+            with self.subTest(mode=mode):
+                result, cdp = self.flow([self.OFF, self.ON, self.OFF], temp_chat=mode)
+                self.assertNothingSent(result, cdp)
+                self.assertEqual(result["error"], "temporary_chat_lost")
+                self.assertFalse(result["temporary_chat"])
+
+    def test_require_sends_nothing_without_the_button(self):
+        result, cdp = self.flow([self.MISSING], temp_chat="require")
+        self.assertNothingSent(result, cdp)
+        self.assertEqual(result["error"], "temporary_chat_unavailable")
+        self.assertEqual(result["temporary_chat_fallback_reason"], "temporary_chat_button_missing")
+
+    def test_a_button_out_of_sight_before_sending(self):
+        reads = [self.OFF, self.ON, self.MISSING]
+        result, cdp = self.flow(reads, temp_chat="require")
+        self.assertNothingSent(result, cdp)
+        self.assertEqual(result["error"], "temporary_chat_lost")
+        result, cdp = self.flow(reads, temp_chat="prefer")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["temporary_chat"])
+
+    def test_a_saved_address_after_sending_is_reported(self):
+        result, _cdp = self.flow([self.OFF, self.ON], url="https://gemini.google.com/app/abc")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["temporary_chat"])
+        self.assertEqual(result["temporary_chat_fallback_reason"], "temporary_chat_not_kept")
+        self.assertIn("temporary_chat_not_kept", result["warnings"])
+        self.assertEqual(result["conversation_url"], "https://gemini.google.com/app/abc")
+
+    def test_environment_sets_the_default_and_a_typo_sends_nothing(self):
+        with mock.patch.dict(os.environ, {g.TEMP_CHAT_ENV: "require"}):
+            result, cdp = self.flow([self.MISSING])
+            self.assertEqual(result["error"], "temporary_chat_unavailable")
+            self.assertNothingSent(result, cdp)
+        with mock.patch.dict(os.environ, {g.TEMP_CHAT_ENV: "requre"}):
+            result, cdp = self.flow([self.OFF, self.ON])
+            self.assertEqual(result["error"], "invalid_temp_chat")
+            self.assertNothingSent(result, cdp)
+
+    def test_require_is_not_met_by_a_source_without_temporary_chat(self):
+        seen = []
+
+        async def chain(*args, **kwargs):
+            seen.append(kwargs["source"])
+            return {"ok": False, "error": "busy"}
+
+        _tmp, profile = make_profile()
+        with mock.patch.object(g, "_run_source_chain", chain):
+            for source in ("aistudio", "api", "both"):
+                result = asyncio.run(g.run_review("x", source=source, profile_dir=profile,
+                                                  temp_chat="require"))
+                self.assertEqual(result["error"], "temporary_chat_unavailable", source)
+            self.assertEqual(seen, [])
+            asyncio.run(g.run_review("x", source="auto", profile_dir=profile, temp_chat="require"))
+        self.assertEqual(seen, ["web"])
 
 
 class TestDeepResearchStartAfterAuto(BridgeTestCase):
