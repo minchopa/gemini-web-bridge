@@ -1691,8 +1691,16 @@ MODEL_OPTIONS_JS = "(() => {" + JS_HELPERS + r"""
   return __collectModelOptions().map((o, i) => ({
     index: i,
     text: o.text,
-    selected: o.el.getAttribute('aria-checked') === 'true' || o.el.getAttribute('aria-selected') === 'true'
+    selected: o.el.getAttribute('aria-checked') === 'true' || o.el.getAttribute('aria-selected') === 'true',
+    disabled: !!o.el.disabled || o.el.getAttribute('aria-disabled') === 'true'
   }));
+})()"""
+
+# What the model button says now, to see whether a choice took.
+MODEL_LABEL_JS = "(() => {" + JS_HELPERS + r"""
+  const b = __findModelButton();
+  if (!b) return '';
+  return ((b.innerText || '').trim() || (b.getAttribute('aria-label') || '').trim()).replace(/\s+/g, ' ').slice(0, 120);
 })()"""
 
 
@@ -1857,9 +1865,17 @@ AI_MODEL_OPTIONS_JS = "(() => {" + JS_HELPERS + r"""
       .some(el => /\bpaid\b/i.test(((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).trim())) : false;
     const paid = /\bpaid\b/i.test(rawText) || /\bpaid\b/i.test(rowText) || paidClass || badgePaid;
     const text = (rawText || rowText).slice(0, 200);
-    if (text) out.push({index: out.length, text, paid});
+    const disabled = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+    if (text) out.push({index: out.length, text, paid, disabled});
   }
   return out;
+})()"""
+
+
+AI_MODEL_LABEL_JS = "(() => {" + JS_HELPERS + r"""
+  const btn = document.querySelector('button.model-selector-card');
+  if (!btn) return '';
+  return ((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim().slice(0, 200);
 })()"""
 
 
@@ -2302,9 +2318,23 @@ def _option_text(option) -> str:
     return str(option)
 
 
+def _option_disabled(option) -> bool:
+    return isinstance(option, dict) and bool(option.get("disabled"))
+
+
+def _no_option_reason(choose, names, options) -> str:
+    """Why `choose` found nothing: the site does not offer it, or offers it switched off."""
+    enabled = [{**o, "disabled": False} if isinstance(o, dict) else o for o in options or []]
+    if any(name and choose(name, enabled) is not None for name in names):
+        return "model_option_disabled"
+    return "model_option_missing"
+
+
 def choose_model_option(requested: str, options) -> int | None:
     best_idx, best_score = None, None
     for i, option in enumerate(options or []):
+        if _option_disabled(option):
+            continue
         score = model_match_score(requested, _option_text(option))
         if score < 0:
             continue
@@ -2352,7 +2382,7 @@ def choose_ai_studio_model(requested: str, options) -> int | None:
     require_neon = bool(re.search(r"(네온|\bneon\b)", normalize_model_text(base)))
     best_idx, best_score = None, None
     for i, option in enumerate(options or []):
-        if _ai_option_is_paid(option):
+        if _ai_option_is_paid(option) or _option_disabled(option):
             continue
         text = _option_text(option)
         norm = normalize_model_text(text)
@@ -3835,15 +3865,47 @@ async def _wait_for_model_button(cdp: Cdp, timeout: float = 5.0) -> str | None:
     return None
 
 
-async def select_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | None, bool]:
+async def _verify_model(cdp: Cdp, label_js: str, names, option_text: str,
+                        previous: str | None) -> tuple[bool | None, str | None]:
+    """(whether the model button took the choice, what it says now). None: the button cannot be read,
+    so nothing is known either way."""
+    picked, before = normalize_model_text(option_text), normalize_model_text(previous)
+    label = None
+    for attempt in range(12):
+        if attempt:
+            await asyncio.sleep(0.25)
+        label = clean_model_label(await _try_js(cdp, label_js))
+        if not label:
+            continue
+        shown = normalize_model_text(label)
+        # The button may show a shorter name than the menu, but then it has to have changed.
+        if any(name and model_match_score(name, label) >= 0 for name in names) or (shown != before and shown in picked):
+            return True, label
+    return (False, label) if label else (None, None)
+
+
+async def select_model(cdp: Cdp, requested: str, state: dict,
+                       info: dict | None = None) -> tuple[str | None, bool]:
+    """(selected model, whether it is not the one asked for). `info` gets "reason" for a fallback,
+    "label" (what the model button said after the choice) and "unverified"."""
+    info = {} if info is None else info
+    info.clear()
     current = clean_model_label(state.get("model"))
     if not requested or not requested.strip():
+        info["label"] = current
         return current, False
     if not current and getattr(cdp, "ws", None) is not None:
         current = await _wait_for_model_button(cdp, timeout=5.0)
+    info["label"] = current
     req_level = _requested_thinking_level(requested)
     base_requested = _strip_thinking_tokens(requested) if req_level is not None else requested
     chosen: str | None = None
+    clicked_any = False
+
+    def fallback(model: str | None, reason: str) -> tuple[str | None, bool]:
+        info["reason"] = reason
+        return model, True
+
     if current and model_match_score(requested, current) >= 0:
         chosen = current
     elif current and base_requested and model_match_score(base_requested, current) >= 0:
@@ -3851,7 +3913,7 @@ async def select_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | Non
     else:
         opened = await _try_js(cdp, MODEL_OPEN_JS)
         if not opened:
-            return current, True
+            return fallback(current, "model_menu_missing")
         await asyncio.sleep(0.5)
         options = await _try_js(cdp, MODEL_OPTIONS_JS) or []
         idx = choose_model_option(requested, options)
@@ -3859,23 +3921,61 @@ async def select_model(cdp: Cdp, requested: str, state: dict) -> tuple[str | Non
             idx = choose_model_option(base_requested, options)
         if idx is None:
             await _press_escape(cdp)
-            return current, True
+            return fallback(current, _no_option_reason(choose_model_option, (requested, base_requested), options))
         clicked = await _try_js(cdp, model_click_js(idx))
         if not clicked:
             await _press_escape(cdp)
-            return current, True
+            return fallback(current, "model_click_failed")
         await asyncio.sleep(0.5)
-        chosen = " ".join(_option_text(options[idx]).split()) or current
+        option_text = " ".join(_option_text(options[idx]).split())
+        took, label = await _verify_model(cdp, MODEL_LABEL_JS, (requested, base_requested), option_text, current)
+        if took is False:  # for example an entry that is switched off without saying so
+            await _press_escape(cdp)
+            info["label"] = label
+            return fallback(label, "model_selection_not_applied")
+        info["unverified"] = took is None
+        info["label"] = label
+        clicked_any = True
+        chosen = option_text or current
 
     if req_level is not None:
         already_has_level = bool(chosen and any(p.lower() in chosen.lower() for p in req_level[1]))
         if not already_has_level:
             picked_level = await _select_thinking_level(cdp, requested)
-            if picked_level:
-                chosen = f"{chosen} (사고 수준: {picked_level})" if chosen else f"사고 수준: {picked_level}"
-            else:
-                return chosen or current, True
+            if not picked_level:
+                return fallback(chosen or current, "thinking_level_unavailable")
+            chosen = f"{chosen} (사고 수준: {picked_level})" if chosen else f"사고 수준: {picked_level}"
+            clicked_any = True
+    if clicked_any:  # the button may name the level as well
+        info["label"] = clean_model_label(await _try_js(cdp, MODEL_LABEL_JS)) or info.get("label")
     return chosen or current, False
+
+
+def _answered_model(final_state: dict, label: str | None) -> dict:
+    """The model the button named after the reply. The site can switch models while it answers."""
+    answered = clean_model_label(final_state.get("model"))
+    return {"answered_model": answered,
+            "model_changed": bool(answered and label
+                                  and normalize_model_text(answered) != normalize_model_text(label))}
+
+
+def _model_meta(selected, fallback, info: dict) -> dict:
+    meta = {"selected_model": selected, "model_fallback": bool(fallback)}
+    if fallback and info.get("reason"):
+        meta["model_fallback_reason"] = info["reason"]
+    return meta
+
+
+def _strict_model_error(fallback, info: dict) -> dict | None:
+    """--strict-model: the failure to return before sending, or None when the model is the one asked for."""
+    if fallback:
+        reason = info.get("reason") or "model_option_missing"
+    elif info.get("unverified"):
+        reason = "model_unverified"
+    else:
+        return None
+    return {"ok": False, "error": "model_unavailable", "reason": reason,
+            "detail": "the requested model could not be selected and confirmed (--strict-model); nothing was sent"}
 
 
 async def _check_ai_studio_api_key(cdp: Cdp) -> dict:
@@ -3942,37 +4042,50 @@ async def select_ai_studio_thinking(cdp: Cdp, requested: str, state: dict | None
     return target
 
 
-async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict,
-                                 level: str | None = None) -> tuple[str | None, bool, str | None]:
+async def select_ai_studio_model(cdp: Cdp, requested: str, state: dict, level: str | None = None,
+                                 info: dict | None = None) -> tuple[str | None, bool, str | None]:
+    info = {} if info is None else info
+    info.clear()
     current = clean_model_label(state.get("model"))
+    info["label"] = current
     if not requested or not requested.strip():
         return current, False, await select_ai_studio_thinking(cdp, requested, state, level)
     base = _strip_thinking_tokens(requested) or requested.strip()
-    chosen: str | None = None
-    fallback = False
-    if current and model_match_score(base, current) >= 0:
-        chosen = current
-    else:
+    chosen: str | None = current
+    reason: str | None = None
+    if not (current and model_match_score(base, current) >= 0):
         opened = await _try_js(cdp, AI_MODEL_OPEN_JS)
         if not opened:
-            chosen, fallback = current, True
+            reason = "model_menu_missing"
         else:
             await asyncio.sleep(0.5)
             options = await _try_js(cdp, AI_MODEL_OPTIONS_JS) or []
             idx = choose_ai_studio_model(base, options)
             if idx is None:
                 await _press_escape(cdp)
-                chosen, fallback = current, True
+                reason = _no_option_reason(choose_ai_studio_model, (base,), options)
+            elif not await _try_js(cdp, ai_model_click_js(idx)):
+                await _press_escape(cdp)
+                reason = "model_click_failed"
             else:
-                clicked = await _try_js(cdp, ai_model_click_js(idx))
-                if not clicked:
+                await asyncio.sleep(0.5)
+                option_text = " ".join(_option_text(options[idx]).split())[:200]
+                took, label = await _verify_model(cdp, AI_MODEL_LABEL_JS, (base,), option_text, current)
+                if took is False:
                     await _press_escape(cdp)
-                    chosen, fallback = current, True
+                    reason, chosen = "model_selection_not_applied", label
                 else:
-                    await asyncio.sleep(0.5)
-                    chosen = " ".join(_option_text(options[idx]).split())[:200] or current
+                    info["unverified"] = took is None
+                    chosen = option_text or current
+                info["label"] = label
     thinking = await select_ai_studio_thinking(cdp, requested, state, level)
-    return chosen or current, bool(fallback), thinking
+    # A level the caller lowered on purpose (auto) is not a missing one.
+    asked = level is None and _requested_thinking_level(requested) is not None
+    if reason:
+        info["reason"] = reason
+    elif asked and thinking != ai_studio_thinking_level(requested):
+        info["thinking_missing"] = True
+    return chosen or current, reason is not None, thinking
 
 
 TEMP_CHAT_TOGGLE_TIMEOUT = 6.0
@@ -4801,7 +4914,7 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
 async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                                 state_timeout: float, system_instruction: str | None = None,
                                 progress: dict | None = None, attach_paths=None,
-                                thinking: str | None = None) -> dict:
+                                thinking: str | None = None, strict_model: bool = False) -> dict:
     state = await _wait_state(cdp, state_timeout, state_js=AI_STUDIO_STATE_JS)
     if state.get("login_required"):
         return {"ok": False, "error": "logged_out", "source": "aistudio",
@@ -4833,22 +4946,27 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     if system_instruction is not None:
         system_applied = await apply_ai_studio_system_instruction(cdp, system_instruction)
 
-    selected_model, model_fallback, thinking_level = await select_ai_studio_model(cdp, model, state, thinking)
+    info: dict = {}
+    selected_model, model_fallback, thinking_level = await select_ai_studio_model(cdp, model, state, thinking, info)
+    model_meta = {**_model_meta(selected_model, model_fallback, info), "thinking_level": thinking_level}
+    if strict_model:
+        if info.get("thinking_missing"):
+            info["reason"] = "thinking_level_unavailable"
+        refused = _strict_model_error(model_fallback or info.get("thinking_missing"), info)
+        if refused:
+            return {**refused, **model_meta, "source": "aistudio", "requested_model": model,
+                    "url": state.get("url")}
 
     if attach_paths:
         attach_error = await _attach_files(cdp, attach_paths)
         if attach_error is not None:
-            return {**attach_error, "source": "aistudio", "selected_model": selected_model,
-                    "model_fallback": bool(model_fallback), "thinking_level": thinking_level}
+            return {**attach_error, "source": "aistudio", **model_meta}
 
     focused = await _try_js(cdp, AI_STUDIO_FOCUS_JS)
     if not focused:
-        return {"ok": False, "error": "input_missing", "source": "aistudio",
-                "selected_model": selected_model, "model_fallback": bool(model_fallback),
-                "thinking_level": thinking_level}
+        return {"ok": False, "error": "input_missing", "source": "aistudio", **model_meta}
     _stage_done(progress, "setup")
-    mismatch = {**INPUT_MISMATCH, "source": "aistudio", "selected_model": selected_model,
-                "model_fallback": bool(model_fallback), "thinking_level": thinking_level}
+    mismatch = {**INPUT_MISMATCH, "source": "aistudio", **model_meta}
     if not await _enter_prompt(cdp, prompt, True):
         return mismatch
     await asyncio.sleep(0.5)
@@ -4859,8 +4977,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         return {"ok": False, "error": "paid_api_key_selected", "source": "aistudio",
                 "api_key_status": "paid_api_key_selected",
                 "detail": "AI Studio paid API key is selected or key state could not be verified; not sending",
-                "selected_model": selected_model, "model_fallback": bool(model_fallback),
-                "thinking_level": thinking_level, "url": state.get("url")}
+                **model_meta, "url": state.get("url")}
 
     progress = {} if progress is None else progress
     progress["send_unclear"] = True  # from the click until the chat shows the prompt
@@ -4877,8 +4994,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                   else "the prompt did not appear in AI Studio; it may or may not have been sent")
         return {"ok": False, "error": sent_err, "source": "aistudio", "detail": detail,
                 "api_key_status": "no_api_key_selected",
-                "selected_model": selected_model, "model_fallback": bool(model_fallback),
-                "thinking_level": thinking_level, "url": sent_state.get("url")}
+                **model_meta, "url": sent_state.get("url")}
     progress["sent"] = True
     _stage_done(progress, "send")
 
@@ -4887,10 +5003,11 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
     if not reply_err:
         _stage_done(progress, "reply")
     conv_url = final_state.get("url") or sent_state.get("url")
+    model_meta.update(_answered_model(final_state, info.get("label")))
     if reply_err == "aistudio_model_error":
         return {**_aistudio_reply_error_payload(
             final_state["reply_error"], conv_url, selected_model, model_fallback, thinking_level, model),
-            **_partial_reply(final_state, baseline_responses)}
+            **model_meta, **_partial_reply(final_state, baseline_responses)}
     if reply_err:
         if reply_err == "logged_out":
             detail = "session expired or login required during the reply"
@@ -4899,23 +5016,20 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         return {"ok": False, "error": reply_err, "source": "aistudio", "detail": detail,
                 "sent": True, **_partial_reply(final_state, baseline_responses), "conversation_url": conv_url,
                 "api_key_status": "no_api_key_selected",
-                "selected_model": selected_model, "model_fallback": bool(model_fallback),
-                "thinking_level": thinking_level, "requested_model": model}
+                **model_meta, "requested_model": model}
     # The wording only decides when the page did not show the end of a normal answer: a finished short
     # review may be about rate limits.
     err_detail = None if final_state.get("reply_finished") else _detect_aistudio_error(reply)
     if err_detail:
-        return _aistudio_reply_error_payload(
-            err_detail, conv_url, selected_model, model_fallback, thinking_level, model)
+        return {**_aistudio_reply_error_payload(
+            err_detail, conv_url, selected_model, model_fallback, thinking_level, model), **model_meta}
     return {
         "ok": True, "sent": True, "complete": bool(final_state.get("reply_finished")),
         "source": "aistudio",
         "api_key_status": "no_api_key_selected",
         "conversation_url": conv_url,
         "reply": reply,
-        "selected_model": selected_model,
-        "thinking_level": thinking_level,
-        "model_fallback": bool(model_fallback),
+        **model_meta,
         "requested_model": model,
         "system_instruction_applied": bool(system_applied),
     }
@@ -5335,7 +5449,7 @@ browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_pl
 deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
 image_tool_unavailable input_mismatch input_missing interrupted
 invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source invalid_url
-logged_out new_chat_failed no_display no_images_found no_profile page_crashed page_not_ready paid_api_key_selected private_key_found
+logged_out model_unavailable new_chat_failed no_display no_images_found no_profile page_crashed page_not_ready paid_api_key_selected private_key_found
 reply_stopped
 send_unconfirmed temporary_chat_exit_failed timeout too_many_attachments unknown_action
 """.split())
@@ -5360,7 +5474,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             save_images=None, require_images: bool = False,
                             temp_chat: bool = True, no_sandbox: bool = False,
                             attach_paths=None, browser_opts: BrowserOptions | None = None,
-                            keep_level: bool = False, image_options: dict | None = None) -> dict:
+                            keep_level: bool = False, image_options: dict | None = None,
+                            strict_model: bool = False) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
         try:
@@ -5380,6 +5495,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
             kwargs["browser_opts"] = browser_opts
         if image_options:
             kwargs["image_options"] = image_options
+        if strict_model:
+            kwargs["strict_model"] = True
         return await _run_single_review(prompt, model=model, wait=wait,
                                         profile_dir=profile_dir, source=src, **kwargs)
 
@@ -5442,7 +5559,7 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                      save_images=None, require_images: bool = False,
                      temp_chat: bool = True, no_sandbox: bool = False,
                      attach=None, browser_opts: BrowserOptions | None = None,
-                     image_options: dict | None = None) -> dict:
+                     image_options: dict | None = None, strict_model: bool = False) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "invalid_prompt", "detail": "prompt is empty",
                 **_shield_fields(secret_shield)}
@@ -5560,6 +5677,14 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     model=model, system_sha256=system_sha256, attachments=attachments)):
                 _add_record_warning(result, "audit_log_failed")
             return result
+        if action == "reuse" and strict_model and any(
+                part.get("model_fallback") for part in (payload, payload.get("aistudio"), payload.get("web"))
+                if isinstance(part, dict)):
+            return {"ok": False, "error": "model_unavailable", "reason": "cached_reply_from_another_model",
+                    "detail": "an identical request was just answered by another model, so --strict-model did "
+                              "not reuse or resend it; rerun with --force to send it again",
+                    "mode": mode, "profile": alias, "used_profile": alias, "sent": False, "deduped": False,
+                    **shield}
         if action == "reuse":
             result = dict(payload)
             result["ok"] = True
@@ -5613,6 +5738,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     extra["keep_level"] = True
                 if image_options:
                     extra["image_options"] = image_options
+                if strict_model:
+                    extra["strict_model"] = True
                 result = await _run_source_chain(
                     masked_prompt, model=model, wait=wait, profile_dir=pdir, source=source,
                     system_instruction=masked_system, mode=mode, save_images=save_images,
@@ -5810,7 +5937,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               no_sandbox: bool = False, progress: dict | None = None,
                               attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None,
-                              image_options: dict | None = None) -> dict:
+                              image_options: dict | None = None, strict_model: bool = False) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -5860,7 +5987,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return await _review_aistudio_page(
                     cdp, prompt, model, wait, LOAD_WAIT if launched else 25,
                     system_instruction=system_instruction, progress=progress,
-                    attach_paths=attach_paths, thinking=thinking)
+                    attach_paths=attach_paths, thinking=thinking, strict_model=strict_model)
 
         # Context isolation: never reuse an existing tab; always create a new one at /app.
         ws_url, target_id = await _new_target(port, GEMINI_APP_URL)
@@ -5905,7 +6032,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 temp_meta["temporary_chat_fallback_reason"] = "disabled_by_flag"
 
             # Before the image tool: turning that on hides the model button until text is entered.
-            selected_model, model_fallback = await select_model(cdp, model, state)
+            info: dict = {}
+            selected_model, model_fallback = await select_model(cdp, model, state, info)
             if save_images is not None:
                 tool_error = await select_web_image_tool(cdp)
                 if tool_error and temp_meta["temporary_chat"]:
@@ -5917,13 +6045,13 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     temp_meta["temporary_chat"] = False
                     temp_meta["temporary_chat_fallback_reason"] = "image_tool_unavailable_in_temporary_chat"
                     await asyncio.sleep(0.5)
-                    selected_model, model_fallback = await select_model(cdp, model, state)
+                    selected_model, model_fallback = await select_model(cdp, model, state, info)
                     tool_error = await select_web_image_tool(cdp)
                 temp_meta["image_tool_active"] = tool_error is None
                 if tool_error:
                     return {"ok": False, "error": "image_tool_unavailable", "source": "web", "reason": tool_error,
                             "detail": "could not turn on Create image in the Gemini web tools menu; nothing was sent",
-                            "selected_model": selected_model, "model_fallback": model_fallback,
+                            **_model_meta(selected_model, model_fallback, info),
                             "mode": mode, "url": state.get("url"), **temp_meta}
             if mode == "deep-research":
                 activated = await select_web_deep_research(cdp)
@@ -5938,29 +6066,29 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         temp_meta["temporary_chat_fallback_reason"] = (
                             "deep_research_unavailable_in_temporary_chat")
                         await asyncio.sleep(0.5)
-                        selected_model, model_fallback = await select_model(cdp, model, state)
+                        selected_model, model_fallback = await select_model(cdp, model, state, info)
                         activated = await select_web_deep_research(cdp)
                 if not activated:
                     return {"ok": False, "error": "deep_research_unavailable", "source": "web",
                             "detail": "could not enable Deep Research in the Gemini web tools menu",
-                            "selected_model": selected_model, "model_fallback": model_fallback,
+                            **_model_meta(selected_model, model_fallback, info),
                             "mode": mode, "url": state.get("url"), **temp_meta}
 
+            model_meta = _model_meta(selected_model, model_fallback, info)
+            refused = _strict_model_error(model_fallback, info) if strict_model else None
+            if refused:
+                return {**refused, **model_meta, "requested_model": model, "source": "web", "mode": mode,
+                        "url": state.get("url"), **temp_meta}
             if attach_paths:
                 attach_error = await _attach_files(cdp, attach_paths)
                 if attach_error is not None:
-                    return {**attach_error, "source": "web", "mode": mode,
-                            "selected_model": selected_model, "model_fallback": model_fallback,
-                            **temp_meta}
+                    return {**attach_error, "source": "web", "mode": mode, **model_meta, **temp_meta}
 
             focused = await _try_js(cdp, FOCUS_INPUT_JS)
             if not focused:
-                return {"ok": False, "error": "input_missing",
-                        "selected_model": selected_model, "model_fallback": model_fallback,
-                        **temp_meta}
+                return {"ok": False, "error": "input_missing", **model_meta, **temp_meta}
             _stage_done(progress, "setup")
-            mismatch = {**INPUT_MISMATCH, "source": "web", "mode": mode, "selected_model": selected_model,
-                        "model_fallback": model_fallback, **temp_meta}
+            mismatch = {**INPUT_MISMATCH, "source": "web", "mode": mode, **model_meta, **temp_meta}
             if not await _enter_prompt(cdp, prompt, False):
                 return mismatch
             await asyncio.sleep(0.5)
@@ -5981,8 +6109,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                                     "detail": f"{lost[0]}={wanted[lost[0]]} was cleared by another choice; "
                                               "nothing was sent"}
                 if option_error:
-                    return {**option_error, "source": "web", "mode": mode, "selected_model": selected_model,
-                            "model_fallback": model_fallback, "url": state.get("url"), **temp_meta}
+                    return {**option_error, "source": "web", "mode": mode, **model_meta,
+                            "url": state.get("url"), **temp_meta}
                 await _try_js(cdp, KEEP_BLOBS_JS)
             _stage_done(progress, "input")
             progress["send_unclear"] = True  # from the click until the chat shows the prompt
@@ -5998,8 +6126,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 detail = ("session expired or login required" if sent_err == "logged_out"
                           else "the prompt did not appear in the chat; it may or may not have been sent")
                 return {"ok": False, "error": sent_err, "detail": detail,
-                        "selected_model": selected_model, "model_fallback": model_fallback,
-                        "url": sent_state.get("url"), **temp_meta}
+                        **model_meta, "url": sent_state.get("url"), **temp_meta}
 
             progress["sent"] = True
             _stage_done(progress, "send")
@@ -6024,6 +6151,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 # Temporary Chat never gets a /app/<id> URL; don't present /app as fetchable.
                 conv_url = None
                 temp_meta["conversation_fetchable"] = False
+            model_meta.update(_answered_model(final_state, info.get("label")))
             if reply_err:
                 if reply_err == "logged_out":
                     detail = "session expired or login required during the reply"
@@ -6034,8 +6162,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 return {"ok": False, "error": reply_err, "detail": detail,
                         "sent": True, **_partial_reply(final_state, baseline_responses), "source": "web", "mode": mode,
                         "conversation_url": conv_url,
-                        "selected_model": selected_model, "model_fallback": model_fallback,
-                        "requested_model": model, **temp_meta}
+                        **model_meta, "requested_model": model, **temp_meta}
             result = {
                 "ok": True, "sent": True,
                 "complete": (mode == "deep-research" or save_images is not None
@@ -6044,8 +6171,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 "mode": mode,
                 "conversation_url": conv_url,
                 "reply": reply,
-                "selected_model": selected_model,
-                "model_fallback": bool(model_fallback),
+                **model_meta,
                 "requested_model": model,
                 **temp_meta,
             }
@@ -6621,6 +6747,11 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"with --keep-browser: close it after this long without a call "
                  f"(default: {DEFAULT_IDLE_TIMEOUT:g})")
 
+    def add_strict_model(parser):
+        parser.add_argument(
+            "--strict-model", dest="strict_model", action="store_true", default=False,
+            help="send nothing (model_unavailable) unless the requested model was selected and confirmed")
+
     def add_image_options(parser):
         for flag, name, what in (("--aspect-ratio", "aspect_ratio", "aspect ratio"),
                                  ("--image-format", "format", "still image or animated GIF"),
@@ -6706,6 +6837,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="download generated images from the web reply into DIR "
                           "(forces --source web and skips cached reply reuse for this call)")
     add_image_options(rev)
+    add_strict_model(rev)
     rev.add_argument("--no-temp-chat", dest="temp_chat", action="store_false", default=True,
                      help="Gemini web: use a normal (saved) new chat instead of the default Temporary Chat")
     add_no_sandbox(rev)
@@ -6748,6 +6880,7 @@ def build_parser() -> argparse.ArgumentParser:
     img.add_argument("--out-dir", dest="out_dir", required=True,
                      help="directory where generated image files are saved")
     add_image_options(img)
+    add_strict_model(img)
     img.add_argument("--profile", default="default", help="profile alias (default: default)")
     img.add_argument("--fallback-profiles", dest="fallback_profiles", default=None,
                      help="comma-separated profile aliases to try in order after the primary profile")
@@ -6893,6 +7026,8 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "save_images", None):
                 review_kwargs["save_images"] = args.save_images
             review_kwargs.update(_image_options(args))
+            if getattr(args, "strict_model", False):
+                review_kwargs["strict_model"] = True
             if not getattr(args, "temp_chat", True):
                 review_kwargs["temp_chat"] = False
             if getattr(args, "no_sandbox", False):
@@ -6918,6 +7053,8 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "fallback_profiles", None):
                 review_kwargs["fallback_profiles"] = args.fallback_profiles
             review_kwargs["secret_shield"] = bool(getattr(args, "secret_shield", True))
+            if args.strict_model:
+                review_kwargs["strict_model"] = True
             if not getattr(args, "temp_chat", True):
                 review_kwargs["temp_chat"] = False
             if getattr(args, "no_sandbox", False):

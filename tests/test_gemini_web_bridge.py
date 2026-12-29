@@ -307,6 +307,118 @@ class TestSelectModel(BridgeTestCase):
         self.assertTrue(fallback)
 
 
+class TestModelSelectionIsVerified(BridgeTestCase):
+    """selected_model is only reported for a choice the model button shows afterwards."""
+
+    def select(self, options, labels, requested="Pro", current="Flash", extra=None):
+        labels = iter(labels)
+        last = [None]
+
+        def label():
+            last[0] = next(labels, last[0])
+            return last[0]
+        cdp = FakeCdp(replies={g.MODEL_OPEN_JS: True, g.MODEL_OPTIONS_JS: options, g.model_click_js(0): True,
+                               g.MODEL_LABEL_JS: label, **(extra or {})})
+        info = {}
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            selected, fallback = asyncio.run(g.select_model(cdp, requested, fresh_state(model=current), info))
+        return selected, fallback, info, cdp
+
+    @staticmethod
+    def escaped(cdp):
+        return any(c[1].get("key") == "Escape" for c in cdp.calls if c[0] == "Input.dispatchKeyEvent")
+
+    def test_a_disabled_entry_is_not_clicked(self):
+        selected, fallback, info, cdp = self.select([{"index": 0, "text": "Pro", "disabled": True}], ["Flash"])
+        self.assertEqual((selected, fallback, info["reason"]), ("Flash", True, "model_option_disabled"))
+        self.assertNotIn(g.model_click_js(0), cdp.js_exprs)
+        self.assertTrue(self.escaped(cdp))
+        self.assertIsNone(g.choose_model_option("Pro", [{"text": "Pro", "disabled": True}]))
+        self.assertEqual(g.choose_model_option("Pro", [{"text": "Pro", "disabled": True}, {"text": "Pro Max"}]), 1)
+
+    def test_a_label_that_did_not_change_is_a_fallback(self):
+        for current, option in (("Flash", "Pro"), ("Pro", "Pro Thinking")):
+            with self.subTest(option=option):
+                selected, fallback, info, cdp = self.select(
+                    [{"index": 0, "text": option}], [current], requested=option, current=current)
+                self.assertEqual((selected, fallback, info["reason"]), (current, True, "model_selection_not_applied"))
+                self.assertTrue(self.escaped(cdp))
+
+    def test_a_label_that_follows_the_click_is_confirmed(self):
+        for label in ("Pro", "2.5 Pro"):
+            selected, fallback, info, cdp = self.select(
+                [{"index": 0, "text": "2.5 Pro 가장 똑똑한 모델"}], ["Flash", label])
+            self.assertEqual((selected, fallback, info["label"]), ("2.5 Pro 가장 똑똑한 모델", False, label))
+            self.assertFalse(info["unverified"])
+            self.assertFalse(self.escaped(cdp))
+
+    def test_an_unreadable_button_is_only_refused_in_strict_mode(self):
+        selected, fallback, info, _ = self.select([{"index": 0, "text": "Pro"}], [""])
+        self.assertEqual((selected, fallback, info["unverified"]), ("Pro", False, True))
+        self.assertEqual(g._strict_model_error(fallback, info)["reason"], "model_unverified")
+        self.assertIsNone(g._strict_model_error(False, {"label": "Pro"}))
+
+    def test_ai_studio_disabled_and_unapplied(self):
+        base = {g.AI_MODEL_OPEN_JS: True, g.ai_model_click_js(0): True,
+                g.AI_THINKING_STATE_JS: {"found": True, "value": "High"}}
+        for option, reason in (({"index": 0, "text": "Gemini 4 Neon gemini-4-neon", "disabled": True},
+                                "model_option_disabled"),
+                               ({"index": 0, "text": "Gemini 4 Neon gemini-4-neon"}, "model_selection_not_applied")):
+            cdp = FakeCdp(replies={**base, g.AI_MODEL_OPTIONS_JS: [option],
+                                   g.AI_MODEL_LABEL_JS: "Gemini 4 Hydrogen gemini-4-hydrogen"})
+            info = {}
+            with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+                selected, fallback, _ = asyncio.run(g.select_ai_studio_model(
+                    cdp, "네온 하이", ai_fresh_state(model="Gemini 4 Hydrogen gemini-4-hydrogen"), info=info))
+            self.assertEqual((selected, fallback, info["reason"]),
+                             ("Gemini 4 Hydrogen gemini-4-hydrogen", True, reason))
+
+    def flow(self, replies, states=None, **kw):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            result, cdp, *_ = flow.run_flow(states or flow.success_states(),
+                                            replies={g.FOCUS_INPUT_JS: True, **replies}, **kw)
+        finally:
+            flow.tearDown()
+        return result, cdp
+
+    def test_strict_model_sends_nothing(self):
+        replies = {g.MODEL_OPEN_JS: True, g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High", "disabled": True}]}
+        result, cdp = self.flow(replies, strict_model=True)
+        self.assertEqual((result["error"], result["reason"], result["model_fallback"]),
+                         ("model_unavailable", "model_option_disabled", True), result)
+        self.assertNotIn(g.CLICK_SEND_JS, cdp.js_exprs)
+        self.assertEqual(cdp.box, "")
+        result, cdp = self.flow(replies)  # without the flag it is sent and reported
+        self.assertEqual((result["ok"], result["model_fallback_reason"]), (True, "model_option_disabled"), result)
+
+    def test_the_model_named_after_the_reply(self):
+        for answered, changed in (("Gemini 2.5 Flash", False), ("Gemini 2.5 Flash-Lite", True)):
+            flow = TestReviewFlow()
+            flow.setUp()
+            try:
+                *before, final = flow.success_states()
+                result, *_ = flow.run_flow([*before, {**final, "model": answered}], requested="Flash",
+                                           replies={g.FOCUS_INPUT_JS: True})
+            finally:
+                flow.tearDown()
+            self.assertEqual((result["answered_model"], result["model_changed"]), (answered, changed), result)
+            self.assertEqual(result["selected_model"], "Gemini 2.5 Flash")
+
+    def test_cli_flag(self):
+        seen = {}
+
+        async def fake_review(prompt, **kw):
+            seen.update(kw)
+            return {"ok": True}
+        with mock.patch.object(g, "run_review", fake_review), redirect_stdout(io.StringIO()):
+            g.main(["review", "x", "--strict-model"])
+            self.assertIs(seen.pop("strict_model"), True)
+            g.main(["image", "x", "--out-dir", "o", "--strict-model"])
+            self.assertIs(seen.pop("strict_model"), True)
+
+
 class TestLoginAndLaunch(BridgeTestCase):
     def test_build_commands(self):
         profile = Path("/tmp/p")
