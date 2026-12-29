@@ -863,6 +863,27 @@ class TestProgramLookup(RepoCase):
             self.assertIsNone(g._install_chromium())
         self.assertEqual(ran.call_args.args[0][0], "/opt/uv/uvx")
 
+    def test_setup_does_not_run_playwright_from_the_current_folder(self):
+        folder = self.tmp / "checkout"
+        folder.mkdir()
+        from_folder = self.tmp / "ran-from-folder"
+        (folder / "playwright.py").write_text(
+            f"from pathlib import Path\nPath({str(from_folder)!r}).write_text('ran')\n", encoding="utf-8")
+        site = self.tmp / "site"
+        (site / "playwright").mkdir(parents=True)
+        (site / "playwright" / "__init__.py").write_text("", encoding="utf-8")
+        installed = self.tmp / "ran-installed"
+        (site / "playwright" / "__main__.py").write_text(
+            f"from pathlib import Path\nPath({str(installed)!r}).write_text('ran')\n", encoding="utf-8")
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(folder)
+        with mock.patch.object(g.importlib.util, "find_spec", return_value=object()), \
+                mock.patch.dict(os.environ, {"PYTHONPATH": str(site)}):
+            self.assertIsNone(g._install_chromium())
+        self.assertFalse(from_folder.exists(), "playwright was imported from the current folder")
+        self.assertTrue(installed.exists())
+
 
 try:
     import mcp  # noqa: F401

@@ -7775,7 +7775,7 @@ async def run_doctor(profile_dir: Path | None = None,
 def _install_chromium() -> str | None:
     """Download Chromium with Playwright. Returns an error message, or None when it worked."""
     if importlib.util.find_spec("playwright"):
-        cmd = [sys.executable, "-m", "playwright"]
+        cmd = [sys.executable, "-P", "-m", "playwright"]  # -P: not playwright.py from the current folder
     elif uvx := git_diff.find_program("uvx"):  # setup runs in any folder: never take uvx.exe from there
         cmd = [uvx, "playwright"]
     else:
