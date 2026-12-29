@@ -106,7 +106,8 @@ def parse_response(data, model: str, level: str | None) -> dict:
                         f"the answer did not finish normally: {finish}", sent=True, **extra)
     if not reply.strip():
         return _failure("empty_reply", "the model returned no text", sent=True, **extra)
-    return {"ok": True, "source": "api", "reply": reply, "complete": finish == "STOP", **extra}
+    return {"ok": True, "source": "api", "reply": reply, "reply_format": "markdown",
+            "complete": finish == "STOP", **extra}
 
 
 def call_api(prompt: str, model: str | None = None, system_instruction: str | None = None,

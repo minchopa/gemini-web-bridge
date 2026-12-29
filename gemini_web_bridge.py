@@ -1721,9 +1721,10 @@ const __turnJunkClasses = ['thought-container', 'thinking-block', 'initial-worki
   'turn-action-strip-divider', 'turn-action-strip-feedback', 'turn-action-strip-meta', 'turn-stream-status', 'turn-footer', 'model-run-time-pill',
   'model-error', 'actions-container',
   'material-symbols-outlined', 'katex-html'];
-const __turnMarkdown = (turn) => {
+const __toMarkdown = (root, config) => {
   const tag = (n) => (n.tagName || '').toUpperCase();
-  const junk = (n) => __turnJunkTags.has(tag(n)) || __turnJunkClasses.some(c => n.classList.contains(c));
+  const junk = (n) => config.junkTags.has(tag(n)) || config.junkClasses.some(c => n.classList.contains(c))
+    || !!(config.hidden && config.hidden(n));
   const find = (n, want) => {
     if (want(n)) return n;
     for (const c of n.childNodes) if (c.nodeType === 1) { const hit = find(c, want); if (hit) return hit; }
@@ -1756,7 +1757,9 @@ const __turnMarkdown = (turn) => {
   const code = (n) => {
     const pre = find(n, c => tag(c) === 'PRE');
     if (!pre) return kids(n);
-    const title = find(n, c => tag(c) === 'MAT-PANEL-TITLE');
+    // AI Studio names the language in a panel title, Gemini web in the first label of the block's header.
+    const header = find(n, c => c.classList.contains('code-block-decoration'));
+    const title = find(n, c => tag(c) === 'MAT-PANEL-TITLE') || (header && find(header, c => tag(c) === 'SPAN'));
     const words = title ? collect(title, c => c.classList.contains('material-symbols-outlined'), []) : [];
     let lang = title ? title.textContent : '';
     for (const w of words) lang = lang.replace(w.textContent, '');
@@ -1769,8 +1772,11 @@ const __turnMarkdown = (turn) => {
     if (n.nodeType === 3) return n.textContent.replace(/\s+/g, ' ');
     if (n.nodeType !== 1) return '';
     const t = tag(n);
-    if (t === 'MS-CODE-BLOCK' || t === 'PRE') return code(n);  // before junk: its header names the language
+    // before junk: the header names the language
+    if (t === 'MS-CODE-BLOCK' || t === 'PRE' || (t === 'CODE-BLOCK' && !junk(n))) return code(n);
     if (junk(n)) return '';
+    const math = n.getAttribute('data-math');  // Gemini web keeps the source of a formula here
+    if (math) return n.classList.contains('math-block') ? block('$$' + math + '$$') : '$' + math + '$';
     if (n.classList.contains('very-large-text-container')) return block(n.textContent);
     if (t === 'BR') return '\n';
     if (t === 'HR') return block('---');
@@ -1786,9 +1792,31 @@ const __turnMarkdown = (turn) => {
     return kids(n);
   };
   // Tidy blank lines and stray spaces outside code fences only.
-  return walk(turn).split(/(^ *(`{3,})[^\n]*\n[\s\S]*?\n *\2(?=\n|$))/m).map((part, i) =>
+  return walk(root).split(/(^ *(`{3,})[^\n]*\n[\s\S]*?\n *\2(?=\n|$))/m).map((part, i) =>
     i % 3 === 2 ? '' : i % 3 === 1 ? part : part.replace(/[ \t]+\n/g, '\n').replace(/\n +(?=\n)/g, '\n').replace(/\n{3,}/g, '\n\n')
   ).join('').trim();
+};
+const __turnMarkdown = (turn) => __toMarkdown(turn, {junkTags: __turnJunkTags, junkClasses: __turnJunkClasses});
+// Gemini web: only message-content is read, so thoughts, the action row and the status lines around it
+// never get in. Inside it: no buttons, source chips or screen reader labels, and nothing hidden.
+const __webMarkdownConfig = {
+  junkTags: new Set(['BUTTON', 'MAT-ICON', 'MAT-MENU', 'SCRIPT', 'STYLE', 'SVG', 'MODEL-THOUGHTS',
+    'SOURCES-CAROUSEL-INLINE', 'SOURCE-FOOTNOTE', 'SOURCES-LIST', 'MESSAGE-ACTIONS', 'RESPONSE-INFO-LINE']),
+  junkClasses: ['screen-reader-model-response-label', 'model-response-label-announcer', 'cdk-visually-hidden',
+    'table-footer', 'katex-html', 'material-symbols-outlined'],
+  hidden: (n) => n.getAttribute('hidden') !== null || getComputedStyle(n).display === 'none',
+};
+// The answer in this element as Markdown, or '' when it cannot be read that way: innerText is used then.
+const __webMarkdown = (el) => {
+  try {
+    if (!el) return '';
+    const isContent = (e) => (e.tagName || '').toUpperCase() === 'MESSAGE-CONTENT';
+    const parts = (isContent(el) ? [el] : [...el.querySelectorAll('message-content')])
+      .filter(part => !part.closest('model-thoughts'));
+    return parts.map(part => __toMarkdown(part, __webMarkdownConfig)).filter(Boolean).join('\n\n');
+  } catch (e) {
+    return '';
+  }
 };
 // Gemini web prepends a visually hidden heading ("Gemini의 응답" / "Gemini said") to every
 // model-response for screen readers; innerText includes it, so drop it from the start.
@@ -1889,11 +1917,13 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
     responseEls = [...document.querySelectorAll('.response-content, .model-response-text')];
   }
   const allResponses = responseEls.map(__responseText).filter(Boolean);
+  const lastAnswered = [...responseEls].reverse().find(el => __responseText(el));
   const drPanel = document.querySelector('deep-research-immersive-panel');
-  let drReport = '';
+  let drReport = '', drMarkdown = '';
   if (drPanel) {
     const inner = drPanel.querySelector('model-response, message-content, .response-content, .model-response-text');
     drReport = __responseText(inner || drPanel);
+    drMarkdown = __webMarkdown(inner || drPanel);
   }
 
   const mb = __findModelButton();
@@ -1913,9 +1943,11 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
     user_texts: userTexts.slice(-3),
     response_count: allResponses.length,
     last_response: allResponses.length ? allResponses[allResponses.length - 1] : '',
+    last_response_markdown: __webMarkdown(lastAnswered),
     reply_finished: !!(responseEls.length && responseEls[responseEls.length - 1].querySelector('message-actions')),
     reply_stopped: __replyStopped(responseEls[responseEls.length - 1]),
     deep_research_report: drReport,
+    deep_research_report_markdown: drMarkdown,
     deep_research_panel: !!drPanel,
     stop_visible: __stopVisible(),
     model,
@@ -4629,6 +4661,19 @@ def strip_web_response_label(text: str) -> str:
     return WEB_RESPONSE_LABEL_RE.sub("", text, count=1)
 
 
+def _web_reply(state: dict, text: str) -> tuple[str, str]:
+    """(reply, its format) for a Gemini web answer whose plain text is `text`: the Markdown the page
+    script made of the same element, or the plain text when it could not."""
+    text = strip_web_response_label(text or "")
+    for key, plain_key in (("deep_research_report_markdown", "deep_research_report"),
+                           ("last_response_markdown", "last_response")):
+        plain = strip_web_response_label(str(state.get(plain_key) or "").strip())
+        markdown = state.get(key)
+        if plain and plain == text.strip() and isinstance(markdown, str) and markdown.strip():
+            return markdown.strip(), "markdown"
+    return text, "text"
+
+
 def _deep_research_text(state: dict, baseline_responses: int) -> str:
     if not isinstance(state, dict):
         return ""
@@ -5521,6 +5566,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
         "api_key_status": "no_api_key_selected",
         "conversation_url": conv_url,
         "reply": reply,
+        "reply_format": "markdown",  # AI Studio turns are always read as Markdown
         **model_meta,
         "requested_model": model,
         "system_instruction_applied": bool(system_applied),
@@ -6783,8 +6829,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 reply_err = "reply_stopped"
             if not reply_err:
                 _stage_done(progress, "reply")
+            reply_format = "text"
             if isinstance(reply, str):
-                reply = strip_web_response_label(reply)
+                reply, reply_format = _web_reply(final_state, reply)
             conv_url = final_state.get("url") or sent_state.get("url")
             _correct_temp_chat(temp_meta, conv_url)
             if temp_meta.get("temporary_chat") and is_new_chat_url(conv_url or ""):
@@ -6811,6 +6858,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 "mode": mode,
                 "conversation_url": conv_url,
                 "reply": reply,
+                "reply_format": reply_format,
                 **model_meta,
                 "requested_model": model,
                 **temp_meta,
@@ -6958,6 +7006,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
             while True:
                 conv_url = state.get("url") or url
                 reply = _fetch_reply_text(state, source)
+                shown, reply_format = _web_reply(state, reply) if source == "web" else (reply, "markdown")
                 stop = bool(state.get("stop_visible"))
                 model = clean_model_label(state.get("model"))
                 if state.get("reply_error") and not stop:
@@ -6979,7 +7028,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "status": "stopped" if stopped else "complete" if finished else "unconfirmed",
                             "complete": finished and not stopped,
                             "in_progress": False, "timed_out": False,
-                            "reply": reply, "stop_visible": False,
+                            "reply": shown, "reply_format": reply_format, "stop_visible": False,
                             "selected_model": model}
                 if time.monotonic() >= deadline:
                     return {"ok": True, "source": source, "profile": alias,
@@ -6988,7 +7037,7 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
                             "requested_url": url,
                             "status": "in_progress", "complete": False,
                             "in_progress": True, "timed_out": True,
-                            "reply": reply, "stop_visible": stop,
+                            "reply": shown, "reply_format": reply_format, "stop_visible": stop,
                             "selected_model": model}
                 await asyncio.sleep(POLL_S)
                 state = await _read_state(cdp, state_js) or state

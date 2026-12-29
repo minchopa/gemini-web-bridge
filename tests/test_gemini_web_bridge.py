@@ -632,6 +632,45 @@ class TestStrictModelCache(BridgeTestCase):
             self.assertIs(g._model_meta("Pro", fallback, info)["model_verified"], verified, info)
 
 
+class TestWebMarkdownReply(BridgeTestCase):
+    def flow(self, **final_extra):
+        flow = TestReviewFlow()
+        flow.setUp()
+        try:
+            *before, final = flow.success_states()
+            result, cdp, *_ = flow.run_flow([*before, {**final, **final_extra}], requested="Flash",
+                                            replies={g.FOCUS_INPUT_JS: True})
+        finally:
+            flow.tearDown()
+        return result
+
+    def test_the_markdown_of_the_finished_answer_is_returned(self):
+        result = self.flow(last_response_markdown="**최종** 답변")
+        self.assertEqual((result["reply"], result["reply_format"]), ("**최종** 답변", "markdown"), result)
+
+    def test_plain_text_is_the_fallback(self):
+        for extra in ({}, {"last_response_markdown": ""}, {"last_response_markdown": None}):
+            result = self.flow(**extra)
+            self.assertEqual((result["reply"], result["reply_format"]), ("최종 답변", "text"), result)
+
+    def test_completion_is_judged_on_the_plain_text(self):
+        """The Markdown may change between polls (a language label drawn late) without restarting the wait."""
+        states = [fresh_state(response_count=1, last_response="답", last_response_markdown=f"답 {n}",
+                              reply_finished=True) for n in range(5)]
+        cdp = FakeCdp(states=states)
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            text, error, last = asyncio.run(g._wait_reply(cdp, 0, 5.0, poll_s=0))
+        self.assertEqual((text, error), ("답", None))
+        self.assertEqual(g._web_reply(last, text), ("답 2", "markdown"))
+
+    def test_the_research_report_uses_its_own_markdown(self):
+        state = {"deep_research_report": "보고서", "deep_research_report_markdown": "# 보고서",
+                 "last_response": "끝났습니다", "last_response_markdown": "**끝**났습니다"}
+        self.assertEqual(g._web_reply(state, "보고서"), ("# 보고서", "markdown"))
+        self.assertEqual(g._web_reply(state, "끝났습니다"), ("**끝**났습니다", "markdown"))
+        self.assertEqual(g._web_reply(state, "다른 글"), ("다른 글", "text"))
+
+
 class TestSmallFixes(BridgeTestCase):
     def test_half_an_emoji_does_not_break_the_printed_result(self):
         result = g._finalize_result({"ok": True, "reply": "a\ud83d", "images": [{"k\udc00": "\udc00"}],
@@ -6513,6 +6552,40 @@ class TestPageScripts(BridgeTestCase):
             with self.subTest(html=html):
                 self.assertEqual(self.node(html, f"[{g.IMAGE_TOOL_CLICK_JS}, globalThis.clicked ?? []]"),
                                  [expected, clicked])
+
+    # Gemini web's own markup: custom elements around code and tables, hidden labels and source chips.
+    WEB_REPLY = (
+        "<model-response><model-thoughts><message-content><p>속으로 하는 생각</p></message-content></model-thoughts>"
+        "<message-content><h2 class='cdk-visually-hidden'>Gemini의 응답</h2><div class='markdown'>"
+        "<h3>결과 요약</h3><p><b>치명적</b> 결함 <code>a.py:3</code><sources-carousel-inline><button>a.py +1</button>"
+        "</sources-carousel-inline></p>"
+        "<response-element><code-block><div class='code-block'><div class='code-block-decoration header-formatted'>"
+        "<span>Python</span><div class='buttons'><button>코드 복사</button></div></div>"
+        "<pre><code class='code-container'><span>def</span> f():\n    return  1\n</code></pre></div></code-block>"
+        "</response-element>"
+        "<response-element><table-block><table><thead><tr><td>항목</td><td>값</td></tr></thead>"
+        "<tbody><tr><td>a|b</td><td><strong>1</strong></td></tr></tbody></table>"
+        "<div class='table-footer'><span>Sheets로 내보내기</span></div></table-block></response-element>"
+        "<ul><li><p>첫째</p></li><li><p>둘째</p></li></ul>"
+        "<p>값 <span class='math-inline' data-math='x^2'><span class='katex-html'>x2</span></span></p>"
+        "<p hidden='1'>숨김</p></div></message-content>"
+        "<message-actions><button>좋아요</button></message-actions></model-response>")
+    WEB_MARKDOWN = ("### 결과 요약\n\n**치명적** 결함 `a.py:3`\n\n```python\ndef f():\n    return  1\n```\n\n"
+                    "| 항목 | 값 |\n| --- | --- |\n| a\\|b | **1** |\n\n- 첫째\n- 둘째\n\n값 $x^2$")
+
+    def test_a_gemini_web_reply_is_read_as_markdown(self):
+        self.assertEqual(self.node(self.WEB_REPLY, "__webMarkdown(root)"), self.WEB_MARKDOWN)
+
+    def test_web_markdown_is_empty_when_there_is_nothing_it_can_read(self):
+        self.assertEqual(self.node("<div class='response-content'><p>글</p></div>", "__webMarkdown(root)"), "")
+        self.assertEqual(self.node("<p>x</p>", "__webMarkdown(null)"), "")
+        broken = "__webMarkdown({tagName: 'MESSAGE-CONTENT', closest: () => null, get childNodes() { throw 1; }})"
+        self.assertEqual(self.node("<p>x</p>", broken), "")
+
+    def test_a_code_header_without_a_language_gives_a_plain_fence(self):
+        html = ("<message-content><code-block><div class='code-block-decoration'><span>코드 스니펫</span></div>"
+                "<pre><code>a = 1</code></pre></code-block></message-content>")
+        self.assertEqual(self.node(html, "__webMarkdown(root)"), "```\na = 1\n```")
 
     def test_the_tools_menu_listing_names_the_tools_without_clicking(self):
         def item(name, role="menuitemcheckbox", attrs=""):
