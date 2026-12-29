@@ -921,8 +921,77 @@ class TestMcp(RepoCase):
                 result = await client.call_tool("review_diff", {"dry_run": True})
                 return sorted(t.name for t in tools.tools), result
         names, result = asyncio.run(run())
-        self.assertEqual(names, ["ask_gemini", "review_diff"])
+        self.assertEqual(names, ["ask_gemini", "deep_research_result", "deep_research_start", "generate_image",
+                                 "review_diff", "status"])
         self.assertIn("+a = 2", result.structured_content["prompt"])
+
+    def calls(self, name):
+        """What a tool passes on to the bridge function `name`."""
+        seen = []
+
+        async def fake(*args, **kwargs):
+            seen.append((args, kwargs))
+            return {"ok": True}
+
+        patcher = mock.patch.object(g, name, fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_ask_gemini_takes_a_wait_within_limits(self):
+        seen = self.calls("run_review")
+        web = self.module.Tools(self.repo, "web")
+        for wait, passed in ((None, g.DEFAULT_WAIT), (42, 42.0), (0, 1.0), (10 ** 9, self.module.MAX_TOOL_WAIT)):
+            asyncio.run(web.ask_gemini("p", wait=wait))
+            self.assertEqual(seen[-1][1]["wait"], passed, wait)
+
+    def test_deep_research_is_started_detached_and_read_by_its_address(self):
+        started, fetched = self.calls("run_review"), self.calls("run_fetch")
+        web = self.module.Tools(self.repo, "aistudio")  # the same logged-in profile
+        self.write("notes.md", "n")
+        asyncio.run(web.deep_research_start("topic", ["notes.md"]))
+        kwargs = started[0][1]
+        self.assertEqual((kwargs["source"], kwargs["mode"], kwargs["detach"], kwargs["attach"]),
+                         ("web", "deep-research", True, [web.root / "notes.md"]))
+        self.assertEqual(asyncio.run(web.deep_research_start("topic", ["../x"]))["error"], "path_outside_root")
+        url = "https://gemini.google.com/app/abc"
+        asyncio.run(web.deep_research_result(url, wait=5))
+        self.assertEqual((fetched[0][0], fetched[0][1]["wait"]), ((url,), 5.0))
+        for bad in ("https://example.com/app/abc", "https://gemini.google.com/app",
+                    "https://aistudio.google.com/prompts/abc", ""):
+            self.assertEqual(asyncio.run(web.deep_research_result(bad))["error"], "invalid_url", bad)
+        self.assertEqual((len(started), len(fetched)), (1, 1))
+
+    def test_images_are_saved_only_inside_the_root(self):
+        seen = self.calls("run_review")
+        web = self.module.Tools(self.repo, "web")
+        outside = ["..", str(self.tmp)]
+        if os.name != "nt":
+            (self.repo / "out-link").symlink_to(self.tmp)
+            outside += ["out-link", "out-link/new"]
+        for folder in outside:
+            self.assertEqual(asyncio.run(web.generate_image("a cat", folder))["error"], "path_outside_root", folder)
+        self.assertEqual(seen, [])
+        asyncio.run(web.generate_image("a cat", "art/new", aspect_ratio="1:1"))
+        kwargs = seen[0][1]
+        self.assertEqual((kwargs["source"], kwargs["save_images"], kwargs["require_images"]),
+                         ("web", web.root / "art" / "new", True))
+        self.assertEqual(kwargs["image_options"], {"format": None, "aspect_ratio": "1:1", "resolution": None})
+
+    def test_an_api_server_never_opens_the_browser(self):
+        review, fetch, status = self.calls("run_review"), self.calls("run_fetch"), self.calls("run_status")
+        for call in (self.tools.deep_research_start("t"),
+                     self.tools.deep_research_result("https://gemini.google.com/app/abc"),
+                     self.tools.generate_image("a cat")):
+            result = asyncio.run(call)
+            self.assertEqual((result["error"], result["sent"]), ("invalid_source", False), result)
+        for key, ok in (("synthetic-key", True), ("", False)):
+            with mock.patch.dict(os.environ, {g.gemini_api.API_KEY_ENV: key}):
+                result = asyncio.run(self.tools.status())
+            self.assertEqual((result["ok"], result["api_key_present"]), (ok, ok), result)
+        self.assertEqual((review, fetch, status), ([], [], []))
+        asyncio.run(self.module.Tools(self.repo, "auto").status())
+        self.assertEqual(status[0][1], {"source": "auto"})
 
     def test_review_diff_does_not_run_repository_filters(self):
         marker = self.tmp / "ran"
