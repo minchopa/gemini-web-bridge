@@ -466,6 +466,58 @@ class TestModelSelectionIsVerified(BridgeTestCase):
             self.assertIs(seen.pop("strict_model"), True)
 
 
+class TestStrictModelCache(BridgeTestCase):
+    """--strict-model reuses a cached reply only when its model was confirmed."""
+
+    def ask(self, profile, **kw):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return asyncio.run(g.run_review("same", profile_dir=profile, source="web", **kw))
+
+    def seeded(self, **meta):
+        _, profile = make_profile()
+        sent = []
+
+        async def fake(prompt, **kw):
+            sent.append(prompt)
+            return {"ok": True, "complete": True, "source": "web", "reply": "답", **meta}
+        with mock.patch.object(g, "_run_single_review", fake):
+            self.assertTrue(self.ask(profile)["ok"])
+            strict = self.ask(profile, strict_model=True)
+            self.assertTrue(self.ask(profile)["deduped"])  # without the flag it is reused as before
+        self.assertEqual(len(sent), 1)  # never sent again without --force
+        return strict
+
+    def test_a_confirmed_reply_is_reused(self):
+        strict = self.seeded(model_fallback=False, model_verified=True, model_changed=False)
+        self.assertEqual((strict["ok"], strict["deduped"], strict["reply"]), (True, True, "답"), strict)
+
+    def test_an_unconfirmed_reply_is_not_reused(self):
+        cases = [({"model_fallback": False, "model_verified": False}, "cached_reply_model_unverified"),
+                 ({"model_fallback": False}, "cached_reply_model_unverified"),  # an older entry
+                 ({}, "cached_reply_model_unverified"),
+                 ({"model_fallback": True, "model_verified": False}, "cached_reply_from_another_model"),
+                 ({"model_fallback": False, "model_verified": True, "model_changed": True},
+                  "cached_reply_from_another_model")]
+        for meta, reason in cases:
+            with self.subTest(meta=meta):
+                strict = self.seeded(**meta)
+                self.assertEqual((strict["ok"], strict["error"], strict["reason"], strict["sent"]),
+                                 (False, "model_unavailable", reason, False), strict)
+
+    def test_both_needs_both_confirmed_and_api_is_confirmed_by_its_request(self):
+        good = {"source": "web", "model_fallback": False, "model_verified": True}
+        self.assertIsNone(g._cached_model_problem({"source": "both", "aistudio": good, "web": good}))
+        self.assertEqual(g._cached_model_problem({"source": "both", "aistudio": good, "web": {"source": "web"}}),
+                         "cached_reply_model_unverified")
+        self.assertIsNone(g._cached_model_problem({"source": "api"}))
+
+    def test_what_counts_as_verified(self):
+        for fallback, info, verified in ((False, {}, True), (True, {"reason": "x"}, False),
+                                         (False, {"unverified": True}, False),
+                                         (False, {"thinking_missing": True}, False)):
+            self.assertIs(g._model_meta("Pro", fallback, info)["model_verified"], verified, info)
+
+
 class TestSmallFixes(BridgeTestCase):
     def test_half_an_emoji_does_not_break_the_printed_result(self):
         result = g._finalize_result({"ok": True, "reply": "a\ud83d", "images": [{"k\udc00": "\udc00"}],

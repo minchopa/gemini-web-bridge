@@ -4159,7 +4159,9 @@ def _answered_model(final_state: dict, label: str | None) -> dict:
 
 
 def _model_meta(selected, fallback, info: dict) -> dict:
-    meta = {"selected_model": selected, "model_fallback": bool(fallback)}
+    meta = {"selected_model": selected, "model_fallback": bool(fallback),
+            # What --strict-model may reuse later: the model and level asked for, seen on the page.
+            "model_verified": not (fallback or info.get("unverified") or info.get("thinking_missing"))}
     if fallback and info.get("reason"):
         meta["model_fallback_reason"] = info["reason"]
     return meta
@@ -5435,6 +5437,22 @@ def _is_cacheable_result(result) -> bool:
     return True
 
 
+def _cached_model_problem(payload: dict) -> str | None:
+    """Why --strict-model must not reuse a cached reply, or None when its model was confirmed."""
+    parts = [payload]
+    if payload.get("source") == "both" and "reply" not in payload:
+        parts = [payload.get(name) if isinstance(payload.get(name), dict) else {} for name in ("aistudio", "web")]
+    for part in parts:
+        if part.get("source") == "api":  # the request itself names the model
+            continue
+        if part.get("model_fallback") or part.get("model_changed"):
+            return "cached_reply_from_another_model"
+        # Entries written before model_verified existed prove nothing either.
+        if part.get("model_fallback") is not False or part.get("model_verified") is not True:
+            return "cached_reply_model_unverified"
+    return None
+
+
 def _no_resend_reason(result) -> str | None:
     """Why a failed result must not be sent again to another source or profile (None = it may).
     source=both nests one result per source. An AI Studio error reply is a finished failure, so
@@ -6057,11 +6075,12 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
                     model=model, system_sha256=system_sha256, attachments=attachments)):
                 _add_record_warning(result, "audit_log_failed")
             return result
-        if action == "reuse" and strict_model and any(
-                part.get("model_fallback") for part in (payload, payload.get("aistudio"), payload.get("web"))
-                if isinstance(part, dict)):
-            return {"ok": False, "error": "model_unavailable", "reason": "cached_reply_from_another_model",
-                    "detail": "an identical request was just answered by another model, so --strict-model did "
+        problem = _cached_model_problem(payload) if action == "reuse" and strict_model else None
+        if problem:
+            answered = ("by another model" if problem == "cached_reply_from_another_model"
+                        else "without a confirmed model")
+            return {"ok": False, "error": "model_unavailable", "reason": problem,
+                    "detail": f"an identical request was just answered {answered}, so --strict-model did "
                               "not reuse or resend it; rerun with --force to send it again",
                     "mode": mode, "profile": alias, "used_profile": alias, "sent": False, "deduped": False,
                     **shield}
