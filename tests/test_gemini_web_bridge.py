@@ -3453,6 +3453,328 @@ class TestProductionHardening(BridgeTestCase):
 
 
 
+class DoctorCdp(FakeCdp):
+    """A page with a file input, for doctor --deep."""
+
+    def __init__(self, *args, file_input=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.file_input = file_input
+
+    async def call(self, method, **params):
+        await super().call(method, **params)
+        if method == "Runtime.evaluate" and self.file_input:
+            return {"result": {"objectId": "input-1"}}
+        return {}
+
+
+class AiDoctorCdp(DoctorCdp):
+    async def js(self, expr):
+        if expr == g.AI_STUDIO_STATE_JS:
+            self.js_exprs.append(expr)
+            return self.states[0]
+        return await super().js(expr)
+
+
+def healthy_web_cdp(**over):
+    temp = {"active": False}
+    image = {"on": False}
+    chips = {name: {"value": None, "disabled": False} for name in g.IMAGE_OPTION_VALUES}
+    replies = {
+        g.DOCTOR_WEB_SELECTORS_JS: {"input": True, "model_button": True, "send_button": False},
+        g.TEMP_CHAT_STATE_JS: lambda: {"found": True, "active": temp["active"]},
+        g.TEMP_CHAT_TOGGLE_JS: lambda: temp.__setitem__("active", not temp["active"]) or True,
+        g.MODEL_LABEL_JS: "Neon High", g.MODEL_OPEN_JS: True, g.THINKING_LEVEL_OPEN_JS: False,
+        g.MODEL_OPTIONS_JS: [{"index": 0, "text": "Neon High"}],
+        g.FOCUS_INPUT_JS: True, g.SEND_BUTTON_PROBE_JS: True,
+        g.DEEP_RESEARCH_TOOLS_OPEN_JS: True, g.DEEP_RESEARCH_MORE_TOOLS_JS: True,
+        g.TOOLS_MENU_PROBE_JS: {"items": ["이미지 만들기", "Deep Research"], "image": True, "deep_research": True},
+        g.IMAGE_MODE_STATE_JS: lambda: {"active": image["on"], "options": chips if image["on"] else {}},
+        g.IMAGE_TOOL_CLICK_JS: lambda: image.__setitem__("on", True) or "clicked",
+        **{g.image_option_open_js(name): True for name in g.IMAGE_OPTION_VALUES},
+        **{g.image_option_values_js(name): ["a", "b"] for name in g.IMAGE_OPTION_VALUES},
+    }
+    replies.update(over)
+    return DoctorCdp(states=[fresh_state(model="Neon High")], replies=replies)
+
+
+def healthy_ai_cdp(**over):
+    replies = {
+        g.DOCTOR_AI_SELECTORS_JS: {"input": True, "model_button": True, "send_button": True, "api_key": {
+            "found": True, "aria_label": "No API key selected", "text": "key_off"}},
+        g.AI_MODEL_LABEL_JS: "Gemini Neon", g.AI_MODEL_OPEN_JS: True,
+        g.AI_MODEL_OPTIONS_JS: [{"index": 0, "text": "Gemini Neon"}],
+        g.AI_THINKING_STATE_JS: {"found": True, "value": "High"}, g.AI_THINKING_OPEN_JS: True,
+        g.AI_THINKING_OPTIONS_JS: [{"index": 0, "text": "High"}],
+        g.AI_STUDIO_FOCUS_JS: True, g.RUN_BUTTON_PROBE_JS: True, g.AI_SYSTEM_OPEN_JS: True,
+    }
+    replies.update(over)
+    return AiDoctorCdp(states=[ai_fresh_state()], replies=replies)
+
+
+class TestDoctorDeep(BridgeTestCase):
+    def doctor(self, web=None, ai=None, profile=None, canary_cdp=None, **kw):
+        if profile is None:
+            _tmp, profile = make_profile()
+        for folder in (profile, profile.parent, profile.parent.parent):
+            os.chmod(folder, 0o700)
+        web, ai = web or healthy_web_cdp(), ai or healthy_ai_cdp()
+        tabs = []
+
+        async def fake_wait_port(*_args):
+            return 9333
+
+        async def fake_new_target(port, url):
+            tabs.append(url)
+            if "gemini.google.com" not in url:
+                return "ws://ai", "t"
+            return ("ws://canary" if tabs.count(url) > 1 else "ws://web"), "t"
+
+        async def nothing(*_args):
+            pass
+
+        @contextlib.asynccontextmanager
+        async def fake_session(ws_url):
+            yield {"ws://web": web, "ws://ai": ai, "ws://canary": canary_cdp}[ws_url]
+
+        with mock.patch.object(g, "_live_port", return_value=None), \
+                mock.patch.object(g, "_launch_headless", side_effect=lambda *a, **k: FakeProc()), \
+                mock.patch.object(g, "_wait_for_port", fake_wait_port), \
+                mock.patch.object(g, "_new_target", fake_new_target), \
+                mock.patch.object(g, "_close_browser", nothing), \
+                mock.patch.object(g, "_close_target", nothing), \
+                mock.patch.object(g, "_cdp_session", fake_session), \
+                mock.patch.object(g, "CHROME_CANDIDATES", [Path("/opt/chrome")]), \
+                mock.patch.object(g, "_chromium_version", return_value="150.0.0.0"), \
+                mock.patch.object(g, "SETTLE_S", 0), \
+                mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            result = asyncio.run(g.run_doctor(profile_dir=profile, **kw))
+        return result, web, ai
+
+    @staticmethod
+    def sent_anything(cdp):
+        clicked = any(script in cdp.js_exprs for script in (g.CLICK_SEND_JS, g.AI_STUDIO_SEND_JS))
+        entered = any(c[1].get("key") == "Enter" for c in cdp.calls if c[0] == "Input.dispatchKeyEvent")
+        return clicked or entered
+
+    @staticmethod
+    def by_id(result):
+        return {check["id"]: check for check in result["checks"]}
+
+    def test_a_healthy_page_passes_every_check_and_nothing_is_sent(self):
+        result, web, ai = self.doctor(deep=True)
+        expected_broken = [] if not g.IS_WINDOWS else result["broken"]
+        self.assertEqual(result["broken"], expected_broken, result["checks"])
+        checks = self.by_id(result)
+        self.assertEqual({c["id"] for c in g.CHECKS} - set(checks), set())
+        self.assertEqual(set(checks["web.temp_chat"]), {"id", "ok", "detail", "fix"})
+        self.assertIsNone(checks["web.temp_chat"]["fix"])
+        self.assertIn("resolution: a, b", checks["web.image_chip"]["detail"])
+        self.assertIn("150.0.0.0", checks["env.chromium"]["detail"])
+        self.assertEqual(result["summary"]["broken"], len(result["broken"]))
+        self.assertEqual(result["summary"]["ok"] + result["summary"]["skipped"] + result["summary"]["broken"],
+                         len(result["checks"]))
+        self.assertEqual((result["ok"], result["sent"]), (True, False))
+        for cdp in (web, ai):
+            self.assertFalse(self.sent_anything(cdp))
+            self.assertEqual(cdp.box, "")  # the draft is gone
+        self.assertIn(("Input.insertText", {"text": g.DOCTOR_DRAFT}), web.calls)
+
+    def test_without_deep_nothing_is_typed_or_opened(self):
+        result, web, ai = self.doctor()
+        self.assertEqual([c["id"] for c in result["checks"] if c["id"].startswith(("web.", "aistudio."))],
+                         [c["id"] for c in g.CHECKS if not c["deep"]])
+        for cdp in (web, ai):
+            self.assertFalse([c for c in cdp.calls if c[0] == "Input.insertText"])
+            self.assertEqual(len(cdp.js_exprs), 2)  # the state and the selector probe, as before
+
+    def test_each_broken_control_is_named_with_a_fix(self):
+        web = healthy_web_cdp(**{g.TEMP_CHAT_STATE_JS: {"found": False}, g.SEND_BUTTON_PROBE_JS: False,
+                                 g.TOOLS_MENU_PROBE_JS: {"items": ["Canvas"], "image": False,
+                                                         "deep_research": False},
+                                 g.image_option_values_js("resolution"): None})
+        web.file_input = False
+        web.replies[g.ATTACH_MENU_OPEN_JS] = False
+        ai = healthy_ai_cdp(**{g.AI_THINKING_STATE_JS: {"found": False}, g.RUN_BUTTON_PROBE_JS: False})
+        result, *_ = self.doctor(web, ai, deep=True)
+        broken = [name for name in result["broken"] if not name.startswith("env.")]
+        self.assertEqual(broken, ["web.temp_chat", "web.send_button", "web.file_input", "web.tools_menu",
+                                  "web.image_chip", "aistudio.thinking_level", "aistudio.run_button"], result)
+        checks = self.by_id(result)
+        self.assertTrue(all(checks[name]["fix"] for name in broken))
+        self.assertIn("image: missing", checks["web.tools_menu"]["detail"])
+        self.assertEqual(web.box, "")
+
+    def test_a_tool_behind_more_tools_is_reported_with_its_step(self):
+        menus = iter([{"items": ["이미지 만들기"], "image": True, "deep_research": False},
+                      {"items": ["Deep Research"], "image": False, "deep_research": True}])
+        web = healthy_web_cdp(**{g.TOOLS_MENU_PROBE_JS: lambda: next(menus)})
+        result, *_ = self.doctor(web, deep=True)
+        self.assertIn("image: step 1; deep_research: step 2", self.by_id(result)["web.tools_menu"]["detail"])
+
+    def test_logged_out_skips_the_checks_that_need_the_page(self):
+        web = healthy_web_cdp()
+        web.states = [fresh_state(login_required=True, logged_in=False, input_ready=False)]
+        result, *_ = self.doctor(web, deep=True, canary=True)
+        checks = self.by_id(result)
+        self.assertIs(checks["web.login"]["ok"], False)
+        self.assertEqual({checks[c["id"]]["ok"] for c in g.CHECKS if c["source"] == "web"} - {False}, {None})
+        self.assertIsNone(checks["web.canary"]["ok"])
+        self.assertIn("web.login", result["broken"])
+        self.assertFalse(web.calls)
+
+    def canary_states(self, stop=True, done=True):
+        conv = "https://gemini.google.com/app/c1"
+        base = dict(url=conv, turns=1, user_turns=1, user_texts=[g.CANARY_PROMPT])
+        return [fresh_state(), fresh_state(**base, stop_visible=stop),
+                fresh_state(**base, response_count=1, last_response="OK", reply_finished=done)]
+
+    def test_canary_sends_one_message_and_reports_the_signals(self):
+        for stop, done in ((True, True), (False, True), (True, False)):
+            with self.subTest(stop=stop, done=done):
+                cdp = FakeCdp(states=self.canary_states(stop, done), replies={
+                    g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: True,
+                    g.TEMP_CHAT_STATE_JS: {"found": False}})
+                _tmp, profile = make_profile()
+                with mock.patch.object(g, "REPLY_POLL_S", 0.001), mock.patch.object(g, "QUIET_POLLS_UNMARKED", 3):
+                    result, *_ = self.doctor(canary_cdp=cdp, canary=True, profile=profile)
+                self.assertEqual(result["signals"], {"stop_button_seen": stop, "end_marker_seen": done}, result)
+                self.assertIs(self.by_id(result)["web.canary"]["ok"], stop and done)
+                self.assertTrue(result["sent"])
+                self.assertEqual(cdp.js_exprs.count(g.CLICK_SEND_JS), 1)
+                self.assertNotIn(g.MODEL_OPEN_JS, cdp.js_exprs)  # the model is left as it is
+                records = [json.loads(line) for line in (profile.parent / "audit.jsonl").read_text().splitlines()]
+                self.assertEqual([(r["mode"], r["ok"]) for r in records], [("canary", True)])
+
+    def test_a_busy_profile_still_reports_this_computer(self):
+        _tmp, profile = make_profile()
+        lock = g._try_lock(profile, "review")
+        try:
+            result, *_ = self.doctor(profile=profile, deep=True)
+        finally:
+            lock.close()
+        self.assertEqual((result["error"], result["broken"][0]), ("busy", "env.lock"), result)
+        self.assertIn("review", self.by_id(result)["env.lock"]["detail"])
+        self.assertIn("env.audit", self.by_id(result))
+
+    def test_every_page_script_is_checked_or_says_why_not(self):
+        scripts = {name: value for name, value in vars(g).items()
+                   if name.endswith("_JS") and isinstance(value, str) and name != "JS_HELPERS"
+                   and not name.startswith(("_IMAGE", "_TURN"))}
+        checked = {script for check in g.CHECKS for script in check["script"]}
+        missing = [name for name, value in scripts.items()
+                   if value not in checked and name not in g.DOCTOR_UNCHECKED]
+        self.assertEqual(missing, [], "add a doctor check, or a reason in DOCTOR_UNCHECKED")
+        self.assertEqual([name for name in g.DOCTOR_UNCHECKED if name not in scripts], [])
+        self.assertEqual(len({c["id"] for c in g.CHECKS}), len(g.CHECKS))
+        self.assertTrue(all(c["source"] in ("web", "aistudio") and c["expect"] and c["fix"] for c in g.CHECKS))
+
+    @unittest.skipIf(g.IS_WINDOWS, "POSIX permissions")
+    def test_loose_permissions_come_with_chmod(self):
+        _tmp, profile = make_profile()
+        for folder in (profile, profile.parent, profile.parent.parent):
+            os.chmod(folder, 0o700)
+        self.assertIs(g._permission_check(profile)["ok"], True)
+        os.chmod(profile.parent, 0o755)
+        (profile.parent / "browser.json").write_text("{}")
+        os.chmod(profile.parent / "browser.json", 0o644)
+        check = g._permission_check(profile)
+        self.assertIs(check["ok"], False)
+        self.assertIn("chmod 700 ", check["fix"])
+        self.assertIn("chmod 600 ", check["fix"])
+
+    def test_the_audit_log_is_summarised_per_backend(self):
+        _tmp, profile = make_profile()
+        for record in ({"used_source": "web", "ok": True, "timestamp": "2026-12-01T00:00:00+00:00"},
+                       {"used_source": "web", "ok": False, "error": "timeout", "timestamp": "2026-12-02T00:00:00+00:00"},
+                       {"used_source": "web", "ok": False, "error": "timeout", "timestamp": "2026-12-03T00:00:00+00:00"},
+                       {"used_source": "aistudio", "ok": False, "error": "free text of a model",
+                        "timestamp": "2026-12-04T00:00:00+00:00"}):
+            g._append_audit(profile, record)
+        check, backends = g._audit_log_check(profile)
+        self.assertIs(check["ok"], True)
+        self.assertEqual(backends["web"], {"last_success": "2026-12-01T00:00:00+00:00",
+                                           "last_failure": "2026-12-03T00:00:00+00:00", "errors": {"timeout": 2}})
+        self.assertEqual(backends["aistudio"]["errors"], {"unknown_error": 1})
+        with (profile.parent / "audit.jsonl").open("a") as handle:
+            handle.write("{broken\n")
+        self.assertIs(g._audit_log_check(profile)[0]["ok"], False)
+
+    def test_cli_flags_and_the_exit_code(self):
+        seen = {}
+
+        async def fake_doctor(**kw):
+            seen.update(kw)
+            return {"ok": True, "broken": ["web.temp_chat"]}
+        with mock.patch.object(g, "run_doctor", fake_doctor), redirect_stdout(io.StringIO()):
+            g.main(["doctor", "--exit-code"])  # without a deeper check, broken does not change the code
+            self.assertNotIn("deep", seen)
+            with self.assertRaises(SystemExit) as stop:
+                g.main(["doctor", "--deep", "--canary", "--exit-code"])
+        self.assertEqual((seen["deep"], seen["canary"], stop.exception.code), (True, True, 1))
+
+
+class TestAuditRotationAndCache(BridgeTestCase):
+    def ask(self, profile, prompt="same", **kw):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return asyncio.run(g.run_review(prompt, profile_dir=profile, source="web", **kw))
+
+    def test_a_full_log_is_moved_aside_and_still_counts_for_duplicates(self):
+        _, profile = make_profile()
+        log = profile.parent / "audit.jsonl"
+        sent = []
+
+        async def fake(prompt, **kw):
+            sent.append(prompt)
+            return {"ok": False, "error": "timeout", "source": "web", "sent": True, "detail": "x"}
+        with mock.patch.object(g, "_run_single_review", fake), mock.patch.object(g, "AUDIT_ROTATE_BYTES", 200):
+            self.ask(profile)
+            self.assertGreater(log.stat().st_size, 200)
+            g._append_audit(profile, {"ok": True, "prompt_sha256": "other"})
+            older = log.with_name("audit.jsonl.1")
+            self.assertIn('"unanswered"', older.read_text())
+            self.assertNotIn('"unanswered"', log.read_text())
+            self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
+            log.unlink()  # only the older log left: it is still read
+            self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
+        self.assertEqual(len(sent), 1)
+        if not g.IS_WINDOWS:
+            self.assertEqual(older.stat().st_mode & 0o777, 0o600)
+
+    def test_only_one_call_rotates_at_a_time(self):
+        _, profile = make_profile()
+        log = profile.parent / "audit.jsonl"
+        log.write_text("x" * 300)
+        handle = g._open_locked(profile.parent / "audit.lock")
+        try:
+            with mock.patch.object(g, "AUDIT_ROTATE_BYTES", 200):
+                g._rotate_audit(log)
+            self.assertFalse(log.with_name("audit.jsonl.1").exists())
+        finally:
+            handle.close()
+        self.assertEqual(g.AUDIT_ROTATE_BYTES, 5 * 1024 * 1024)
+
+    def test_old_replies_go_even_when_the_call_sends_nothing(self):
+        _, profile = make_profile()
+        cache = profile.parent / "reply_cache"
+        cache.mkdir()
+        old, half, fresh = cache / "old.json", cache / ".old.json.1.2.tmp", cache / "fresh.json"
+        past = time.time() - g.DEEP_RESEARCH_DEDUPE_WINDOW - 10
+        for path in (old, half, fresh):
+            path.write_text("{}")
+        for path in (old, half):
+            os.utime(path, (past, past))
+
+        async def fail(prompt, **kw):
+            return {"ok": False, "error": "logged_out", "source": "web"}
+        with mock.patch.object(g, "_run_single_review", fail):
+            self.ask(profile, "new prompt")
+        self.assertEqual([p.name for p in cache.iterdir()], ["fresh.json"])
+        os.utime(fresh, (past, past))
+        with mock.patch.object(g, "_run_single_review", fail):
+            self.ask(profile, "new prompt", dedupe_window=86400)  # a longer window keeps more
+        self.assertTrue(fresh.exists())
+
+
 class FakeSocket:
     """Answers each CDP message with what `script` returns for its id: messages, an exception to
     raise, or nothing at all (the page does not answer)."""
@@ -6191,6 +6513,21 @@ class TestPageScripts(BridgeTestCase):
             with self.subTest(html=html):
                 self.assertEqual(self.node(html, f"[{g.IMAGE_TOOL_CLICK_JS}, globalThis.clicked ?? []]"),
                                  [expected, clicked])
+
+    def test_the_tools_menu_listing_names_the_tools_without_clicking(self):
+        def item(name, role="menuitemcheckbox", attrs=""):
+            return f'<gem-menu-item role="{role}" {attrs}>{name}</gem-menu-item>'
+        html = item("이미지 만들기") + item("Deep Research") + item("도구 더보기", "menuitem") + item("숨김", attrs='hidden="1"')
+        self.assertEqual(self.node(html, f"[{g.TOOLS_MENU_PROBE_JS}, globalThis.clicked ?? []]"), [
+            {"items": ["이미지 만들기", "Deep Research", "도구 더보기"], "image": True, "deep_research": True}, []])
+        self.assertIsNone(self.node("<div></div>", g.TOOLS_MENU_PROBE_JS))
+
+    def test_the_option_menu_listing_clicks_nothing(self):
+        menu = ('<div role="menu" aria-label="해상도"><button role="menuitemradio">1K</button>'
+                '<button role="menuitemradio">2K</button></div>')
+        self.assertEqual(self.node(menu, f"[{g.image_option_values_js('resolution')}, globalThis.clicked ?? []]"),
+                         [["1K", "2K"], []])
+        self.assertIsNone(self.node(menu, g.image_option_values_js("aspect_ratio")))
 
     def test_the_image_chip_and_the_options_under_the_box(self):
         def chip(label="", text="", extra=""):

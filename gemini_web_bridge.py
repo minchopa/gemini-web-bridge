@@ -41,6 +41,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -2271,13 +2272,17 @@ DEEP_RESEARCH_MORE_TOOLS_JS = "(() => {" + JS_HELPERS + r"""
   return false;
 })()"""
 
+# The items of the tools menu, for the flow that clicks them and for doctor, which only lists them.
+DEEP_RESEARCH_ITEM_RE = r"/deep\s*research/i"
+IMAGE_TOOL_ITEM_RE = r"/이미지\s*(만들기|생성)|(create|generate)\s*(an?\s*)?images?|image\s*generation|^(이미지|images?)$/i"
+
 DEEP_RESEARCH_SELECT_JS = "(() => {" + JS_HELPERS + r"""
   for (const sel of ['[role="menuitemcheckbox"]', '[role="menuitem"]']) {
     for (const el of document.querySelectorAll(sel)) {
       if (!__visible(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
       const t = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || ''))
         .replace(/\s+/g, ' ').trim();
-      if (/deep\s*research/i.test(t)) { el.click(); return t; }
+      if (""" + DEEP_RESEARCH_ITEM_RE + r""".test(t)) { el.click(); return t; }
     }
   }
   return false;
@@ -2314,7 +2319,7 @@ TEMP_CHAT_TOGGLE_JS = "(() => {" + JS_HELPERS + r"""
 # Clicks "Create image" in the open tools menu. An item that is already checked is left alone: a click
 # would turn the tool off again.
 IMAGE_TOOL_CLICK_JS = "(() => {" + JS_HELPERS + r"""
-  const re = /이미지\s*(만들기|생성)|(create|generate)\s*(an?\s*)?images?|image\s*generation|^(이미지|images?)$/i;
+  const re = """ + IMAGE_TOOL_ITEM_RE + r""";
   for (const sel of ['[role="menuitemcheckbox"]', '[role="menuitem"]']) {
     for (const el of document.querySelectorAll(sel)) {
       if (!__visible(el)) continue;
@@ -2327,6 +2332,21 @@ IMAGE_TOOL_CLICK_JS = "(() => {" + JS_HELPERS + r"""
     }
   }
   return '';
+})()"""
+
+# The visible entries of the open tools menu; null while there is none. Nothing is clicked.
+TOOLS_MENU_PROBE_JS = "(() => {" + JS_HELPERS + r"""
+  const items = [];
+  let image = false, research = false;
+  for (const el of document.querySelectorAll('[role="menuitemcheckbox"], [role="menuitem"]')) {
+    if (!__visible(el)) continue;
+    const names = [el.innerText || '', el.getAttribute('aria-label') || ''].map(t => t.replace(/\s+/g, ' ').trim());
+    if (!names.some(Boolean)) continue;
+    items.push(__clip(names.find(Boolean), 60));
+    image = image || names.some(t => """ + IMAGE_TOOL_ITEM_RE + r""".test(t));
+    research = research || """ + DEEP_RESEARCH_ITEM_RE + r""".test(names.join(' '));
+  }
+  return items.length ? {items, image, deep_research: research} : null;
 })()"""
 
 # The controls Gemini web shows under the prompt box in image mode, once the box holds text. A chip is
@@ -2384,25 +2404,41 @@ def image_option_open_js(name: str) -> str:
 })()""" % json.dumps(name)
 
 
+_IMAGE_MENU_JS = r"""
+  const __text = (el) => (el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim();
+  const __menuItems = (name) => {
+    const re = new RegExp('^(?:' + __labels[name] + ')$', 'i');
+    for (const menu of document.querySelectorAll('[role="menu"]')) {
+      if (!__visible(menu) || !re.test((menu.getAttribute('aria-label') || '').trim())) continue;
+      const items = [...menu.querySelectorAll('[role="menuitemradio"]')].filter(__visible);
+      if (items.length) return items;
+    }
+    return null;
+  };
+"""
+
+
+def image_option_values_js(name: str) -> str:
+    """The entries of the open menu of this option, none clicked; null while that menu is not there."""
+    return "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + _IMAGE_MENU_JS + r"""
+  const items = __menuItems(%s);
+  return items ? items.map(__text) : null;
+})()""" % json.dumps(name)
+
+
 def image_option_pick_js(name: str, value: str) -> str:
     """Click one entry of the open menu of this option; null while that menu is not there."""
-    return "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + r"""
-  const re = new RegExp('^(?:' + __labels[%s] + ')$', 'i');
+    return "(() => {" + JS_HELPERS + _IMAGE_CHIP_JS + _IMAGE_MENU_JS + r"""
+  const items = __menuItems(%s);
   const wanted = %s;
-  const text = (el) => (el.getAttribute('aria-label') || el.innerText || '').replace(/\s+/g, ' ').trim();
-  for (const menu of document.querySelectorAll('[role="menu"]')) {
-    if (!__visible(menu) || !re.test((menu.getAttribute('aria-label') || '').trim())) continue;
-    const items = [...menu.querySelectorAll('[role="menuitemradio"]')].filter(__visible);
-    if (!items.length) continue;
-    const off = (el) => !!el.disabled || el.getAttribute('aria-disabled') === 'true';
-    const available = items.filter(el => !off(el)).map(text);  // GIF turns some ratios off
-    const item = items.find(el => wanted.includes(text(el).toLowerCase()));
-    if (!item) return {result: 'missing', available};
-    if (off(item)) return {result: 'disabled', available};
-    item.click();
-    return {result: 'clicked', available};
-  }
-  return null;
+  if (!items) return null;
+  const off = (el) => !!el.disabled || el.getAttribute('aria-disabled') === 'true';
+  const available = items.filter(el => !off(el)).map(__text);  // GIF turns some ratios off
+  const item = items.find(el => wanted.includes(__text(el).toLowerCase()));
+  if (!item) return {result: 'missing', available};
+  if (off(item)) return {result: 'disabled', available};
+  item.click();
+  return {result: 'clicked', available};
 })()""" % (json.dumps(name), json.dumps(IMAGE_OPTION_VALUES[name][value], ensure_ascii=False))
 
 
@@ -3634,10 +3670,48 @@ def _parse_iso_timestamp(value) -> float | None:
     return dt.timestamp()
 
 
+# The log is read in full before every send, so it is kept short: one older file, audit.jsonl.1.
+AUDIT_ROTATE_BYTES = 5 * 1024 * 1024
+
+
+def _rotated_audit_path(path: Path) -> Path:
+    return path.with_name(path.name + ".1")
+
+
+def _rotate_audit(path: Path) -> None:
+    """Move a full audit log aside. Under a lock and checked again inside it: two calls doing this at
+    once would move the new, nearly empty log over the old one and lose the sends in it."""
+    with contextlib.suppress(OSError):  # not rotating now is harmless; the next record tries again
+        if path.stat().st_size < AUDIT_ROTATE_BYTES:
+            return
+        handle = _open_locked(path.with_name("audit.lock"))
+        if handle is None:
+            return
+        with handle:
+            if path.stat().st_size >= AUDIT_ROTATE_BYTES:
+                os.replace(path, _rotated_audit_path(path))
+
+
+def _read_audit_lines(path: Path):
+    """The lines of the older log and then the current one. The current one is opened first, so a
+    rotation between the two opens shows its records twice instead of not at all."""
+    handles = []
+    try:
+        for name in (path, _rotated_audit_path(path)):
+            with contextlib.suppress(FileNotFoundError):
+                handles.append(name.open("r", encoding="utf-8", errors="replace"))
+        for handle in reversed(handles):
+            yield from handle
+    finally:
+        for handle in handles:
+            handle.close()
+
+
 def _append_audit(profile_dir: Path, record: dict) -> bool:
     path = _audit_path(profile_dir)
     try:
         _make_private_dir(path.parent)
+        _rotate_audit(path)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             _set_private_mode(fd)
@@ -3676,7 +3750,7 @@ def _prune_reply_cache(cache_dir: Path, window: float) -> None:
     """Delete replies too old for any dedupe window, so full reviews do not pile up on disk."""
     cutoff = time.time() - max(window, STANDARD_DEDUPE_WINDOW, DEEP_RESEARCH_DEDUPE_WINDOW)
     try:
-        for path in cache_dir.glob("*.json"):
+        for path in (*cache_dir.glob("*.json"), *cache_dir.glob(".*.tmp")):  # and half-written ones
             try:
                 if path.stat().st_mtime < cutoff:
                     path.unlink()
@@ -3708,49 +3782,48 @@ def _find_recent_success_audit(profile_dir: Path, prompt_sha256: str, mode: str,
     if window is None or window <= 0:
         return None, AUDIT_OK
     path = _audit_path(profile_dir)
-    if not path.is_file():
+    if not (path.is_file() or _rotated_audit_path(path).is_file()):
         return None, AUDIT_MISSING
     model = _dedupe_model(model)
     now_ts = time.time() if now is None else float(now)
     best: tuple[tuple[bool, float], dict] | None = None
     state = AUDIT_OK
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except Exception:
-                    state = AUDIT_CORRUPT
-                    continue
-                if not isinstance(record, dict):
-                    state = AUDIT_CORRUPT
-                    continue
-                if record.get("prompt_sha256") != prompt_sha256:
-                    continue
-                if record.get("mode") != mode or record.get("source") != source:
-                    continue
-                if record.get("system_instruction_sha256", "") != system_sha256:
-                    continue
-                if (record.get("attachments_sha256") or "") != attachments_sha256:
-                    continue
-                if "model" in record and _dedupe_model(record.get("model")) != model:
-                    continue
-                if not (record.get("ok") or record.get("unanswered")) or record.get("deduped"):
-                    continue
-                if record.get("reply_cache") == REPLY_CACHE_IMAGE_RUN:
-                    continue
-                ts = _parse_iso_timestamp(record.get("timestamp"))
-                if ts is None:
-                    continue
-                age = now_ts - ts
-                if age < 0 or age > window:
-                    continue
-                rank = (bool(record.get("ok")), ts)
-                if best is None or rank >= best[0]:
-                    best = (rank, record)
+        for line in _read_audit_lines(path):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except Exception:
+                state = AUDIT_CORRUPT
+                continue
+            if not isinstance(record, dict):
+                state = AUDIT_CORRUPT
+                continue
+            if record.get("prompt_sha256") != prompt_sha256:
+                continue
+            if record.get("mode") != mode or record.get("source") != source:
+                continue
+            if record.get("system_instruction_sha256", "") != system_sha256:
+                continue
+            if (record.get("attachments_sha256") or "") != attachments_sha256:
+                continue
+            if "model" in record and _dedupe_model(record.get("model")) != model:
+                continue
+            if not (record.get("ok") or record.get("unanswered")) or record.get("deduped"):
+                continue
+            if record.get("reply_cache") == REPLY_CACHE_IMAGE_RUN:
+                continue
+            ts = _parse_iso_timestamp(record.get("timestamp"))
+            if ts is None:
+                continue
+            age = now_ts - ts
+            if age < 0 or age > window:
+                continue
+            rank = (bool(record.get("ok")), ts)
+            if best is None or rank >= best[0]:
+                best = (rank, record)
     except (OSError, ValueError):
         state = AUDIT_CORRUPT
     return (best[1] if best is not None else None), state
@@ -4685,22 +4758,29 @@ def _attach_state_js(names) -> str:
 })()"""
 
 
+async def _query_file_input(cdp: Cdp) -> str | None:
+    found = await cdp.call("Runtime.evaluate", expression=ATTACH_INPUT_JS)
+    return (found.get("result") or {}).get("objectId")
+
+
+async def _find_file_input(cdp: Cdp) -> str | None:
+    """The page's file input, opening the upload menu once if it is only made then."""
+    object_id = await _query_file_input(cdp)
+    if object_id is None and await cdp.js(ATTACH_MENU_OPEN_JS):
+        for _ in range(6):
+            await asyncio.sleep(0.5)
+            object_id = await _query_file_input(cdp)
+            if object_id is not None:
+                break
+        await _press_escape(cdp)
+    return object_id
+
+
 async def _attach_files(cdp: Cdp, paths) -> dict | None:
     """Upload files through the page's own file input and wait until all of them are ready.
     Returns None on success or an error result. Nothing has been sent at that point, so falling
     back to another source stays safe."""
-    async def find_input() -> str | None:
-        found = await cdp.call("Runtime.evaluate", expression=ATTACH_INPUT_JS)
-        return (found.get("result") or {}).get("objectId")
-
-    object_id = await find_input()
-    if object_id is None and await cdp.js(ATTACH_MENU_OPEN_JS):
-        for _ in range(6):
-            await asyncio.sleep(0.5)
-            object_id = await find_input()
-            if object_id is not None:
-                break
-        await _press_escape(cdp)
+    object_id = await _find_file_input(cdp)
     if object_id is None:
         return {"ok": False, "error": "attachment_input_missing",
                 "detail": "the page has no file upload control for text files"}
@@ -4715,7 +4795,7 @@ async def _attach_files(cdp: Cdp, paths) -> dict | None:
     expected = 0
     for batch in batches:
         if expected:
-            object_id = await find_input() or object_id
+            object_id = await _query_file_input(cdp) or object_id
         await cdp.call("DOM.setFileInputFiles", objectId=object_id, files=batch)
         expected += len(batch)
         error = await _wait_attached(cdp, names[:expected])
@@ -4949,7 +5029,7 @@ def _apply_stop_signals(result: dict, state: dict) -> None:
 
 
 async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: float | None = None,
-                      state_js: str = STATE_JS, stop_seen: bool = False):
+                      state_js: str = STATE_JS, stop_seen: bool = False, signals: dict | None = None):
     poll_s = min(POLL_S, REPLY_POLL_S) if poll_s is None else poll_s
     started = time.monotonic()
     deadline = started + wait
@@ -4972,6 +5052,8 @@ async def _wait_reply(cdp: Cdp, baseline_responses: int, wait: float, poll_s: fl
         text = (last.get("last_response") or "") if count > baseline_responses else ""
         stop = bool(last.get("stop_visible"))
         stop_seen = stop_seen or stop
+        if signals is not None and stop:
+            signals["stop_button_seen"] = True
         marked_but_busy = bool(stop and text and last.get("reply_finished"))
         stuck = (stuck + 1 if marked_but_busy and text == stuck_text else int(marked_but_busy))
         stuck_text = text
@@ -6124,6 +6206,8 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         dedupe_window = float(dedupe_window)
     except (TypeError, ValueError):
         dedupe_window = 0.0
+    for _alias, pdir in targets:  # also when nothing is sent, so old answers do not stay on disk
+        _prune_reply_cache(_reply_cache_dir(pdir), dedupe_window)
     primary_profile = targets[0][0] if targets else "default"
     model_key = _dedupe_model(model)
 
@@ -6468,7 +6552,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                               attach_paths=None, thinking: str | None = None,
                               browser_opts: BrowserOptions | None = None,
                               image_options: dict | None = None, strict_model: bool = False,
-                         lock_wait: float = 0.0) -> dict:
+                              lock_wait: float = 0.0, signals: dict | None = None) -> dict:
     progress = {} if progress is None else progress
     profile_dir = Path(profile_dir) if profile_dir else _default_profile_dir()
     if not prompt or not prompt.strip():
@@ -6688,8 +6772,13 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                 if reply_err == "timeout" and image_metas:  # save what is there
                     reply_err, image_timed_out = None, True
             else:
+                if signals is not None:
+                    signals["stop_button_seen"] = bool(sent_state.get("stop_visible"))
                 reply, reply_err, final_state = await _wait_reply(
-                    cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")))
+                    cdp, baseline_responses, wait, stop_seen=bool(sent_state.get("stop_visible")),
+                    signals=signals)
+                if signals is not None:
+                    signals["end_marker_seen"] = bool(final_state.get("reply_finished"))
             if not reply_err and not image_metas and final_state.get("reply_stopped"):
                 reply_err = "reply_stopped"
             if not reply_err:
@@ -7016,10 +7105,449 @@ def _doctor_missing_source(source: str, detail: str) -> dict:
     return result
 
 
+# doctor --deep works the controls a real call would, and sends nothing. The draft is only typed, to
+# make the page show what it shows for a filled box, and removed again.
+DOCTOR_DRAFT = "gemini-web-bridge doctor draft, not sent"
+SEND_BUTTON_PROBE_JS = "(() => {" + JS_HELPERS + CLICK_SEND_JS + "return !!__sendButton(); })()"
+RUN_BUTTON_PROBE_JS = "(() => {" + JS_HELPERS + AI_STUDIO_SEND_JS + "return !!__sendButton(); })()"
+
+
+async def _check_temp_chat(cdp: Cdp) -> tuple[bool, str]:
+    on, error = await set_temporary_chat(cdp, True)
+    if not on:
+        return False, f"could not turn it on ({error})"
+    on, error = await set_temporary_chat(cdp, False)
+    if on or error:
+        return False, f"turned on, but not off again ({error})"
+    return True, "turned on and off again"
+
+
+def _option_names(options) -> str:
+    return ", ".join(" ".join(_option_text(option).split())[:40] for option in options[:8])
+
+
+async def _check_model_menu(cdp: Cdp) -> tuple[bool, str]:
+    label = clean_model_label(await _try_js(cdp, MODEL_LABEL_JS))
+    if not await _try_js(cdp, MODEL_OPEN_JS):
+        return False, "the model button was not found"
+    await asyncio.sleep(0.5)
+    options = await _poll_js(cdp, MODEL_OPTIONS_JS) or []
+    level = await _try_js(cdp, THINKING_LEVEL_OPEN_JS)  # only some models have one
+    if level:
+        await asyncio.sleep(0.3)
+        await _press_escape(cdp)
+    await _press_escape(cdp)
+    return bool(label and options), (f"button: {label}; {len(options)} option(s): {_option_names(options)}; "
+                                     f"thinking level entry: {'yes' if level else 'no'}")
+
+
+async def _check_file_input(cdp: Cdp) -> tuple[bool, str]:
+    if await _find_file_input(cdp) is None:
+        return False, "no file input for text files, also not after opening the upload menu"
+    return True, "a file input for text files is there"
+
+
+async def _check_tools_menu(cdp: Cdp) -> tuple[bool, str]:
+    if not await _try_js(cdp, DEEP_RESEARCH_TOOLS_OPEN_JS):
+        return False, "the tools (+) button was not found"
+    await asyncio.sleep(0.5)
+    names = ("image", "deep_research")
+    first = await _poll_js(cdp, TOOLS_MENU_PROBE_JS) or {}
+    items = list(first.get("items") or [])
+    found = {name: 1 for name in names if first.get(name)}
+    more = False
+    if len(found) < len(names):
+        more = bool(await _try_js(cdp, DEEP_RESEARCH_MORE_TOOLS_JS))
+    if more:
+        await asyncio.sleep(0.5)
+        second = await _poll_js(cdp, TOOLS_MENU_PROBE_JS) or {}
+        items += [item for item in second.get("items") or [] if item not in items]
+        for name in names:
+            if second.get(name):
+                found.setdefault(name, 2)
+    for _ in range(2 if more else 1):  # the menu and its submenu
+        await _press_escape(cdp)
+    steps = "; ".join(f"{name}: {f'step {found[name]}' if name in found else 'missing'}" for name in names)
+    return len(found) == len(names), f"{steps}; items: {', '.join(items[:15])}"
+
+
+async def _with_draft(cdp: Cdp, ai_studio: bool, probe) -> tuple[bool, str]:
+    """Run probe() while the prompt box holds the draft; empty the box whatever happens."""
+    if not await _enter_prompt(cdp, DOCTOR_DRAFT, ai_studio):
+        await _prompt_box(cdp, "clear", ai_studio)
+        return False, "the prompt box did not take a draft"
+    cleared = False
+    try:
+        await asyncio.sleep(0.5)
+        ok, detail = await probe()
+    finally:
+        cleared = await _prompt_box(cdp, "clear", ai_studio)
+    return (ok, detail) if cleared else (False, f"{detail}; the draft could not be cleared")
+
+
+async def _check_send_button(cdp: Cdp) -> tuple[bool, str]:
+    async def probe():
+        found = bool(await _poll_js(cdp, SEND_BUTTON_PROBE_JS))
+        return found, "send button " + ("appears for a draft" if found else "not found with a draft")
+    if not await _try_js(cdp, FOCUS_INPUT_JS):
+        return False, "the prompt box could not be focused"
+    return await _with_draft(cdp, False, probe)
+
+
+async def _check_run_button(cdp: Cdp) -> tuple[bool, str]:
+    async def probe():
+        found = bool(await _poll_js(cdp, RUN_BUTTON_PROBE_JS))
+        return found, "Run button " + ("is enabled for a draft" if found else "not found with a draft")
+    if not await _try_js(cdp, AI_STUDIO_FOCUS_JS):
+        return False, "the prompt box could not be focused"
+    return await _with_draft(cdp, True, probe)
+
+
+async def _check_image_chip(cdp: Cdp) -> tuple[bool, str]:
+    error = await select_web_image_tool(cdp)
+    if error:
+        return False, f"Create image could not be turned on ({error})"
+
+    async def probe():
+        state = await _try_js(cdp, IMAGE_MODE_STATE_JS) or {}
+        chips = state.get("options") or {}
+        read = []
+        ok = bool(state.get("active"))
+        for name in IMAGE_OPTION_VALUES:
+            chip = chips.get(name)
+            if chip is None:
+                ok = False
+                read.append(f"{name}: no control")
+            elif chip.get("disabled"):
+                read.append(f"{name}: off")
+            else:
+                values = None
+                if await _poll_js(cdp, image_option_open_js(name)):
+                    values = await _poll_js(cdp, image_option_values_js(name))
+                    await _press_escape(cdp)
+                ok = ok and bool(values)
+                read.append(f"{name}: {', '.join(values) if values else 'menu not readable'}")
+        return ok, "image chip " + ("on; " if state.get("active") else "missing; ") + "; ".join(read)
+    return await _with_draft(cdp, False, probe)
+
+
+async def _check_ai_model_menu(cdp: Cdp) -> tuple[bool, str]:
+    label = clean_model_label(await _try_js(cdp, AI_MODEL_LABEL_JS))
+    if not await _try_js(cdp, AI_MODEL_OPEN_JS):
+        return False, "the model selector was not found"
+    await asyncio.sleep(0.5)
+    options = await _poll_js(cdp, AI_MODEL_OPTIONS_JS) or []
+    await _press_escape(cdp)
+    return bool(label and options), f"selected: {label}; {len(options)} option(s): {_option_names(options)}"
+
+
+async def _check_ai_thinking(cdp: Cdp) -> tuple[bool, str]:
+    state = await _try_js(cdp, AI_THINKING_STATE_JS) or {}
+    if not state.get("found"):
+        return False, "no Thinking Level control (some models have none)"
+    if not await _try_js(cdp, AI_THINKING_OPEN_JS):
+        return False, "the Thinking Level control did not open"
+    options = await _poll_js(cdp, AI_THINKING_OPTIONS_JS) or []
+    await _press_escape(cdp)
+    return bool(options), f"now: {state.get('value')}; options: {_option_names(options)}"
+
+
+async def _check_ai_system(cdp: Cdp) -> tuple[bool, str]:
+    if not await _try_js(cdp, AI_SYSTEM_OPEN_JS):
+        return False, "the system instructions button was not found"
+    await _press_escape(cdp)
+    return True, "the system instructions button is there"
+
+
+def _basic_check(field: str, what: str):
+    async def run(_cdp, inspected: dict) -> tuple[bool, str]:
+        ok = bool(inspected.get(field))
+        return ok, f"{what}: {'found' if ok else 'not found'}"
+    return run
+
+
+async def _basic_login(_cdp, inspected: dict) -> tuple[bool, str]:
+    ok = not inspected.get("login_required") and bool(inspected.get("input_ready"))
+    return ok, "logged in" if ok else "not logged in, or the page did not finish loading"
+
+
+async def _basic_api_key(_cdp, inspected: dict) -> tuple[bool, str]:
+    status = inspected.get("api_key_status")
+    return bool(inspected.get("no_api_key_selected")), f"api key status: {status}"
+
+
+def _deep_check(func):
+    async def run(cdp, _inspected) -> tuple[bool, str]:
+        return await func(cdp)
+    return run
+
+
+def _check(check_id: str, script: tuple, expect: str, fix: str, run, deep: bool = True) -> dict:
+    return {"id": check_id, "source": check_id.split(".")[0], "script": script, "expect": expect,
+            "fix": fix, "run": run, "deep": deep}
+
+
+_SELECTOR_FIX = "Gemini changed this part of the page: update the selectors in {} (see CHANGELOG for new releases)"
+_LOGIN_FIX = "run login-open, log in, then login-close"
+# What doctor checks on the pages, in this order. "script" names the page scripts of the real flow that
+# the check runs, so a selector fix there is what the check sees. The image check comes last: it leaves
+# the tab in image mode.
+CHECKS = (
+    _check("web.login", (STATE_JS,), "logged in, prompt box ready", _LOGIN_FIX, _basic_login, deep=False),
+    _check("web.input", (DOCTOR_WEB_SELECTORS_JS,), "a prompt box", _SELECTOR_FIX.format("__inputSelectors"),
+           _basic_check("input_detected", "prompt box"), deep=False),
+    _check("web.model_button", (DOCTOR_WEB_SELECTORS_JS,), "a model button",
+           _SELECTOR_FIX.format("__modelButtonSelectors"),
+           _basic_check("model_button_detected", "model button"), deep=False),
+    _check("web.temp_chat", (TEMP_CHAT_STATE_JS, TEMP_CHAT_TOGGLE_JS), "Temporary Chat turns on and off",
+           _SELECTOR_FIX.format("TEMP_CHAT_STATE_JS and TEMP_CHAT_TOGGLE_JS"), _deep_check(_check_temp_chat)),
+    _check("web.model_menu", (MODEL_LABEL_JS, MODEL_OPEN_JS, MODEL_OPTIONS_JS, THINKING_LEVEL_OPEN_JS),
+           "the model menu lists options", _SELECTOR_FIX.format("MODEL_OPTIONS_JS and __optionSelectors"),
+           _deep_check(_check_model_menu)),
+    _check("web.send_button", (FOCUS_INPUT_JS, _PROMPT_BOX_JS, CLICK_SEND_JS, SEND_BUTTON_PROBE_JS),
+           "a send button for a draft", _SELECTOR_FIX.format("CLICK_SEND_JS"), _deep_check(_check_send_button)),
+    _check("web.file_input", (ATTACH_INPUT_JS, ATTACH_MENU_OPEN_JS), "a file input",
+           _SELECTOR_FIX.format("ATTACH_INPUT_JS and ATTACH_MENU_OPEN_JS"), _deep_check(_check_file_input)),
+    _check("web.tools_menu", (DEEP_RESEARCH_TOOLS_OPEN_JS, DEEP_RESEARCH_MORE_TOOLS_JS, TOOLS_MENU_PROBE_JS),
+           "Create image and Deep Research in the tools menu",
+           _SELECTOR_FIX.format("DEEP_RESEARCH_TOOLS_OPEN_JS and the *_ITEM_RE patterns")
+           + "; an account may also not have one of the tools", _deep_check(_check_tools_menu)),
+    _check("web.image_chip", (IMAGE_TOOL_CLICK_JS, IMAGE_MODE_STATE_JS), "the image chip and its options",
+           _SELECTOR_FIX.format("IMAGE_MODE_STATE_JS and IMAGE_OPTION_LABELS"), _deep_check(_check_image_chip)),
+    _check("aistudio.login", (AI_STUDIO_STATE_JS,), "logged in, prompt box ready", _LOGIN_FIX, _basic_login,
+           deep=False),
+    _check("aistudio.input", (DOCTOR_AI_SELECTORS_JS,), "a prompt box",
+           _SELECTOR_FIX.format("AI_STUDIO_STATE_JS"), _basic_check("input_detected", "prompt box"), deep=False),
+    _check("aistudio.model_button", (DOCTOR_AI_SELECTORS_JS,), "a model selector",
+           _SELECTOR_FIX.format("AI_MODEL_OPEN_JS"), _basic_check("model_button_detected", "model selector"),
+           deep=False),
+    _check("aistudio.api_key", (DOCTOR_AI_SELECTORS_JS, API_KEY_STATUS_JS), "no paid API key selected",
+           "choose 'No API key' in AI Studio; a paid key is never sent with", _basic_api_key, deep=False),
+    _check("aistudio.model_menu", (AI_MODEL_LABEL_JS, AI_MODEL_OPEN_JS, AI_MODEL_OPTIONS_JS),
+           "the model selector lists options", _SELECTOR_FIX.format("AI_MODEL_OPTIONS_JS"),
+           _deep_check(_check_ai_model_menu)),
+    _check("aistudio.thinking_level", (AI_THINKING_STATE_JS, AI_THINKING_OPEN_JS, AI_THINKING_OPTIONS_JS),
+           "a Thinking Level control", _SELECTOR_FIX.format("AI_THINKING_STATE_JS"),
+           _deep_check(_check_ai_thinking)),
+    _check("aistudio.run_button", (AI_STUDIO_FOCUS_JS, _PROMPT_BOX_JS, AI_STUDIO_SEND_JS, RUN_BUTTON_PROBE_JS),
+           "an enabled Run button for a draft", _SELECTOR_FIX.format("AI_STUDIO_SEND_JS"),
+           _deep_check(_check_run_button)),
+    _check("aistudio.file_input", (ATTACH_INPUT_JS, ATTACH_MENU_OPEN_JS), "a file input",
+           _SELECTOR_FIX.format("ATTACH_INPUT_JS and ATTACH_MENU_OPEN_JS"), _deep_check(_check_file_input)),
+    _check("aistudio.system_instructions", (AI_SYSTEM_OPEN_JS,), "a system instructions button",
+           _SELECTOR_FIX.format("AI_SYSTEM_OPEN_JS"), _deep_check(_check_ai_system)),
+)
+# Page scripts no check runs, and why. A test fails when a new script is in neither list.
+DOCTOR_UNCHECKED = {
+    "NEW_CHAT_JS": "only used when a tab is not an empty chat; the button may be inactive on one",
+    "DEEP_RESEARCH_SELECT_JS": "clicking would change the mode; web.tools_menu matches by the same pattern",
+    "DEEP_RESEARCH_START_JS": "only there after a prompt was sent",
+    "DEEP_RESEARCH_STARTED_JS": "only there after a prompt was sent",
+    "KEEP_BLOBS_JS": "only matters for generated images",
+}
+
+
+def _result_check(check_id: str, ok: bool | None, detail: str, fix: str | None = None) -> dict:
+    return {"id": check_id, "ok": ok, "detail": _private_text(str(detail))[:600],
+            "fix": _private_text(fix) if fix and ok is not True else None}
+
+
+def _checks_summary(result: dict, checks: list[dict]) -> dict:
+    result["checks"] = checks
+    result["summary"] = {"ok": sum(c["ok"] is True for c in checks),
+                         "broken": sum(c["ok"] is False for c in checks),
+                         "skipped": sum(c["ok"] is None for c in checks)}
+    result["broken"] = [c["id"] for c in checks if c["ok"] is False]
+    return result
+
+
+async def _run_page_checks(cdp: Cdp, source: str, inspected: dict, deep: bool, checks: list[dict]) -> None:
+    usable = not inspected.get("login_required") and bool(inspected.get("input_ready"))
+    for check in CHECKS:
+        if check["source"] != source or (check["deep"] and not deep):
+            continue
+        if not usable and not check["id"].endswith(".login"):
+            checks.append(_result_check(check["id"], None, "skipped: not logged in or the page is not ready"))
+            continue
+        try:
+            ok, detail = await check["run"](cdp, inspected)
+        except PageGone:
+            raise
+        except Exception as exc:
+            ok, detail = False, f"the check failed: {exc}"
+        checks.append(_result_check(check["id"], bool(ok), detail, check["fix"]))
+
+
+# ---- what doctor checks on this computer (no page needed)
+
+def _chromium_version(chrome: Path) -> str | None:
+    version = _chrome_version_from_install(chrome)
+    if version or IS_WINDOWS:  # chrome.exe --version opens a window there instead
+        return version
+    try:
+        done = subprocess.run([str(chrome), "--version"], capture_output=True, text=True, timeout=15,
+                              stdin=subprocess.DEVNULL, env=_without_secrets(os.environ))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    match = _CHROME_VERSION_RE.search(done.stdout or "")
+    return match.group(0) if match else None
+
+
+def _chromium_check() -> dict:
+    fix = "run setup, or set GEMINI_BRIDGE_CHROME to a Chromium executable"
+    if not CHROME_CANDIDATES:
+        return _result_check("env.chromium", False, "Chromium not found", fix)
+    chrome = CHROME_CANDIDATES[0]
+    version = _chromium_version(chrome)
+    return _result_check("env.chromium", True, f"{chrome} (version {version or 'unknown'})", fix)
+
+
+def _shell_path(path: Path) -> str:
+    text = _private_text(str(path))
+    head, tail = ("~/", text[2:]) if text.startswith("~/") else ("", text)
+    return head + shlex.quote(tail)
+
+
+def _permission_check(pdir: Path) -> dict:
+    """Cookies are stored as good as in the clear (--password-store=basic), so the folders are what
+    protects them."""
+    if IS_WINDOWS:
+        return _result_check("env.permissions", None, "not read on Windows: access follows the NTFS ACL")
+    home = pdir.parent
+    audit = _audit_path(pdir)
+    paths = [home.parent, home, pdir, _reply_cache_dir(pdir), _browser_state_path(pdir),
+             audit, _rotated_audit_path(audit)]
+    with contextlib.suppress(OSError):
+        paths += sorted(_reply_cache_dir(pdir).glob("*.json"))[:20]
+    loose = []
+    for path in paths:
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        if info.st_mode & 0o077:
+            loose.append((path, stat.S_ISDIR(info.st_mode), info.st_mode & 0o777))
+    if not loose:
+        return _result_check("env.permissions", True, "only the owner can open the profile, cache and logs")
+    detail = "others can open: " + ", ".join(f"{path} ({mode:04o})" for path, _, mode in loose[:6])
+    fix = "; ".join(f"chmod {'700' if folder else '600'} {_shell_path(path)}" for path, folder, _ in loose[:6])
+    return _result_check("env.permissions", False, detail, fix)
+
+
+def _browser_check(pdir: Path) -> dict:
+    state = _read_browser_state(pdir) or {}
+    port = _live_port(pdir)
+    headless = _headless_browser_pid(pdir)
+    if state.get("keep") and port is not None:
+        return _result_check("env.browser", True, "a browser kept with --keep-browser is running")
+    if headless is not None or (port is not None and state):
+        return _result_check("env.browser", False, "a headless browser of an earlier call is still running",
+                             "nothing to do: the next call closes it")
+    return _result_check("env.browser", True, "a login window is open" if port is not None
+                         else "no browser is running")
+
+
+def _singleton_check(pdir: Path) -> dict:
+    found = [name for name in SINGLETON_FILES if os.path.lexists(pdir / name)]
+    if not found:
+        return _result_check("env.singleton", True, "no Singleton* files")
+    if _singleton_in_use(pdir):
+        return _result_check("env.singleton", True, f"{', '.join(found)} of a running browser")
+    return _result_check("env.singleton", False, f"left behind: {', '.join(found)}",
+                         "a call that fails to start on them removes them and tries again")
+
+
+def _reply_cache_check(pdir: Path) -> dict:
+    sizes = []
+    with contextlib.suppress(OSError):
+        for path in _reply_cache_dir(pdir).glob("*.json"):
+            with contextlib.suppress(OSError):
+                sizes.append(path.stat().st_size)
+    return _result_check("env.reply_cache", True,
+                         f"{len(sizes)} recent repl{'y' if len(sizes) == 1 else 'ies'}, {sum(sizes)} bytes")
+
+
+def _audit_summary(pdir: Path) -> tuple[dict, int]:
+    """({backend: last success, last failure, error codes}, unreadable lines)."""
+    backends: dict = {}
+    bad = 0
+    with contextlib.suppress(OSError):
+        for line in _read_audit_lines(_audit_path(pdir)):
+            try:
+                record = json.loads(line)
+                name = str(record.get("used_source") or record.get("source"))
+                stamp = record.get("timestamp")
+            except Exception:
+                bad += bool(line.strip())
+                continue
+            if record.get("deduped") or name not in ("web", "aistudio", "api", "both", "auto"):
+                continue
+            entry = backends.setdefault(name, {"last_success": None, "last_failure": None, "errors": {}})
+            if record.get("ok"):
+                entry["last_success"] = max(filter(None, (entry["last_success"], stamp)), default=None)
+            else:
+                entry["last_failure"] = max(filter(None, (entry["last_failure"], stamp)), default=None)
+                code = _safe_error_code(record.get("error")) or UNKNOWN_ERROR
+                entry["errors"][code] = entry["errors"].get(code, 0) + 1
+    return backends, bad
+
+
+def _audit_log_check(pdir: Path) -> tuple[dict, dict]:
+    path = _audit_path(pdir)
+    size = 0
+    for name in (path, _rotated_audit_path(path)):
+        with contextlib.suppress(OSError):
+            size += name.stat().st_size
+    backends, bad = _audit_summary(pdir)
+    check = _result_check(
+        "env.audit", not bad,
+        f"{size} bytes (rotated at {AUDIT_ROTATE_BYTES})" + (f"; {bad} unreadable line(s)" if bad else ""),
+        "a damaged log stops resends inside the dedupe window; move audit.jsonl aside")
+    return check, backends
+
+
+def _environment_checks(pdir: Path) -> tuple[list[dict], dict]:
+    audit_check, backends = _audit_log_check(pdir)
+    return [_chromium_check(), _browser_check(pdir), _singleton_check(pdir), _permission_check(pdir),
+            _reply_cache_check(pdir), audit_check], backends
+
+
+CANARY_PROMPT = "OK만 답하세요"
+CANARY_WAIT = 90.0
+
+
+async def _run_canary(pdir: Path, alias: str, no_sandbox: bool,
+                      browser_opts: BrowserOptions | None) -> tuple[dict, dict, dict]:
+    """Send one short message on Gemini web and report which signs of generation were seen.
+    Returns (check, signals, result of the send)."""
+    signals: dict = {"stop_button_seen": False, "end_marker_seen": False}
+    result = await _run_single_review(
+        CANARY_PROMPT, source="web", model="", wait=CANARY_WAIT, profile_dir=pdir, temp_chat="prefer",
+        signals=signals, **_launch_extra(no_sandbox, browser_opts))
+    _append_audit(pdir, _audit_record(
+        prompt_sha256=_sha256_text(CANARY_PROMPT), prompt_len=len(CANARY_PROMPT), source="web", mode="canary",
+        profile=alias, result=result, secrets_masked=0, deduped=False, model=""))
+    missing = [name for name, seen in signals.items() if not seen]
+    ok = bool(result.get("ok")) and not missing
+    detail = ("sent and answered; " if result.get("ok") else f"failed: {result.get('error')}; ") + \
+        ", ".join(f"{name}: {'yes' if seen else 'no'}" for name, seen in signals.items())
+    fix = (_SELECTOR_FIX.format("__stopVisible (stop button) or STATE_JS reply_finished (end marker)")
+           + "; a very short answer can also finish between two looks, so run it again first")
+    return _result_check("web.canary", ok, detail, fix), signals, result
+
+
+def _launch_extra(no_sandbox: bool, browser_opts: BrowserOptions | None) -> dict:
+    extra: dict = {"no_sandbox": True} if no_sandbox else {}
+    if browser_opts is not None:
+        extra["browser_opts"] = browser_opts
+    return extra
+
+
 @_finalized
 async def run_doctor(profile_dir: Path | None = None,
                      profile: str | None = "default", no_sandbox: bool = False,
-                     browser_opts: BrowserOptions | None = None) -> dict:
+                     browser_opts: BrowserOptions | None = None, deep: bool = False,
+                     canary: bool = False) -> dict:
     try:
         alias = _validate_profile_alias(profile)
     except ProfileError as exc:
@@ -7028,26 +7556,38 @@ async def run_doctor(profile_dir: Path | None = None,
     audit = _audit_permission_report(pdir)
     if not pdir.is_dir():
         detail = "no profile yet; run login-open to sign in once"
-        return {"ok": True, "profile": alias, "used_profile": alias,
-                "profile_exists": False,
-                "web": _doctor_missing_source("web", detail),
-                "aistudio": _doctor_missing_source("aistudio", detail),
-                "audit": audit}
+        return _checks_summary(
+            {"ok": True, "profile": alias, "used_profile": alias,
+             "profile_exists": False,
+             "web": _doctor_missing_source("web", detail),
+             "aistudio": _doctor_missing_source("aistudio", detail),
+             "audit": audit},
+            [await asyncio.to_thread(_chromium_check),
+             _result_check("env.profile", False, detail, _LOGIN_FIX)])
+    _prune_reply_cache(_reply_cache_dir(pdir), STANDARD_DEDUPE_WINDOW)
     lock = _try_lock(pdir, "doctor")
     if lock is None:
-        return _busy_result(pdir, profile=alias, profile_exists=True, audit=audit)
+        busy = _busy_result(pdir, profile=alias, profile_exists=True, audit=audit)
+        checks, _backends = await asyncio.to_thread(_environment_checks, pdir)
+        return _checks_summary(busy, [_result_check(
+            "env.lock", False, busy["detail"], "wait for that call to finish, then run doctor again"), *checks])
     port = None
     proc = None
     launched = False
     results: dict[str, dict] = {}
+    checks: list[dict] = []
+    backends: dict = {}
     try:
+        # Before the browser is touched: what an earlier call left behind is what is asked about.
+        checks, backends = await asyncio.to_thread(_environment_checks, pdir)
+        checks.insert(0, _result_check("env.lock", True, "no other call was using the profile"))
         port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
             proc, port, failure = await _start_headless(
                 pdir, "about:blank", no_sandbox, browser_opts, profile=alias,
                 profile_exists=True, audit=audit)
             if failure:
-                return failure
+                return _checks_summary(failure, checks)
             launched = True
             _register_browser(proc, port, pdir, browser_opts)
         for source in ("web", "aistudio"):
@@ -7059,27 +7599,41 @@ async def run_doctor(profile_dir: Path | None = None,
                     results[source] = await _doctor_inspect(
                         cdp, source, LOAD_WAIT if launched else 10)
                     results[source]["profile_exists"] = True
+                    await _run_page_checks(cdp, source, results[source], deep, checks)
             except Exception as exc:
                 results[source] = {
                     "ok": False, "source": source, "error": "doctor_failed",
                     "detail": str(exc)[:200], "profile_exists": True,
                 }
+                checks.append(_result_check(f"{source}.page", False, f"the page could not be checked: {exc}",
+                                            "run doctor again; if it stays, run login-open and look at the page"))
             finally:
                 if target_id:
                     try:
                         await _close_target(port, target_id)
                     except Exception:
                         pass
-        return {"ok": bool(results.get("web", {}).get("ok")
-                           and results.get("aistudio", {}).get("ok")),
-                "profile": alias, "used_profile": alias, "profile_exists": True,
-                "web": results.get("web"), "aistudio": results.get("aistudio"),
-                "audit": audit}
+        report = {"ok": bool(results.get("web", {}).get("ok")
+                             and results.get("aistudio", {}).get("ok")),
+                  "profile": alias, "used_profile": alias, "profile_exists": True,
+                  "web": results.get("web"), "aistudio": results.get("aistudio"),
+                  "audit": audit, "audit_summary": backends}
     finally:
         try:
             await _release_browser(proc, port, launched, pdir, None, browser_opts)
         finally:
             lock.close()
+    if canary:  # after the lock is free again: it is an ordinary call of its own
+        web = report["web"] or {}
+        if web.get("login_required") or not web.get("input_ready"):
+            checks.append(_result_check("web.canary", None, "skipped: not logged in; nothing was sent"))
+        else:
+            check, signals, sent = await _run_canary(pdir, alias, no_sandbox, browser_opts)
+            checks.append(check)
+            report["signals"] = signals
+            report["sent"] = bool(sent.get("sent"))
+            report["send_unclear"] = bool(sent.get("send_unclear"))
+    return _checks_summary(report, checks)
 
 
 def _install_chromium() -> str | None:
@@ -7373,6 +7927,12 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p = sub.add_parser(
         "doctor", help="headless no-send diagnostics for web, AI Studio and audit permissions")
     doctor_p.add_argument("--profile", default="default", help="profile alias (default: default)")
+    doctor_p.add_argument("--deep", action="store_true",
+                          help="also work the controls a call uses (Temporary Chat, menus, image options, file "
+                               "input, AI Studio controls); nothing is sent")
+    doctor_p.add_argument("--canary", action="store_true",
+                          help=f'also send one message ("{CANARY_PROMPT}") on Gemini web and report whether the '
+                               "stop button and the end of the answer were seen; uses up one message")
     add_no_sandbox(doctor_p)
     add_memory(doctor_p)
     status = sub.add_parser("status", help="headless check of login state, model and input readiness")
@@ -7588,6 +8148,7 @@ def main(argv: list[str] | None = None) -> None:
             if getattr(args, "no_sandbox", False):
                 doctor_kwargs["no_sandbox"] = True
             doctor_kwargs.update(_browser_options(args))
+            doctor_kwargs.update({name: True for name in ("deep", "canary") if getattr(args, name)})
             result = _run_async(run_doctor, **doctor_kwargs)
         elif args.action == "status":
             status_kwargs = {"source": args.source or "web"}
@@ -7686,7 +8247,9 @@ def main(argv: list[str] | None = None) -> None:
     sys.stdout.flush()
     if _stop_signal is not None:
         sys.exit(128 + int(_stop_signal))
-    if not result.get("ok") and (args.action == "review-diff" or getattr(args, "exit_code", False)):
+    failed = not result.get("ok") or bool(  # an asked-for deeper check that found something broken
+        (getattr(args, "deep", False) or getattr(args, "canary", False)) and result.get("broken"))
+    if failed and (args.action == "review-diff" or getattr(args, "exit_code", False)):
         sys.exit(1)
 
 
