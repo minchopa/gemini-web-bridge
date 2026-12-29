@@ -3242,6 +3242,27 @@ class TestImageTool(BridgeTestCase):
         self.assertNotIn("sent", result)
         self.assertNotIn(g.CLICK_SEND_JS, cdp.js_exprs)
 
+    def test_time_out_saves_what_is_on_screen_and_says_so(self):
+        image = {"index": 0, "source_kind": "blob", "loaded": True, "width": 1024, "height": 1024}
+
+        async def slow(cdp, baseline, wait, poll_s=None):
+            return "", [image], "timeout", {"url": g.GEMINI_APP_URL, "stop_visible": True}
+
+        png = {"ok": True, "b64": TestImageWaitAndSave.PNG, "method": "kept"}
+        for fetched, ok in ((png, True), ({"ok": False, "error": "image_missing"}, False)):
+            with self.subTest(ok=ok), mock.patch.object(g, "_wait_image_reply", slow):
+                result, _cdp = self.run_image(FakeImageMode(), {"resolution": "2k"},
+                                              replies={g._image_fetch_js(0): fetched})
+            self.assertEqual(result["ok"], ok, result)
+            self.assertIs(result["complete"], False)
+            self.assertIs(result["sent"], True)
+            self.assertIn("image_wait_timed_out", result["warnings"])
+            if ok:
+                self.assertEqual(result["images_saved"], 1)
+                self.assertIn("image_resolution_mismatch", result["warnings"])
+            else:
+                self.assertEqual(result["error"], "image_save_failed")
+
     def test_tool_and_options_are_on_before_sending(self):
         mode = FakeImageMode()
         wanted = {"resolution": "2k", "aspect_ratio": "16:9", "format": "image"}
@@ -3359,6 +3380,98 @@ class TestImageTool(BridgeTestCase):
         self.assertNotIn("image_options", seen[2])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             g.build_parser().parse_args(["image", "x", "--out-dir", "out", "--aspect-ratio", "2:1"])
+
+
+class TestImageWaitAndSave(BridgeTestCase):
+    PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"0" * 16).decode()
+
+    def image(self, width=1024, height=1024):
+        return {"index": 0, "source_kind": "blob", "loaded": True, "width": width, "height": height}
+
+    def state(self, **extra):
+        return {"response_count": 1, "last_response": "", "stop_visible": False, **extra}
+
+    def wait(self, states, seconds=5.0):
+        class Cdp:
+            reads = 0
+
+            async def js(self, _expr):
+                self.reads += 1
+                return states[min(self.reads, len(states)) - 1]
+
+        cdp = Cdp()
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            return (*asyncio.run(g._wait_image_reply(cdp, 0, seconds, poll_s=0)), cdp.reads)
+
+    def test_time_out_keeps_the_images_on_screen_also_after_a_silent_page(self):
+        busy = self.state(images=[self.image()], stop_visible=True, last_response="그림")
+        reads = []
+
+        class Cdp:
+            async def js(self, _expr):
+                reads.append(1)
+                return busy if len(reads) == 1 else {}
+
+        with mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            text, images, error, _ = asyncio.run(g._wait_image_reply(Cdp(), 0, 0.05, poll_s=0))
+        self.assertEqual((text, error, images), ("그림", "timeout", [self.image()]))
+
+    def test_text_without_the_end_mark_is_not_the_end_after_three_polls(self):
+        text = self.state(last_response="그리는 중")
+        picture = self.state(last_response="그리는 중", images=[self.image()], reply_finished=True)
+        _text, images, error, _state, _reads = self.wait([text] * 6 + [picture])
+        self.assertEqual((error, images), (None, [self.image()]))
+        _text, images, error, _state, reads = self.wait([dict(text, reply_finished=True)])
+        self.assertEqual((error, images, reads), (None, [], g.STABLE_POLLS))
+        _text, images, error, _state, reads = self.wait([text])
+        self.assertEqual((error, images, reads), (None, [], g.QUIET_POLLS_UNMARKED))
+
+    def test_images_without_the_end_mark_need_a_longer_quiet_time(self):
+        *_, error, _state, reads = self.wait([self.state(images=[self.image()])])
+        self.assertEqual((error, reads), (None, g.IMAGE_UNMARKED_POLLS))
+        *_, error, _state, reads = self.wait([self.state(images=[self.image()], reply_finished=True)])
+        self.assertEqual((error, reads), (None, g.STABLE_POLLS))
+
+    def save(self, *answers, meta=None):
+        answers = list(answers)
+
+        class Cdp:
+            timeout = 1.0
+            calls = 0
+
+            async def js(self, _expr):
+                self.calls += 1
+                answer = answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        cdp = Cdp()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(g.asyncio, "sleep", _no_sleep):
+            saved, errors = asyncio.run(g._save_generated_images(cdp, Path(tmp), [meta or self.image()]))
+        return saved, errors, cdp.calls
+
+    def test_a_failed_download_is_tried_again(self):
+        good = {"ok": True, "b64": self.PNG, "method": "fetch"}
+        for first in ({"ok": False, "error": "canvas_unavailable"}, RuntimeError("timed out")):
+            saved, errors, calls = self.save(first, good)
+            self.assertEqual((len(saved), errors, calls), (1, [], 2))
+            self.assertEqual((saved[0]["method"], saved[0]["reencoded"]), ("fetch", False))
+        saved, errors, calls = self.save(good)
+        self.assertEqual(calls, 1)
+
+    def test_a_canvas_copy_is_kept_when_the_second_try_fails(self):
+        canvas = {"ok": True, "b64": self.PNG, "method": "canvas"}
+        saved, errors, calls = self.save(canvas, {"ok": False, "error": "image_missing"})
+        self.assertEqual((len(saved), errors, calls), (1, [], 2))
+        self.assertTrue(saved[0]["reencoded"])
+        self.assertEqual(g._image_warnings(saved, None), ["image_reencoded"])
+
+    def test_resolution_is_compared_with_the_saved_size(self):
+        small, large = [{"width": 1024, "height": 1024}], [{"width": 2816, "height": 1536}]
+        self.assertEqual(g._image_warnings(small, "2k"), ["image_resolution_mismatch"])
+        self.assertEqual(g._image_warnings(large, "1k"), ["image_resolution_mismatch"])
+        self.assertEqual(g._image_warnings(large, "2k") + g._image_warnings(small, "1k"), [])
 
 
 class TestImageSaving(BridgeTestCase):
@@ -5702,21 +5815,23 @@ class TestPageScripts(BridgeTestCase):
         self.assertEqual(self.node(ko, f'[{g.image_option_open_js("resolution")}, globalThis.clicked ?? []]'), [False, []])
         self.assertIs(self.node(ko, g.image_option_open_js("aspect_ratio")), True)
 
-    def test_a_gif_is_read_from_the_kept_blob(self):
+    def test_an_image_is_read_from_the_kept_blob(self):
         script = ("globalThis.window = globalThis; const root = {src: ''};"
                   "globalThis.fetch = async () => { throw new TypeError('Failed to fetch'); };"
                   f"{g.KEEP_BLOBS_JS}; {g.KEEP_BLOBS_JS};"
-                  "const run = async (bytes) => { const src = URL.createObjectURL(new Blob([bytes]));"
+                  "const run = async (bytes, unkept) => { const src = unkept || URL.createObjectURL(new Blob([bytes]));"
                   "  const img = {src, className: '', naturalWidth: 640, naturalHeight: 360, complete: true, closest: () => null};"
                   "  globalThis.document = {querySelectorAll: () => [{querySelectorAll: () => [img]}],"
                   "    createElement: () => ({getContext: () => null})};"
                   f"  return await {g._image_fetch_js(0)}; }};"
-                  "(async () => console.log(JSON.stringify([await run('GIF89a-frames'), await run('other')])))();")
+                  "(async () => console.log(JSON.stringify([await run('GIF89a-frames'), await run('other'),"
+                  "  await run('', 'blob:made-before-the-hook')])))();")
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
-        gif, other = json.loads(out.stdout)
+        gif, other, unkept = json.loads(out.stdout)
         self.assertEqual((gif["method"], base64.b64decode(gif["b64"])), ("kept", b"GIF89a-frames"))
-        self.assertEqual(other, {"ok": False, "error": "canvas_unavailable"})
+        self.assertEqual((other["method"], base64.b64decode(other["b64"])), ("kept", b"other"))
+        self.assertEqual(unkept, {"ok": False, "error": "canvas_unavailable"})
 
     def test_an_option_is_picked_from_its_own_menu(self):
         def menu(name, *items):

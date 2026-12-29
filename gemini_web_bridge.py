@@ -4877,7 +4877,7 @@ def _image_fetch_js(index: int) -> str:
   if (!src) return tryCanvas();
   try {
     const kept = window.__bridgeBlobs && window.__bridgeBlobs.get(src);
-    if (kept && await kept.slice(0, 4).text() === 'GIF8') return await pack(kept, 'kept');
+    if (kept) return await pack(kept, 'kept');  // the very bytes the page shows
     const resp = await fetch(src, {credentials: 'include'});
     if (resp.ok) return await pack(await resp.blob(), 'fetch');
   } catch (e) {
@@ -4886,8 +4886,14 @@ def _image_fetch_js(index: int) -> str:
 })()""" % (int(index), MAX_IMAGE_BYTES, MAX_IMAGE_BYTES)
 
 
+# Images without the page's end-of-reply controls: more of them may still be coming.
+IMAGE_UNMARKED_POLLS = 10
+
+
 async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
                             poll_s: float | None = None):
+    """(text, images, error, state). With "timeout" the text and the loaded images that are on screen
+    are still returned: the request cannot be sent again, so what there is must be saved."""
     poll_s = POLL_S if poll_s is None else poll_s
     deadline = time.time() + wait
     prev_text: str | None = None
@@ -4895,9 +4901,16 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
     prev_sig = None
     image_stable = 0
     last: dict = {}
+    text = ""
+    loaded_images: list = []
     while time.time() < deadline:
         await asyncio.sleep(poll_s)
-        last = await _read_state(cdp, STATE_JS)
+        state = await _read_state(cdp, STATE_JS)
+        if not state:  # the page did not answer; keep what is known
+            prev_text = prev_sig = None
+            text_stable = image_stable = 0
+            continue
+        last = state
         if last.get("login_required"):
             return None, [], "logged_out", last
         count = int(last.get("response_count") or 0)
@@ -4914,6 +4927,7 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
             and int(im.get("height") or 0) >= IMAGE_MIN_DIMENSION
         ]
         stop = bool(last.get("stop_visible"))
+        finished = bool(last.get("reply_finished"))
         if loaded_images and not stop:
             sig = tuple((im.get("index"), im.get("width"), im.get("height"),
                          im.get("source_kind")) for im in loaded_images)
@@ -4922,23 +4936,61 @@ async def _wait_image_reply(cdp: Cdp, baseline_responses: int, wait: float,
             else:
                 prev_sig = sig
                 image_stable = 1
-            if image_stable >= STABLE_POLLS:
+            settled = finished and len(loaded_images) == len(raw_images)
+            if image_stable >= (STABLE_POLLS if settled else IMAGE_UNMARKED_POLLS):
                 return text, loaded_images, None, last
         else:
             prev_sig = None
             image_stable = 0
+        # Text alone ends the wait quickly only with the end mark: the image may come after it.
         if text and not stop and not raw_images:
             if text == prev_text:
                 text_stable += 1
             else:
                 prev_text = text
                 text_stable = 1
-            if text_stable >= STABLE_POLLS:
+            if text_stable >= (STABLE_POLLS if finished else QUIET_POLLS_UNMARKED):
                 return text, [], None, last
         else:
             prev_text = None
             text_stable = 0
-    return None, [], "timeout", last
+    return text, loaded_images, "timeout", last
+
+
+async def _fetch_image(cdp: Cdp, index: int) -> dict:
+    """One image from the page, tried twice: a failed download or a canvas copy may work the second
+    time, and there is no other chance to get it."""
+    best: dict | None = None
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(0.5)
+        try:
+            got = await cdp.js(_image_fetch_js(index)) or {}
+        except PageGone:
+            if best and best.get("ok"):
+                return best
+            raise
+        except Exception as exc:
+            got = {"ok": False, "error": f"fetch_failed ({str(exc)[:60]})"}
+        if not isinstance(got, dict):
+            got = {"ok": False, "error": "invalid_result"}
+        if best is None or got.get("ok"):
+            best = got
+        if (got.get("ok") and got.get("method") != "canvas") or got.get("error") == "image_too_large":
+            break
+    return best
+
+
+def _image_warnings(saved: list[dict], resolution: str | None) -> list[str]:
+    found = []
+    if any(item.get("reencoded") for item in saved):
+        found.append("image_reencoded")
+    for item in saved:
+        long_side = max(item.get("width") or 0, item.get("height") or 0)
+        if long_side and (resolution == "2k" and long_side < 1800 or resolution == "1k" and long_side >= 1800):
+            found.append("image_resolution_mismatch")
+            break
+    return found
 
 
 async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[dict], list[str]]:
@@ -4956,16 +5008,12 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
             if not isinstance(idx, int):
                 idx = pos
             try:
-                res = await cdp.js(_image_fetch_js(idx)) or {}
+                res = await _fetch_image(cdp, idx)
             except PageGone:
                 errors.append(f"image {idx}: page_crashed")
                 break  # nothing more can be read; what was saved stays
-            except Exception as exc:
-                errors.append(f"image {idx}: fetch_failed ({str(exc)[:80]})")
-                continue
-            if not isinstance(res, dict) or not res.get("ok"):
-                err = res.get("error") if isinstance(res, dict) else "invalid_result"
-                errors.append(f"image {idx}: {str(err)[:80]}")
+            if not res.get("ok"):
+                errors.append(f"image {idx}: {str(res.get('error'))[:80]}")
                 continue
             b64 = res.get("b64")
             if not isinstance(b64, str) or not b64.strip():
@@ -5002,6 +5050,8 @@ async def _save_generated_images(cdp: Cdp, out_dir: Path, images) -> tuple[list[
                 "mime": mime,
                 "width": width,
                 "height": height,
+                "method": res.get("method"),  # kept, fetch or canvas
+                "reencoded": res.get("method") == "canvas",
             })
     finally:
         cdp.timeout = previous
@@ -6267,12 +6317,15 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
             _stage_done(progress, "send")
 
             image_metas: list = []
+            image_timed_out = False
             if mode == "deep-research":
                 reply, reply_err, final_state = await _wait_deep_research_reply(
                     cdp, baseline_responses, wait)
             elif save_images is not None:
                 reply, image_metas, reply_err, final_state = await _wait_image_reply(
                     cdp, baseline_responses, wait)
+                if reply_err == "timeout" and image_metas:  # save what is there
+                    reply_err, image_timed_out = None, True
             else:
                 reply, reply_err, final_state = await _wait_reply(cdp, baseline_responses, wait)
             if not reply_err and not image_metas and final_state.get("reply_stopped"):
@@ -6301,8 +6354,8 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         **model_meta, "requested_model": model, **temp_meta}
             result = {
                 "ok": True, "sent": True,
-                "complete": (mode == "deep-research" or save_images is not None
-                             or bool(final_state.get("reply_finished"))),
+                "complete": (not image_timed_out
+                             and (mode == "deep-research" or bool(final_state.get("reply_finished")))),
                 "source": "web",
                 "mode": mode,
                 "conversation_url": conv_url,
@@ -6323,11 +6376,19 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                     result["image_errors"] = errors
                 if not saved and not errors:
                     result["image_error"] = "no_images_found"
-                if require_images and not saved:
+                if image_timed_out:
+                    _add_warning(result, "image_wait_timed_out")
+                for warning in _image_warnings(saved, (image_options or {}).get("resolution")):
+                    _add_warning(result, warning)
+                if (require_images or image_timed_out) and not saved:
                     result["ok"] = False
                     result["error"] = "image_save_failed" if errors else "no_images_found"
-                    result["detail"] = (errors[0][:200] if errors
-                                        else f"no generated image was produced within {wait:g}s")
+                    if errors:
+                        result["detail"] = errors[0][:200]
+                    elif reply:
+                        result["detail"] = "Gemini answered with text only (see reply); no image was generated"
+                    else:
+                        result["detail"] = f"no generated image was produced within {wait:g}s"
                 elif (image_options or {}).get("format") == "gif" and any(
                         item["mime"] != "image/gif" for item in saved):
                     result.update({"ok": False, "error": "image_save_failed",
