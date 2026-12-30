@@ -33,6 +33,8 @@ chromium-*/
 audit.jsonl
 *.jsonl
 reply_cache/
+/tasks/
+google-blocked.json
 web-bridge.lock
 *.lock
 *.log

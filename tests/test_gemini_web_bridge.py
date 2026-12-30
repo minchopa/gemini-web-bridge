@@ -1106,6 +1106,74 @@ class TestReviewFlow(BridgeTestCase):
                             response_count=1, last_response="최종 답변", stop_visible=False, reply_finished=True)
         return [initial, sent, stream, final]
 
+    def test_a_google_block_page_stops_every_call_for_a_while(self):
+        sorry = fresh_state(url="https://www.google.com/sorry/index?continue=x", input_ready=False)
+        first, _, _, profile, opened, *_ = self.run_flow([sorry], retries=3)
+        self.assertEqual((first["error"], first["sent"], first["retryable"], first["next_action"], len(opened)),
+                         ("google_blocked", False, True, "wait_and_retry", 1), first)
+        second, *_, opened, _, _ = self.run_flow(self.success_states())  # another profile, a healthy page
+        self.assertEqual((second["error"], opened), ("google_blocked", []))
+        self.assertTrue(0 < second["retry_after_s"] <= g.GOOGLE_BLOCK_COOLDOWN_S)
+        never = mock.patch.object(g, "_reusable_port", side_effect=AssertionError("opened the browser"))
+        with never:
+            for call in (g.run_fetch("https://gemini.google.com/app/abc", profile_dir=profile),
+                         g.run_status(profile_dir=profile), g.run_status(profile_dir=profile, source="auto"),
+                         g.run_review("other", profile_dir=profile, source="auto"),
+                         g.run_review("draw", profile_dir=profile, save_images=self._test_bridge / "out")):
+                self.assertEqual(asyncio.run(call)["error"], "google_blocked")
+        note = g._google_block_file()
+        note.write_text("{")  # a damaged note still counts, for the same time
+        self.assertGreater(g._google_block_left(), g.GOOGLE_BLOCK_COOLDOWN_S - 60)
+        os.utime(note, (1, 1))
+        self.assertEqual(g._google_block_left(), 0)
+        note.write_text(json.dumps({"until": time.time() - 1}))
+        self.assertTrue(self.run_flow(self.success_states(), replies={g.FOCUS_INPUT_JS: True})[0]["ok"])
+
+    def test_a_block_page_after_the_send_is_reported_as_sent(self):
+        first, sent, *_ = self.success_states()
+        result, *_ = self.run_flow([first, sent, fresh_state(blocked="captcha")], replies={g.FOCUS_INPUT_JS: True})
+        self.assertEqual((result["error"], result["sent"], result["next_action"]), ("google_blocked", True, "use_force"))
+
+    def test_a_block_page_is_not_tried_with_the_fallback_profile(self):
+        asked = []
+
+        async def blocked(_prompt, profile_dir=None, source="web", **_kw):
+            asked.append((Path(profile_dir).parent.name, source))
+            return g._page_gone_result(g.PageGone("google_blocked", "sorry"), source)
+
+        for name in ("gemini", "gemini-sub1"):
+            (self._test_bridge / "profiles" / name / "browser-profile").mkdir(parents=True)
+        with mock.patch.object(g, "_single_review", blocked), mock.patch.object(g, "_google_block_left", return_value=0):
+            for source in ("web", "auto"):  # even if the note of the block could not be written
+                asked.clear()
+                result = asyncio.run(g.run_review("p", source=source, fallback_profiles=["sub1"], retries=2))
+                self.assertEqual((result["error"], len(asked)), ("google_blocked", 1), (result, asked))
+
+    def test_a_watching_task_hears_of_the_send_before_the_click(self):
+        clicked, heard = [], []
+
+        def click():
+            clicked.append(True)
+            return True
+
+        async def watch(event, **_info):
+            heard.append((event, bool(clicked)))
+            if event == refuse_at:
+                raise OSError("disk full")
+
+        for refuse_at, expected in (
+                (None, [("ready", False), ("running", False), ("sending", False), ("sent", True)]),
+                ("sending", [("ready", False), ("running", False), ("sending", False)])):
+            clicked.clear(), heard.clear()
+            token = g._call_watch.set(watch)
+            try:
+                result = self.run_flow(self.success_states(), replies={g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: click})[0]
+            finally:
+                g._call_watch.reset(token)
+            self.assertEqual(heard, expected, result)
+            self.assertEqual((result["ok"], bool(clicked), result["send_unclear"]),
+                             (refuse_at is None, refuse_at is None, False), result)
+
     def test_a_reply_without_the_end_marker_is_not_called_complete(self):
         *before, final = self.success_states()
         result, *_ = self.run_flow([*before, {**final, "reply_finished": False}],
@@ -6688,6 +6756,21 @@ class TestPageScripts(BridgeTestCase):
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_the_block_page_of_google(self):
+        def page(host, path="/app", form=False, frame=None, height=500):
+            frames = "" if frame is None else (
+                f"{{getAttribute: () => 'https://www.google.com/recaptcha/enterprise/{frame}?k=1', "
+                f"getBoundingClientRect: () => ({{width: 400, height: {height}, bottom: {height}}})}}")
+            return (f"(globalThis.location = {{hostname: {host!r}, pathname: {path!r}}}, globalThis.document = "
+                    f"{{querySelector: () => {'({})' if form else 'null'}, querySelectorAll: () => [{frames}]}}, __blocked())")
+        gemini = "gemini.google.com"
+        for where, expected in ((page("www.google.com", "/sorry/index"), "sorry_page"), (page(gemini), ""),
+                                (page("evil.example", "/sorry/index"), ""), (page(gemini, form=True), "captcha"),
+                                (page(gemini, frame="bframe"), "captcha"), (page(gemini, frame="bframe", height=0), ""),
+                                (page(gemini, frame="anchor"), ""), (page("accounts.google.com", frame="bframe"), "")):
+            with self.subTest(where=where):
+                self.assertEqual(self.node("<p>x</p>", where), expected)
 
     def test_the_image_item_of_the_tools_menu(self):
         def item(name, attrs='aria-checked="false"', role="menuitemcheckbox"):

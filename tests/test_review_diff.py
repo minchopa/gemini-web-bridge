@@ -943,7 +943,7 @@ class TestMcp(RepoCase):
                 return sorted(t.name for t in tools.tools), result
         names, result = asyncio.run(run())
         self.assertEqual(names, ["ask_gemini", "deep_research_result", "deep_research_start", "generate_image",
-                                 "review_diff", "status"])
+                                 "review_diff", "status", "task_cancel", "task_result", "task_start"])
         self.assertIn("+a = 2", result.structured_content["prompt"])
 
     def calls(self, name):

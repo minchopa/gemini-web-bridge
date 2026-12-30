@@ -31,7 +31,7 @@ Run this in your project folder:
 claude mcp add gemini-review -- gemini-web-bridge mcp --root "$PWD"
 ```
 
-The tools are `review_diff` and `ask_gemini`. An agent cannot send files from outside `--root` or change the backend. Answers can take minutes, so allow at least 5 minutes for a tool call.
+The main tools are `review_diff`, `ask_gemini` and `generate_image`, which wait for the answer. `task_start` hands the same requests to the background and returns a task id at once; `task_result` reads the state or the answer, and `task_cancel` stops a task and tells whether it was already sent. Tasks go on when the agent or the MCP server is closed. An agent cannot send files from outside `--root` or change the backend. Without tasks, answers can take minutes, so allow at least 5 minutes for a tool call.
 
 ## Backends
 
@@ -46,6 +46,6 @@ To use the official Gemini API instead, set `GEMINI_API_KEY` and pass `--source 
 - The masked diff or prompt goes to Google. There is no other server and no telemetry.
 - Google may use what you send through AI Studio or the free API tier to improve its products ([terms](https://ai.google.dev/gemini-api/terms), [pricing](https://ai.google.dev/gemini-api/docs/pricing)). The default, `auto`, uses AI Studio. For private code, use a paid key with `--source api`.
 - Masking is a safety net. It finds known key formats and values with a secret-looking name (such as `DB_PASSWORD=value`), and misses passwords without such a name and personal data.
-- A local log keeps a hash of each prompt, not its text. Recent answers are cached to prevent double sends.
+- A local log keeps a hash of each prompt, not its text. Recent answers are cached to prevent double sends, and task results are kept for 7 days.
 
 This is an unofficial project, not affiliated with Google. Licensed under [MIT](LICENSE).

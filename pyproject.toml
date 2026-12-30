@@ -26,7 +26,7 @@ Changelog = "https://github.com/minchopa/gemini-web-bridge/blob/main/CHANGELOG.m
 gemini-web-bridge = "gemini_web_bridge:cli"
 
 [tool.setuptools]
-py-modules = ["gemini_web_bridge", "gemini_web_bridge_api", "gemini_web_bridge_diff", "gemini_web_bridge_mcp"]
+py-modules = ["gemini_web_bridge", "gemini_web_bridge_api", "gemini_web_bridge_diff", "gemini_web_bridge_mcp", "gemini_web_bridge_tasks"]
 
 [tool.setuptools.dynamic]
 version = { attr = "gemini_web_bridge_api.__version__" }

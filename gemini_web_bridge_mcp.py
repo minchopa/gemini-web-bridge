@@ -13,55 +13,13 @@ from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 
 import gemini_web_bridge as bridge
+import gemini_web_bridge_tasks as tasks
+from gemini_web_bridge_tasks import MAX_TOOL_WAIT
 
-MAX_TOOL_WAIT = 3600.0  # the longest a tool call may be told to wait
+MAX_TASK_LOOK_S = 50.0  # clients often give up on a tool call after 60 seconds
 
-class Tools:
-    def __init__(self, root, source: str | None = None, lock_wait: float = bridge.MCP_LOCK_WAIT):
-        self.lock_wait = lock_wait
-        self.root = Path(root).expanduser().resolve()
-        self.source = source or os.environ.get(bridge.SOURCE_ENV) or bridge.DEFAULT_DIFF_SOURCE
 
-    def _inside(self, path: str) -> Path | None:
-        """The resolved path (links followed) if it is in the root folder."""
-        try:
-            full = (self.root / path).resolve()
-        except (OSError, ValueError):
-            return None
-        return full if full.is_relative_to(self.root) else None
-
-    @staticmethod
-    def _outside(path: str) -> dict:
-        return bridge._finalize_result({
-            "ok": False, "error": "path_outside_root",
-            "detail": f"only paths inside the server's --root folder can be used: {path[:200]}"})
-
-    def _web_only(self, what: str) -> dict | None:
-        """These work in the logged-in browser. A server started for the API key never switches to it."""
-        if self.source != "api":
-            return None
-        return bridge._finalize_result({
-            "ok": False, "error": "invalid_source", "source": "api",
-            "detail": f"{what} needs Gemini web, but the server was started with --source api"})
-
-    def _attachments(self, files: list[str] | None) -> tuple[list[Path], dict | None]:
-        """(the paths to upload, None) or ([], why one of them is refused)."""
-        # The path as given, so that its own name is checked and links are refused. Folder names count
-        # too: secrets/prod.txt is refused here as in a diff.
-        paths = []
-        for name in files or []:
-            full = self._inside(name)
-            if full is None:
-                return [], self._outside(name)
-            given = Path(os.path.normpath(self.root / name))
-            inside = [path.relative_to(self.root).as_posix() for path in (given, full) if path.is_relative_to(self.root)]
-            if any(bridge.git_diff.is_sensitive_path(path, bridge.SENSITIVE_ATTACHMENT_NAMES) for path in inside):
-                return [], bridge._finalize_result({
-                    "ok": False, "error": "attachment_sensitive_name",
-                    "detail": f"this looks like a credential file and is never sent: {name[:200]}"})
-            paths.append(self.root / name)
-        return paths, None
-
+class Tools(tasks.Project):
     async def review_diff(self, repo: str = ".", base: str | None = None, staged: bool = False,
                           commit: str | None = None, instructions: str | None = None,
                           lang: str = "ko", dry_run: bool = False) -> dict[str, Any]:
@@ -74,13 +32,8 @@ class Tools:
         diff.excluded). Can take several minutes. The reply is another model's opinion: check each
         finding against the code before acting on it.
         """
-        folder = self._inside(repo)
-        if folder is None:
-            return self._outside(repo)
-        return await bridge.run_review_diff(
-            folder, base=base, staged=staged, commit=commit, source=self.source,
-            instructions=instructions, lang=lang, dry_run=dry_run, root=self.root,
-            lock_wait=self.lock_wait)
+        refused, call = self.diff_call(repo, base, staged, commit, instructions, lang, dry_run)
+        return refused or await call()
 
     async def ask_gemini(self, prompt: str, files: list[str] | None = None,
                          wait: float | None = None) -> dict[str, Any]:
@@ -90,15 +43,8 @@ class Tools:
         masked and credential files are refused. Can take several minutes; wait is how many seconds
         to wait for the answer (up to 3600) when the default is too short.
         """
-        paths, refused = self._attachments(files)
-        if refused:
-            return refused
-        if wait is None:
-            wait = {"api": bridge.gemini_api.API_WAIT, "aistudio": bridge.AI_STUDIO_WAIT}.get(
-                self.source, bridge.DEFAULT_WAIT)
-        return await bridge.run_review(prompt, source=self.source, attach=paths or None,
-                                       wait=max(1.0, min(float(wait), MAX_TOOL_WAIT)),
-                                       lock_wait=self.lock_wait, retries=1)
+        refused, call = self.ask_call(prompt, files, wait)
+        return refused or await call()
 
     async def status(self) -> dict[str, Any]:
         """Check whether the backend is ready (login, model, input box) without sending anything.
@@ -163,16 +109,58 @@ class Tools:
         out_dir is relative to the project folder and is created if needed; existing files are not
         overwritten. saved_images lists what was written. Can take several minutes.
         """
-        refused = self._web_only("image generation")
-        if refused:
-            return refused
-        folder = self._inside(out_dir)
-        if folder is None:
-            return self._outside(out_dir)
-        return await bridge.run_review(
-            prompt, source="web", save_images=folder, require_images=True,
-            image_options={"format": image_format, "aspect_ratio": aspect_ratio, "resolution": resolution},
-            lock_wait=self.lock_wait, retries=1)
+        refused, call = self.image_call(prompt, out_dir, aspect_ratio, image_format, resolution)
+        return refused or await call()
+
+    async def task_start(self, kind: Literal["ask", "review_diff", "image"], prompt: str | None = None,
+                         files: list[str] | None = None, repo: str = ".", base: str | None = None,
+                         staged: bool = False, commit: str | None = None, lang: str = "ko",
+                         out_dir: str = ".",
+                         aspect_ratio: Literal["1:1", "9:16", "3:4", "4:3", "16:9"] | None = None,
+                         image_format: Literal["image", "gif"] | None = None,
+                         resolution: Literal["1k", "2k"] | None = None,
+                         title: str | None = None, again: bool = False) -> dict[str, Any]:
+        """Hand a request to Gemini over to the background and return at once with a task id.
+
+        Prefer this to ask_gemini, review_diff and generate_image, which block for minutes. Keep
+        task.id, go on with other work, then call task_result. The task goes on when this session ends.
+        kind "ask" uses prompt and files; "review_diff" uses repo, base, staged, commit, lang and, as
+        extra instructions, prompt; "image" uses prompt, out_dir, aspect_ratio, image_format and
+        resolution. They mean the same as in those tools. title is a short name for the task list; it is
+        stored, the prompt is not. Tasks run one after another. An identical request within an hour
+        returns the earlier task (task.existing) instead of sending again; set again only if the user
+        wants it sent a second time.
+        """
+        given = {"files": files, "repo": repo, "base": base, "staged": staged, "commit": commit, "lang": lang,
+                 "out_dir": out_dir, "aspect_ratio": aspect_ratio, "image_format": image_format,
+                 "resolution": resolution}
+        used = {"ask": ("files",), "review_diff": ("repo", "base", "staged", "commit", "lang"),
+                "image": ("out_dir", "aspect_ratio", "image_format", "resolution")}[kind]
+        defaults = {"repo": ".", "out_dir": ".", "lang": "ko"}
+        ignored = [name for name, value in given.items() if name not in used and value and value != defaults.get(name)]
+        if ignored:  # such as files with a diff review: the caller would think Gemini saw them
+            return bridge._finalize_result({
+                "ok": False, "error": "invalid_prompt",
+                "detail": f"kind {kind} does not use {', '.join(ignored)}; nothing was started"})
+        args = {name: given[name] for name in used}
+        args["instructions" if kind == "review_diff" else "prompt"] = prompt or (None if kind == "review_diff" else "")
+        return await tasks.start(self, kind, args, title=title, again=again)
+
+    async def task_result(self, task_id: str | None = None, wait: float = 20.0) -> dict[str, Any]:
+        """The state of a task started with task_start and, once it is finished, its full result.
+
+        Without task_id: the recent tasks of this project, newest first, in case an id was lost. wait is
+        how many seconds to wait for it to finish (up to 50). task.status is queued (waiting for its
+        turn), running, done, failed or cancelled; task.sent is no, yes or unclear. Sends nothing.
+        """
+        return await tasks.result(self, task_id, max(0.0, min(float(wait), MAX_TASK_LOOK_S)))
+
+    async def task_cancel(self, task_id: str) -> dict[str, Any]:
+        """Stop a task. task.cancel tells what that meant: not_sent (nothing reached Gemini),
+        already_sent (it did; the answer is not collected), send_unclear, already_finished (too late, the
+        result is included) or stopping (ask again with task_result).
+        """
+        return await tasks.cancel(task_id)
 
 
 def build_server(root=".", source: str | None = None,
@@ -185,10 +173,14 @@ def build_server(root=".", source: str | None = None,
     server.tool(annotations=notes)(tools.ask_gemini)
     server.tool(annotations=notes)(tools.deep_research_start)
     server.tool(annotations=notes)(tools.generate_image)
+    server.tool(annotations=notes)(tools.task_start)
+    server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True,
+                                            openWorldHint=True))(tools.task_cancel)
     # These send nothing and change nothing in the account.
     reads = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
     server.tool(annotations=reads)(tools.status)
     server.tool(annotations=reads)(tools.deep_research_result)
+    server.tool(annotations=reads)(tools.task_result)
     return server
 
 

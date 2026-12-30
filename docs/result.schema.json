@@ -101,7 +101,8 @@
         "wait_and_retry",
         "fetch_conversation",
         "use_force",
-        "fix_input"
+        "fix_input",
+        "check_task"
       ]
     },
     "warnings": {

@@ -34,11 +34,13 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -1252,6 +1254,44 @@ class PageGone(RuntimeError):
         self.reason = reason  # "page_crashed", "connection_closed" or "page_unresponsive"
 
 
+# Google stopped answering this computer: the /sorry/ page or a CAPTCHA. Going on would make it worse, so
+# nothing is opened or sent for a while, whichever profile, page or task is next.
+GOOGLE_BLOCK_COOLDOWN_S = 3600
+
+
+def _google_block_file() -> Path:
+    return BRIDGE / "google-blocked.json"
+
+
+def _note_google_block(kind: str) -> None:
+    try:
+        _write_private_json(_google_block_file(), {"until": time.time() + GOOGLE_BLOCK_COOLDOWN_S, "kind": kind})
+    except Exception:
+        _warn_record_failure("google_block_not_saved")
+
+
+def _google_block_left() -> int:
+    """Seconds until Google may be asked again; 0 when it did not block this computer."""
+    try:
+        left = float(json.loads(_google_block_file().read_text(encoding="utf-8"))["until"]) - time.time()
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError, KeyError, TypeError):  # a block was noted, but not until when
+        left = GOOGLE_BLOCK_COOLDOWN_S
+        with contextlib.suppress(OSError):
+            left += _google_block_file().stat().st_mtime - time.time()
+    return math.ceil(min(left, GOOGLE_BLOCK_COOLDOWN_S)) if left > 0 else 0
+
+
+def _google_blocked(source: str) -> dict | None:
+    """The result of a call that may not start now, or None."""
+    left = _google_block_left()
+    return None if not left else {
+        "ok": False, "error": "google_blocked", "source": source, "blocked_for_s": left,
+        "detail": f"Google showed a block page or a CAPTCHA; nothing is opened or sent for {math.ceil(left / 60)} more "
+                  "minute(s). Do not work around it with another profile"}
+
+
 def _scrub(value):
     """Replace half characters (lone surrogates). Page text can hold them, and then neither stdout, the
     audit log nor the reply cache can be written."""
@@ -1301,7 +1341,7 @@ _RATE_ERRORS = frozenset({"aistudio_rate_limited", "api_rate_limited"})
 _TRANSIENT_ERRORS = frozenset({
     "aistudio_model_error", "api_unreachable", "attachment_upload_timeout", "browser_crashed",
     "browser_start_failed", "empty_reply", "input_missing", "interrupted", "new_chat_failed", "page_crashed",
-    "page_not_ready", "temporary_chat_lost"})
+    "page_not_ready", "task_lost", "temporary_chat_lost"})
 _FIX_INPUT_ERRORS = frozenset({
     "api_auth_failed", "api_blocked", "api_key_missing", "api_model_not_found", "api_payment_required",
     "browser_memory_limit", "diff_too_large", "git_failed", "image_option_unavailable", "model_unavailable",
@@ -1325,6 +1365,8 @@ def _retry_advice(result: dict) -> tuple[bool, int | None, str]:
         return False, None, "login_required"
     if error in _RATE_ERRORS:
         return True, RATE_RETRY_S, "wait_and_retry"
+    if error == "google_blocked":
+        return True, result.get("blocked_for_s") or GOOGLE_BLOCK_COOLDOWN_S, "wait_and_retry"
     if error == "busy":
         return True, BUSY_RETRY_S, "wait_and_retry"
     if error in _TRANSIENT_ERRORS:
@@ -1625,6 +1667,18 @@ const __visible = (el) => {
   if (r.width <= 0 || r.height <= 0) return false;
   const s = getComputedStyle(el);
   return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+};
+// Google's block page, or a CAPTCHA someone has to solve. The badge of an invisible reCAPTCHA is neither.
+const __blocked = () => {
+  const at = globalThis.location || {};
+  if (/(^|\.)google\.[a-z.]+$/.test(at.hostname || '') && (at.pathname || '').startsWith('/sorry/')) return 'sorry_page';
+  if (/(^|\.)accounts\.google\./.test(at.hostname || '')) return '';  // part of signing in
+  if (document.querySelector('form#captcha-form')) return 'captcha';
+  for (const el of document.querySelectorAll('iframe[src*="/recaptcha/"]')) {
+    const r = el.getBoundingClientRect();
+    if (/\/bframe/.test(el.getAttribute('src') || '') && __visible(el) && r.height >= 200 && r.bottom > 0) return 'captcha';
+  }
+  return '';
 };
 const __inputSelectors = [
   'rich-textarea .ql-editor[contenteditable="true"]',
@@ -1934,6 +1988,7 @@ STATE_JS = "(() => {" + JS_HELPERS + r"""
   }
   return {
     url: location.href,
+    blocked: __blocked(),
     host,
     input_ready: !!input,
     login_required: loginRequired,
@@ -2114,6 +2169,7 @@ AI_STUDIO_STATE_JS = "(() => {" + JS_HELPERS + r"""
 
   return {
     url: location.href,
+    blocked: __blocked(),
     host,
     input_ready: !!input,
     login_required: loginRequired,
@@ -4568,12 +4624,18 @@ async def _try_js(cdp: Cdp, script: str):
         return None
 
 
+_SORRY_URL_RE = re.compile(r"https?://(?:[\w-]+\.)*google\.[a-z.]+/sorry/", re.IGNORECASE)
+
+
 async def _read_state(cdp: Cdp, state_js: str) -> dict:
     """The page state, or {} when the page did not answer. The last real one is kept on the session,
-    for the partial reply of a call whose tab is lost."""
+    for the partial reply of a call whose tab is lost. Raises when Google shows its block page."""
     state = await _try_js(cdp, state_js) or {}
     if state:
         cdp.last_state = state
+    kind = state.get("blocked") or ("sorry_page" if _SORRY_URL_RE.match(str(state.get("url") or "")) else None)
+    if kind:
+        raise PageGone("google_blocked", f"Google showed a block page ({kind})")
     return state
 
 
@@ -5500,7 +5562,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "detail": "AI Studio input box did not appear", "url": state.get("url")}
     if SETTLE_S:
         await asyncio.sleep(SETTLE_S)
-        state = await cdp.js(AI_STUDIO_STATE_JS) or state
+        state = await _read_state(cdp, AI_STUDIO_STATE_JS) or state
         if state.get("login_required"):
             return {"ok": False, "error": "logged_out", "source": "aistudio",
                     "detail": "session expired or login required; run login-open, log in, then login-close",
@@ -5555,10 +5617,12 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 **model_meta, "url": state.get("url")}
 
     progress = {} if progress is None else progress
+    await _tell_watch("sending")
     progress["send_unclear"] = True  # from the click until the chat shows the prompt
     outcome = await _send_prompt(cdp, prompt, True)
     if outcome == SEND_MISMATCH:
         progress["send_unclear"] = False
+        await _tell_watch("not_sent")
         return mismatch
 
     before_user_turns = int(state.get("user_turns") or 0)
@@ -5571,6 +5635,7 @@ async def _review_aistudio_page(cdp: Cdp, prompt: str, model: str, wait: float,
                 "api_key_status": "no_api_key_selected",
                 **model_meta, "url": sent_state.get("url")}
     progress["sent"] = True
+    await _tell_watch("sent")
     _stage_done(progress, "send")
 
     reply, reply_err, final_state = await _wait_reply(
@@ -5713,6 +5778,8 @@ def _no_resend_reason(result) -> str | None:
             return "sent_no_duplicate"  # one answered: keep that answer
         return None
     error = result.get("error")
+    if error == "google_blocked":  # neither another profile nor another page may be tried
+        return "google_blocked"
     if error in ("no_images_found", "image_save_failed"):
         return "image_request_sent_no_duplicate"
     if error == "interrupted":
@@ -5730,10 +5797,10 @@ def _no_resend_reason(result) -> str | None:
 
 def _unanswered_reason(result) -> str | None:
     """Why the same request must not be sent again by a later call: it was sent, or may have been, and
-    no usable answer came back. Same rule as the fallback, except that a call stopped before the send
-    or refused by the site (a rate limit) may be repeated at once."""
+    no usable answer came back. Same rule as the fallback, except that a call stopped or blocked before
+    the send or refused by the site (a rate limit) may be repeated."""
     parts = [result, *(result.get(name) for name in ("aistudio", "web"))]
-    if result.get("error") == "interrupted" and not any(
+    if result.get("error") in ("interrupted", "google_blocked") and not any(
             isinstance(part, dict) and (part.get("sent") or part.get("send_unclear") or part.get("ok"))
             for part in parts):
         return None
@@ -5993,6 +6060,8 @@ async def _run_status_single(profile_dir: Path | None, source: str = "web",
     target_id = None
     launched = False
     try:
+        if blocked := _google_blocked(source):  # noticed by the call that had the profile before this one
+            return blocked
         port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
             proc, port, failure = await _start_headless(profile_dir, url, no_sandbox, browser_opts)
@@ -6040,13 +6109,14 @@ attachment_invalid_name attachment_not_a_file attachment_not_found attachment_no
 attachment_private_key attachment_sensitive_name attachment_symlink attachment_too_large attachment_unreadable
 attachment_upload_timeout bridge_failed browser_already_running browser_crashed browser_memory_limit
 browser_start_failed busy close_timeout dedupe_cache_unverified deep_research_plan_timeout
-deep_research_unavailable doctor_failed empty_reply image_option_unavailable image_save_failed
+deep_research_unavailable doctor_failed empty_reply google_blocked image_option_unavailable image_save_failed
 image_tool_unavailable input_mismatch input_missing interrupted
 invalid_image_option invalid_mode invalid_profile invalid_prompt invalid_result invalid_save_dir invalid_source
 invalid_temp_chat invalid_url
 logged_out model_unavailable new_chat_failed no_display no_images_found no_profile page_crashed page_not_ready paid_api_key_selected private_key_found
 reply_stopped
-send_unconfirmed temporary_chat_exit_failed temporary_chat_lost temporary_chat_unavailable timeout too_many_attachments unknown_action
+send_unconfirmed temporary_chat_exit_failed temporary_chat_lost temporary_chat_unavailable
+task_lost task_not_found task_queue_full task_result_missing timeout too_many_attachments unknown_action
 """.split())
 UNKNOWN_ERROR = "unknown_error"
 
@@ -6085,6 +6155,8 @@ async def _run_source_chain(prompt: str, model: str, wait: float, profile_dir: P
                             detach: bool = False) -> dict:
     if source == "api":
         files = [(Path(path).name, Path(path).read_text(encoding="utf-8")) for path in attach_paths or ()]
+        await _tell_watch("running")
+        await _tell_watch("sending")
         try:
             return await gemini_api.run_api(
                 prompt, model=None if isinstance(model, _DefaultModel) else model,
@@ -6313,6 +6385,9 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
         _prune_reply_cache(_reply_cache_dir(pdir), dedupe_window)
     primary_profile = targets[0][0] if targets else "default"
     model_key = _dedupe_model(model)
+    key = _dedupe_cache_key(prompt_sha256, mode, record_source, system_sha256, model=model_key,
+                            attachments_sha256=attachments_sha256)
+    await _tell_watch("ready", key=key, browser=source != "api")  # everything was read and checked
 
     reason_for_fallback = None
     last_result = None
@@ -6489,8 +6564,6 @@ async def run_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = DEFA
 
     if save_images is not None:  # image requests are never deduplicated
         return await send_once()
-    key = _dedupe_cache_key(prompt_sha256, mode, record_source, system_sha256, model=model_key,
-                            attachments_sha256=attachments_sha256)
     with _request_lock([pdir for alias, pdir in targets if keeps_records(alias, pdir)], key) as free:
         if not free and not force and dedupe_window > 0:
             return {"ok": False, "error": "busy", "mode": mode, "sent": False, "deduped": False,
@@ -6529,7 +6602,7 @@ RESULT_SCHEMA = {
         "retryable": {**_FLAG, "description": "the same call may simply be made again"},
         "retry_after_s": {"type": ["integer", "null"], "minimum": 0},
         "next_action": {"enum": ["none", "login_required", "wait_and_retry", "fetch_conversation", "use_force",
-                                 "fix_input"]},
+                                 "fix_input", "check_task"]},
         "warnings": {"type": "array", "items": {"type": "string"}},
         "answered_model": _TEXT,
         "model_changed": {"type": ["boolean", "null"]},
@@ -6539,6 +6612,17 @@ RESULT_SCHEMA = {
 RESULT_SCHEMA["required"] = list(RESULT_SCHEMA["properties"])
 # The commands whose output follows it; the others only report on this computer.
 RESULT_COMMANDS = ("review", "image", "review-diff", "fetch", "status", "doctor")
+
+
+# Set by a background task (gemini_web_bridge_tasks) that follows the call it makes.
+_call_watch: contextvars.ContextVar = contextvars.ContextVar("call_watch", default=None)
+
+
+async def _tell_watch(event: str, **info) -> None:
+    """Steps of a call: ready, running, sending (before the click), not_sent, sent."""
+    watch = _call_watch.get()
+    if watch is not None:
+        await watch(event, **info)
 
 
 def _stage_done(progress: dict | None, stage: str) -> None:
@@ -6562,6 +6646,11 @@ def _stage_timings(progress: dict, started: float) -> dict:
 
 
 def _page_gone_result(exc: PageGone, source: str) -> dict:
+    if exc.reason == "google_blocked":
+        _note_google_block(str(exc))
+        return {**(_google_blocked(source) or {"ok": False, "error": "google_blocked", "source": source}),
+                "detail": f"{exc}; nothing more is opened or sent for {GOOGLE_BLOCK_COOLDOWN_S // 60} minutes. "
+                          "Do not work around it with another profile"}
     return {"ok": False, "error": "page_crashed", "source": source, "reason": exc.reason,
             "detail": f"the browser tab was lost: {exc}"}
 
@@ -6681,6 +6770,9 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
     target_id = None
     launched = False
     try:
+        if blocked := _google_blocked(source):  # noticed by the call that had the profile before this one
+            return blocked
+        await _tell_watch("running")
         port = await _reusable_port(profile_dir, _live_port(profile_dir), no_sandbox, browser_opts)
         if port is None:
             proc, port, failure = await _start_headless(
@@ -6721,7 +6813,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         "detail": "Gemini input box did not appear", "url": state.get("url")}
             if SETTLE_S:
                 await asyncio.sleep(SETTLE_S)
-                state = await cdp.js(STATE_JS) or state
+                state = await _read_state(cdp, STATE_JS) or state
                 if state.get("login_required"):
                     return {"ok": False, "error": "logged_out",
                             "detail": "session expired or login required; run login-open, log in, then login-close",
@@ -6848,10 +6940,12 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                             "detail": "Temporary Chat was off again before sending; nothing was sent",
                             **model_meta, "url": state.get("url"), **temp_meta}
             _stage_done(progress, "input")
+            await _tell_watch("sending")
             progress["send_unclear"] = True  # from the click until the chat shows the prompt
             outcome = await _send_prompt(cdp, prompt, False)
             if outcome == SEND_MISMATCH:
                 progress["send_unclear"] = False
+                await _tell_watch("not_sent")
                 return mismatch
 
             before_user_turns = int(state.get("user_turns") or 0)
@@ -6865,6 +6959,7 @@ async def _single_review(prompt: str, model: str = DEFAULT_MODEL, wait: float = 
                         **model_meta, "url": sent_state.get("url"), **temp_meta}
 
             progress["sent"] = True
+            await _tell_watch("sent")
             _stage_done(progress, "send")
 
             image_metas: list = []
@@ -7050,6 +7145,8 @@ async def _fetch_conversation(url: str, profile: str | None, wait: float, profil
     launched = False
     state_js = AI_STUDIO_STATE_JS if source == "aistudio" else STATE_JS
     try:
+        if blocked := _google_blocked(source):
+            return {**blocked, "profile": alias, "conversation_url": url}
         port = await _reusable_port(pdir, _live_port(pdir), no_sandbox, browser_opts)
         if port is None:
             proc, port, failure = await _start_headless(pdir, "about:blank", no_sandbox, browser_opts)
@@ -7179,6 +7276,9 @@ def _audit_permission_report(profile_dir: Path) -> dict:
         "ok": mode == 0o600,
     })
     return report
+
+
+_BLOCKED_FIX = "wait until the time is over, then look at the page with login-open"
 
 
 async def _doctor_inspect(cdp: Cdp, source: str, timeout: float) -> dict:
@@ -7729,6 +7829,10 @@ async def run_doctor(profile_dir: Path | None = None,
         for source in ("web", "aistudio"):
             url = AI_STUDIO_URL if source == "aistudio" else GEMINI_APP_URL
             target_id = None
+            if blocked := _google_blocked(source):
+                results[source] = {**blocked, "profile_exists": True}
+                checks.append(_result_check(f"{source}.page", False, blocked["detail"], _BLOCKED_FIX))
+                continue
             try:
                 ws_url, target_id = await _new_target(port, url)
                 async with _cdp_session(ws_url) as cdp:
@@ -7737,6 +7841,10 @@ async def run_doctor(profile_dir: Path | None = None,
                     results[source]["profile_exists"] = True
                     await _run_page_checks(cdp, source, results[source], deep, checks)
             except Exception as exc:
+                if isinstance(exc, PageGone) and exc.reason == "google_blocked":
+                    results[source] = {**_page_gone_result(exc, source), "profile_exists": True}
+                    checks.append(_result_check(f"{source}.page", False, results[source]["detail"], _BLOCKED_FIX))
+                    continue
                 results[source] = {
                     "ok": False, "source": source, "error": "doctor_failed",
                     "detail": str(exc)[:200], "profile_exists": True,
