@@ -244,9 +244,11 @@ def _prune() -> None:
         age = now - state.get("finished", 0)
         guards = not pointer and age <= REUSE_S and (state["sent"] != "no" or state["status"] == "done")
         if age > KEEP_S or counts[pointer] > KEEP_COUNT and not guards:
-            for suffix in (".json", ".result.json", ".lock", ".cancel"):
-                with contextlib.suppress(OSError):
-                    _file(state["id"], suffix).unlink()
+            # The record goes last: Windows refuses to delete a file that is open elsewhere, and without
+            # its record nobody would come back for the answer.
+            with contextlib.suppress(OSError):
+                for suffix in (".result.json", ".cancel", ".lock", ".json"):
+                    _file(state["id"], suffix).unlink(missing_ok=True)
     with contextlib.suppress(OSError):
         for path in _folder().glob(".*.tmp"):  # half-written by a process that was killed
             with contextlib.suppress(OSError):

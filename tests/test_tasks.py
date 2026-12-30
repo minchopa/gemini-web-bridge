@@ -1,8 +1,10 @@
 """Background tasks, with real processes and a pretend Gemini page (task_worker.py)."""
 import asyncio
+import contextlib
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -35,6 +37,16 @@ class TaskCase(RepoCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.tools = server.Tools(self.repo, "web")
+        self.processes = []
+        popen = subprocess.Popen
+
+        def launch(*args, **kw):
+            self.processes.append(popen(*args, **kw))
+            return self.processes[-1]
+        patch = mock.patch.object(tasks, "subprocess", mock.Mock(wraps=subprocess, Popen=launch, PIPE=subprocess.PIPE,
+                                                                 DEVNULL=subprocess.DEVNULL))
+        patch.start()
+        self.addCleanup(patch.stop)
         self.addCleanup(self.stop_all)
 
     def stop_all(self):
@@ -42,12 +54,21 @@ class TaskCase(RepoCase):
         deadline = time.monotonic() + 20
         while any(tasks._settle(s)["status"] in tasks.ACTIVE for s in tasks._states()) and time.monotonic() < deadline:
             time.sleep(0.05)
+        # On Windows these are the tasks themselves. Each must end on its own, and the folder it runs in
+        # cannot be deleted before.
+        for process in self.processes:
+            process.wait(20)
 
     def start(self, prompt="hello", kind="ask", **kw):
         return asyncio.run(self.tools.task_start(kind, prompt, **kw))
 
     def result(self, task_id, wait=20):
         return asyncio.run(self.tools.task_result(task_id, wait))
+
+    def reply(self, task_id):
+        result = self.result(task_id)
+        self.assertIn("reply", result)  # a failure prints the whole result
+        return result["reply"]
 
     def cancel(self, task_id):
         return asyncio.run(self.tools.task_cancel(task_id))
@@ -64,10 +85,17 @@ class TaskCase(RepoCase):
 
     def log(self, name):
         path = self.dir / name
-        return path.read_text().splitlines() if path.exists() else []
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
     def files(self):
-        return {path.name: path.read_text(encoding="utf-8") for path in (self.tmp / "home" / "tasks").iterdir()}
+        """Every file of the tasks with its text. Windows lets nobody read a lock file while it is held,
+        but its size shows that it has no text."""
+        found = {}
+        for path in (self.tmp / "home" / "tasks").iterdir():
+            with contextlib.suppress(FileNotFoundError):  # a .tmp file that has just been renamed
+                found[path.name] = tasks._on_windows_again(
+                    lambda: path.read_text(encoding="utf-8") if path.stat().st_size else "")
+        return found
 
 
 class TestTasks(TaskCase):
@@ -104,7 +132,7 @@ class TestTasks(TaskCase):
         self.assertEqual([v["status"] for v in views], ["running", "queued", "queued", "queued"])
         self.assertEqual([v.get("tasks_ahead") for v in views], [None, 1, 2, 3])
         (self.dir / "go").touch()
-        self.assertEqual([self.result(task_id)["reply"][-1] for task_id in ids], list("ABCD"))
+        self.assertEqual([self.reply(task_id)[-1] for task_id in ids], list("ABCD"))
         self.assertEqual(self.log("pages.log"), [f"{what} {word}" for word in "ABCD" for what in ("open", "close")])
 
     def test_the_same_request_is_sent_once(self):
@@ -227,8 +255,14 @@ class TestTasks(TaskCase):
         self.assertEqual(self.log("pages.log"), ["open"])  # the page was not even opened for the others
 
     def test_without_user_systemd_the_task_still_starts(self):
-        with mock.patch.object(tasks, "_own_scope", lambda _id: ["false"]):
-            self.assertEqual(self.result(self.start("PLAIN")["task"]["id"])["reply"], "answer to PLAIN")
+        if g.IS_LINUX:
+            patch = mock.patch.object(tasks, "_own_scope", lambda _id: ["false"])
+            patch.start()
+            self.addCleanup(patch.stop)
+        else:  # no systemd at all: the command must have no prefix
+            self.assertEqual(tasks._own_scope("0" * 16), [])
+        self.assertEqual(self.reply(self.start("PLAIN")["task"]["id"]), "answer to PLAIN")
+        self.assertEqual(len(self.processes), 2 if g.IS_LINUX else 1)
 
     def test_unknown_ids(self):
         for bad in ("0" * 16, "../x", "", "z" * 16, "a"):
@@ -292,6 +326,23 @@ class TestTasks(TaskCase):
         self.assertFalse([name for name in self.files() if name.startswith(old)])
         self.assertEqual(self.result(old, 0)["error"], "task_not_found")
 
+    def test_an_answer_that_cannot_be_deleted_yet_is_deleted_next_time(self):
+        old = time.time() - tasks.KEEP_S - 60
+        self.finished(1, status="done", created=old, finished=old)
+        task_id = tasks._states()[0]["id"]
+        unlink = Path.unlink
+
+        def in_use(path, *args, **kw):
+            if path.name.endswith(".result.json"):
+                raise PermissionError(13, "in use by another process")
+            unlink(path, *args, **kw)
+        with mock.patch.object(Path, "unlink", in_use):
+            tasks._prune()
+        self.assertEqual({name for name in self.files() if name.startswith(task_id)},
+                         {f"{task_id}.json", f"{task_id}.result.json"})
+        tasks._prune()
+        self.assertFalse([name for name in self.files() if name.startswith(task_id)])
+
 
 @unittest.skipIf(server is None or os.name == "nt", "needs the mcp extra and process groups")
 class TestTaskOutlivesTheServer(TaskCase):
@@ -332,7 +383,7 @@ class TestTaskOutlivesTheServer(TaskCase):
         self.assertEqual(left, [])
         self.until(task_id, sent="yes")
         (self.dir / "go").touch()
-        self.assertEqual(self.result(task_id)["reply"], "answer to LONG")
+        self.assertEqual(self.reply(task_id), "answer to LONG")
 
 
 if __name__ == "__main__":

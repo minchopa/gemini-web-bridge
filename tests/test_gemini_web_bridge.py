@@ -161,6 +161,11 @@ def schema_errors(value, schema, path="result"):
     return errors
 
 
+def run_node(script):
+    """Run a script in node. It goes through stdin: a Windows command line holds only 32,767 characters."""
+    return subprocess.run(["node", "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+
 def fake_clock(clock):
     """The bridge reads this clock; asyncio and everything else keep the real one."""
     return mock.patch.object(g, "time", types.SimpleNamespace(**{**vars(time), "time": clock, "monotonic": clock}))
@@ -3749,7 +3754,7 @@ class TestDoctorDeep(BridgeTestCase):
                 self.assertTrue(result["sent"])
                 self.assertEqual(cdp.js_exprs.count(g.CLICK_SEND_JS), 1)
                 self.assertNotIn(g.MODEL_OPEN_JS, cdp.js_exprs)  # the model is left as it is
-                records = [json.loads(line) for line in (profile.parent / "audit.jsonl").read_text().splitlines()]
+                records = [json.loads(line) for line in (profile.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual([(r["mode"], r["ok"]) for r in records], [("canary", True)])
 
     def test_a_busy_profile_still_reports_this_computer(self):
@@ -3838,8 +3843,8 @@ class TestAuditRotationAndCache(BridgeTestCase):
             self.assertGreater(log.stat().st_size, 200)
             g._append_audit(profile, {"ok": True, "prompt_sha256": "other"})
             older = log.with_name("audit.jsonl.1")
-            self.assertIn('"unanswered"', older.read_text())
-            self.assertNotIn('"unanswered"', log.read_text())
+            self.assertIn('"unanswered"', older.read_text(encoding="utf-8"))
+            self.assertNotIn('"unanswered"', log.read_text(encoding="utf-8"))
             self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
             log.unlink()  # only the older log left: it is still read
             self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
@@ -5155,8 +5160,7 @@ console.log(JSON.stringify([
   __responseText(null)
 ]));
 """
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
-                             encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), ["2", "본문만", "앞 Gemini의 응답", ""])
 
@@ -5971,13 +5975,13 @@ class TestAttachments(BridgeTestCase):
         self.assertEqual(count, 0)
         with g._staged_attachments(items) as paths:
             self.assertNotEqual(paths[0], src)
-            self.assertIn(self.SECRET, paths[0].read_text())
+            self.assertIn(self.SECRET, paths[0].read_text(encoding="utf-8"))
         self.assertTrue(src.is_file())
 
     def test_files_with_the_same_name_do_not_collide(self):
         items, _, _ = g.load_attachments([self.file("x/a.py", b"one"), self.file("y/a.py", b"two")])
         with g._staged_attachments(items) as paths:
-            self.assertEqual([p.read_text() for p in paths], ["one", "two"])
+            self.assertEqual([p.read_text(encoding="utf-8") for p in paths], ["one", "two"])
             self.assertEqual([p.name for p in paths], ["a.py", "a.py"])
 
     def test_bad_files_give_clear_errors_without_content(self):
@@ -6120,7 +6124,7 @@ class TestAttachments(BridgeTestCase):
         seen = []
 
         async def chain(prompt, attach_paths=None, **_kw):
-            seen.append([p.read_text() for p in attach_paths or []])
+            seen.append([p.read_text(encoding="utf-8") for p in attach_paths or []])
             if send is not None:
                 return send()
             return {"ok": True, "sent": True, "source": "web", "reply": f"reply {len(seen)} {seen[-1]}"}
@@ -6753,7 +6757,7 @@ class TestPageScripts(BridgeTestCase):
         script = (NODE_DOM + g.JS_HELPERS + f"const root = build({tree}, null);"
                   "globalThis.document = {querySelectorAll: sel => all(root, sel)};"
                   f"console.log(JSON.stringify({expr}));")
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
 
@@ -6890,7 +6894,7 @@ class TestPageScripts(BridgeTestCase):
                   f"  return await {g._image_fetch_js(0)}; }};"
                   "(async () => console.log(JSON.stringify([await run('GIF89a-frames'), await run('other'),"
                   "  await run('', 'blob:made-before-the-hook')])))();")
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         gif, other, unkept = json.loads(out.stdout)
         self.assertEqual((gif["method"], base64.b64decode(gif["b64"])), ("kept", b"GIF89a-frames"))
