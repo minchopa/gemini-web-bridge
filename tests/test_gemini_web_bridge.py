@@ -6758,15 +6758,17 @@ class TestPageScripts(BridgeTestCase):
         return json.loads(out.stdout)
 
     def test_the_block_page_of_google(self):
-        def page(host, path="/app", form=False, frame=None, height=500):
+        def page(host, path="/app", form=None, frame=None, height=500):
+            forms = "" if form is None else f"{{getBoundingClientRect: () => ({{width: 400, height: {form}}})}}"
             frames = "" if frame is None else (
                 f"{{getAttribute: () => 'https://www.google.com/recaptcha/enterprise/{frame}?k=1', "
                 f"getBoundingClientRect: () => ({{width: 400, height: {height}, bottom: {height}}})}}")
             return (f"(globalThis.location = {{hostname: {host!r}, pathname: {path!r}}}, globalThis.document = "
-                    f"{{querySelector: () => {'({})' if form else 'null'}, querySelectorAll: () => [{frames}]}}, __blocked())")
+                    f"{{querySelectorAll: s => s.startsWith('form') ? [{forms}] : [{frames}]}}, __blocked())")
         gemini = "gemini.google.com"
         for where, expected in ((page("www.google.com", "/sorry/index"), "sorry_page"), (page(gemini), ""),
-                                (page("evil.example", "/sorry/index"), ""), (page(gemini, form=True), "captcha"),
+                                (page("evil.example", "/sorry/index"), ""), (page(gemini, form=300), "captcha"),
+                                (page(gemini, form=0), ""), (page("www.google.com", "/sorry/index", form=0), "sorry_page"),
                                 (page(gemini, frame="bframe"), "captcha"), (page(gemini, frame="bframe", height=0), ""),
                                 (page(gemini, frame="anchor"), ""), (page("accounts.google.com", frame="bframe"), "")):
             with self.subTest(where=where):

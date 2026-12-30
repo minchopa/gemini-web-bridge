@@ -1673,7 +1673,7 @@ const __blocked = () => {
   const at = globalThis.location || {};
   if (/(^|\.)google\.[a-z.]+$/.test(at.hostname || '') && (at.pathname || '').startsWith('/sorry/')) return 'sorry_page';
   if (/(^|\.)accounts\.google\./.test(at.hostname || '')) return '';  // part of signing in
-  if (document.querySelector('form#captcha-form')) return 'captcha';
+  if ([...document.querySelectorAll('form#captcha-form')].some(__visible)) return 'captcha';
   for (const el of document.querySelectorAll('iframe[src*="/recaptcha/"]')) {
     const r = el.getBoundingClientRect();
     if (/\/bframe/.test(el.getAttribute('src') || '') && __visible(el) && r.height >= 200 && r.bottom > 0) return 'captcha';

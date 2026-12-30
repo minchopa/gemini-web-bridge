@@ -247,6 +247,39 @@ class TestTasks(TaskCase):
                 self.assertEqual((lost["error"], lost["sent"], lost["retryable"]), ("task_lost", False, True))
                 self.start("4")
 
+    def finished(self, count, **state):
+        """Records of tasks that ended just now, newer than every other."""
+        for number in range(count):
+            task_id = f"{number:08x}" + os.urandom(4).hex()
+            now = time.time()
+            tasks._write(tasks._file(task_id), {"id": task_id, "kind": "image", "sent": "yes", "root": str(self.repo),
+                                                "source": "web", "created": now, "finished": now, "key": task_id, **state})
+            if state["status"] != "duplicate":
+                tasks._write(tasks._file(task_id, ".result.json"), {"ok": state["status"] == "done"})
+
+    def test_a_sent_task_is_not_pushed_out_while_it_stops_a_second_send(self):
+        image = self.start("CAT", "image", out_dir="art")["task"]["id"]
+        self.assertTrue(self.result(image)["ok"])
+        unclear = self.start("DOG HOLD-CLICK")["task"]["id"]
+        self.until(unclear, sent="unclear")
+        self.assertEqual(self.cancel(unclear)["task"]["cancel"], "send_unclear")
+        for state in ({"status": "duplicate", "duplicate_of": image, "sent": "no"}, {"status": "done"}):
+            self.finished(tasks.KEEP_COUNT + 5, **state)
+            for task_id, again in ((image, ("CAT", "image")), (unclear, ("DOG HOLD-CLICK", "ask"))):
+                repeated = self.start(*again, **({"out_dir": "art"} if again[1] == "image" else {}))
+                self.assertEqual((repeated["task"]["id"], repeated["task"]["existing"]), (task_id, True), state)
+            self.assertTrue(self.result(image, 0)["ok"])
+        self.assertEqual(self.log("sends.log"), ["CAT", "DOG"])
+        self.assertLessEqual(sum(s["status"] == "duplicate" for s in tasks._states()), tasks.KEEP_COUNT + 2)
+
+    def test_too_many_tasks_that_guard_nothing_are_deleted(self):
+        old = time.time() - tasks.REUSE_S - 60
+        self.finished(10, status="done", created=old, finished=old)
+        self.finished(10, status="failed", sent="no")
+        with mock.patch.object(tasks, "KEEP_COUNT", 5):
+            self.start("NEXT")
+        self.assertEqual([s["status"] for s in tasks._states() if s["kind"] == "image"], ["failed"] * 5)
+
     def test_old_tasks_are_deleted_and_other_projects_are_not_listed(self):
         old = self.start("OLD")["task"]["id"]
         self.assertTrue(self.result(old)["ok"])

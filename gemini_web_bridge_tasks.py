@@ -229,11 +229,21 @@ def _finish(state: dict, result: dict, status: str) -> None:
 
 
 def _prune() -> None:
-    """Delete finished tasks that are old or too many. Call it with the registry held."""
-    finished = [state for state in map(_settle, _states()) if state["status"] not in ACTIVE]
-    cutoff = time.time() - KEEP_S
-    for index, state in enumerate(finished):
-        if index >= KEEP_COUNT or state.get("finished", 0) < cutoff:
+    """Delete finished tasks that are old or too many. Call it with the registry held.
+
+    A task that was or may have been sent stays for REUSE_S whatever the count: it is what stops an
+    identical request. Notes that only point to an earlier task are counted apart, so they never push
+    out a result."""
+    now = time.time()
+    counts = {True: 0, False: 0}
+    for state in map(_settle, _states()):  # newest first
+        if state["status"] in ACTIVE:
+            continue
+        pointer = state["status"] == "duplicate"
+        counts[pointer] += 1
+        age = now - state.get("finished", 0)
+        guards = not pointer and age <= REUSE_S and (state["sent"] != "no" or state["status"] == "done")
+        if age > KEEP_S or counts[pointer] > KEEP_COUNT and not guards:
             for suffix in (".json", ".result.json", ".lock", ".cancel"):
                 with contextlib.suppress(OSError):
                     _file(state["id"], suffix).unlink()
