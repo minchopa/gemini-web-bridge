@@ -161,6 +161,11 @@ def schema_errors(value, schema, path="result"):
     return errors
 
 
+def run_node(script):
+    """Run a script in node. It goes through stdin: a Windows command line holds only 32,767 characters."""
+    return subprocess.run(["node", "-"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=30)
+
+
 def fake_clock(clock):
     """The bridge reads this clock; asyncio and everything else keep the real one."""
     return mock.patch.object(g, "time", types.SimpleNamespace(**{**vars(time), "time": clock, "monotonic": clock}))
@@ -1105,6 +1110,74 @@ class TestReviewFlow(BridgeTestCase):
         final = fresh_state(url=conv, turns=2, user_turns=1, user_texts=["review this"],
                             response_count=1, last_response="최종 답변", stop_visible=False, reply_finished=True)
         return [initial, sent, stream, final]
+
+    def test_a_google_block_page_stops_every_call_for_a_while(self):
+        sorry = fresh_state(url="https://www.google.com/sorry/index?continue=x", input_ready=False)
+        first, _, _, profile, opened, *_ = self.run_flow([sorry], retries=3)
+        self.assertEqual((first["error"], first["sent"], first["retryable"], first["next_action"], len(opened)),
+                         ("google_blocked", False, True, "wait_and_retry", 1), first)
+        second, *_, opened, _, _ = self.run_flow(self.success_states())  # another profile, a healthy page
+        self.assertEqual((second["error"], opened), ("google_blocked", []))
+        self.assertTrue(0 < second["retry_after_s"] <= g.GOOGLE_BLOCK_COOLDOWN_S)
+        never = mock.patch.object(g, "_reusable_port", side_effect=AssertionError("opened the browser"))
+        with never:
+            for call in (g.run_fetch("https://gemini.google.com/app/abc", profile_dir=profile),
+                         g.run_status(profile_dir=profile), g.run_status(profile_dir=profile, source="auto"),
+                         g.run_review("other", profile_dir=profile, source="auto"),
+                         g.run_review("draw", profile_dir=profile, save_images=self._test_bridge / "out")):
+                self.assertEqual(asyncio.run(call)["error"], "google_blocked")
+        note = g._google_block_file()
+        note.write_text("{")  # a damaged note still counts, for the same time
+        self.assertGreater(g._google_block_left(), g.GOOGLE_BLOCK_COOLDOWN_S - 60)
+        os.utime(note, (1, 1))
+        self.assertEqual(g._google_block_left(), 0)
+        note.write_text(json.dumps({"until": time.time() - 1}))
+        self.assertTrue(self.run_flow(self.success_states(), replies={g.FOCUS_INPUT_JS: True})[0]["ok"])
+
+    def test_a_block_page_after_the_send_is_reported_as_sent(self):
+        first, sent, *_ = self.success_states()
+        result, *_ = self.run_flow([first, sent, fresh_state(blocked="captcha")], replies={g.FOCUS_INPUT_JS: True})
+        self.assertEqual((result["error"], result["sent"], result["next_action"]), ("google_blocked", True, "use_force"))
+
+    def test_a_block_page_is_not_tried_with_the_fallback_profile(self):
+        asked = []
+
+        async def blocked(_prompt, profile_dir=None, source="web", **_kw):
+            asked.append((Path(profile_dir).parent.name, source))
+            return g._page_gone_result(g.PageGone("google_blocked", "sorry"), source)
+
+        for name in ("gemini", "gemini-sub1"):
+            (self._test_bridge / "profiles" / name / "browser-profile").mkdir(parents=True)
+        with mock.patch.object(g, "_single_review", blocked), mock.patch.object(g, "_google_block_left", return_value=0):
+            for source in ("web", "auto"):  # even if the note of the block could not be written
+                asked.clear()
+                result = asyncio.run(g.run_review("p", source=source, fallback_profiles=["sub1"], retries=2))
+                self.assertEqual((result["error"], len(asked)), ("google_blocked", 1), (result, asked))
+
+    def test_a_watching_task_hears_of_the_send_before_the_click(self):
+        clicked, heard = [], []
+
+        def click():
+            clicked.append(True)
+            return True
+
+        async def watch(event, **_info):
+            heard.append((event, bool(clicked)))
+            if event == refuse_at:
+                raise OSError("disk full")
+
+        for refuse_at, expected in (
+                (None, [("ready", False), ("running", False), ("sending", False), ("sent", True)]),
+                ("sending", [("ready", False), ("running", False), ("sending", False)])):
+            clicked.clear(), heard.clear()
+            token = g._call_watch.set(watch)
+            try:
+                result = self.run_flow(self.success_states(), replies={g.FOCUS_INPUT_JS: True, g.CLICK_SEND_JS: click})[0]
+            finally:
+                g._call_watch.reset(token)
+            self.assertEqual(heard, expected, result)
+            self.assertEqual((result["ok"], bool(clicked), result["send_unclear"]),
+                             (refuse_at is None, refuse_at is None, False), result)
 
     def test_a_reply_without_the_end_marker_is_not_called_complete(self):
         *before, final = self.success_states()
@@ -3681,7 +3754,7 @@ class TestDoctorDeep(BridgeTestCase):
                 self.assertTrue(result["sent"])
                 self.assertEqual(cdp.js_exprs.count(g.CLICK_SEND_JS), 1)
                 self.assertNotIn(g.MODEL_OPEN_JS, cdp.js_exprs)  # the model is left as it is
-                records = [json.loads(line) for line in (profile.parent / "audit.jsonl").read_text().splitlines()]
+                records = [json.loads(line) for line in (profile.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
                 self.assertEqual([(r["mode"], r["ok"]) for r in records], [("canary", True)])
 
     def test_a_busy_profile_still_reports_this_computer(self):
@@ -3770,8 +3843,8 @@ class TestAuditRotationAndCache(BridgeTestCase):
             self.assertGreater(log.stat().st_size, 200)
             g._append_audit(profile, {"ok": True, "prompt_sha256": "other"})
             older = log.with_name("audit.jsonl.1")
-            self.assertIn('"unanswered"', older.read_text())
-            self.assertNotIn('"unanswered"', log.read_text())
+            self.assertIn('"unanswered"', older.read_text(encoding="utf-8"))
+            self.assertNotIn('"unanswered"', log.read_text(encoding="utf-8"))
             self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
             log.unlink()  # only the older log left: it is still read
             self.assertEqual(self.ask(profile)["error"], "dedupe_cache_unverified")
@@ -5087,8 +5160,7 @@ console.log(JSON.stringify([
   __responseText(null)
 ]));
 """
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True,
-                             encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), ["2", "본문만", "앞 Gemini의 응답", ""])
 
@@ -5903,13 +5975,13 @@ class TestAttachments(BridgeTestCase):
         self.assertEqual(count, 0)
         with g._staged_attachments(items) as paths:
             self.assertNotEqual(paths[0], src)
-            self.assertIn(self.SECRET, paths[0].read_text())
+            self.assertIn(self.SECRET, paths[0].read_text(encoding="utf-8"))
         self.assertTrue(src.is_file())
 
     def test_files_with_the_same_name_do_not_collide(self):
         items, _, _ = g.load_attachments([self.file("x/a.py", b"one"), self.file("y/a.py", b"two")])
         with g._staged_attachments(items) as paths:
-            self.assertEqual([p.read_text() for p in paths], ["one", "two"])
+            self.assertEqual([p.read_text(encoding="utf-8") for p in paths], ["one", "two"])
             self.assertEqual([p.name for p in paths], ["a.py", "a.py"])
 
     def test_bad_files_give_clear_errors_without_content(self):
@@ -6052,7 +6124,7 @@ class TestAttachments(BridgeTestCase):
         seen = []
 
         async def chain(prompt, attach_paths=None, **_kw):
-            seen.append([p.read_text() for p in attach_paths or []])
+            seen.append([p.read_text(encoding="utf-8") for p in attach_paths or []])
             if send is not None:
                 return send()
             return {"ok": True, "sent": True, "source": "web", "reply": f"reply {len(seen)} {seen[-1]}"}
@@ -6685,9 +6757,26 @@ class TestPageScripts(BridgeTestCase):
         script = (NODE_DOM + g.JS_HELPERS + f"const root = build({tree}, null);"
                   "globalThis.document = {querySelectorAll: sel => all(root, sel)};"
                   f"console.log(JSON.stringify({expr}));")
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
+
+    def test_the_block_page_of_google(self):
+        def page(host, path="/app", form=None, frame=None, height=500):
+            forms = "" if form is None else f"{{getBoundingClientRect: () => ({{width: 400, height: {form}}})}}"
+            frames = "" if frame is None else (
+                f"{{getAttribute: () => 'https://www.google.com/recaptcha/enterprise/{frame}?k=1', "
+                f"getBoundingClientRect: () => ({{width: 400, height: {height}, bottom: {height}}})}}")
+            return (f"(globalThis.location = {{hostname: {host!r}, pathname: {path!r}}}, globalThis.document = "
+                    f"{{querySelectorAll: s => s.startsWith('form') ? [{forms}] : [{frames}]}}, __blocked())")
+        gemini = "gemini.google.com"
+        for where, expected in ((page("www.google.com", "/sorry/index"), "sorry_page"), (page(gemini), ""),
+                                (page("evil.example", "/sorry/index"), ""), (page(gemini, form=300), "captcha"),
+                                (page(gemini, form=0), ""), (page("www.google.com", "/sorry/index", form=0), "sorry_page"),
+                                (page(gemini, frame="bframe"), "captcha"), (page(gemini, frame="bframe", height=0), ""),
+                                (page(gemini, frame="anchor"), ""), (page("accounts.google.com", frame="bframe"), "")):
+            with self.subTest(where=where):
+                self.assertEqual(self.node("<p>x</p>", where), expected)
 
     def test_the_image_item_of_the_tools_menu(self):
         def item(name, attrs='aria-checked="false"', role="menuitemcheckbox"):
@@ -6805,7 +6894,7 @@ class TestPageScripts(BridgeTestCase):
                   f"  return await {g._image_fetch_js(0)}; }};"
                   "(async () => console.log(JSON.stringify([await run('GIF89a-frames'), await run('other'),"
                   "  await run('', 'blob:made-before-the-hook')])))();")
-        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        out = run_node(script)
         self.assertEqual(out.returncode, 0, out.stderr)
         gif, other, unkept = json.loads(out.stdout)
         self.assertEqual((gif["method"], base64.b64decode(gif["b64"])), ("kept", b"GIF89a-frames"))

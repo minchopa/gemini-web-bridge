@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
-__version__ = "1.2.0"  # of the whole package; read by pyproject.toml
+__version__ = "1.3.0b2"  # of the whole package; read by pyproject.toml
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 API_KEY_ENV = "GEMINI_API_KEY"

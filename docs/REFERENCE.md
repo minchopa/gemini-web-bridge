@@ -14,11 +14,12 @@ Orca의 리뷰 전용 봇(예: 웹미니)이 이 CLI를 호출하는 용도로 �
 | `gemini_web_bridge_api.py` | 공식 Gemini API 백엔드 |
 | `gemini_web_bridge_diff.py` | `review-diff`의 git diff 수집과 프롬프트 |
 | `gemini_web_bridge_mcp.py` | MCP 서버(선택 의존성 `mcp`) |
+| `gemini_web_bridge_tasks.py` | MCP의 작업 맡기기(`task_*`)와 작업 프로세스 |
 | `gemini-web-bridge` | 저장소 안 `.venv`의 파이썬으로 본체를 실행하는 래퍼 |
 | `tests/` | 브라우저와 네트워크 없이 도는 테스트 |
 | `requirements.txt` | 파이썬 의존성 |
 
-실행 중에 만들어지는 `profiles/`(브라우저 프로필·쿠키·감사 로그·응답 캐시)와 `chromium-*/`는 `.gitignore`로 제외되어 저장소에 올라가지 않습니다.
+실행 중에 만들어지는 `profiles/`(브라우저 프로필·쿠키·감사 로그·응답 캐시), `tasks/`(맡긴 작업의 상태와 결과)와 `chromium-*/`는 `.gitignore`로 제외되어 저장소에 올라가지 않습니다.
 
 ## 아키텍처
 
@@ -157,6 +158,30 @@ Gemini 웹 호출은 기본으로 임시채팅(Temporary Chat)으로 엽니다. 
 - 빈 답·오류성 답·`complete: false`인 답처럼 재사용할 수 없는 성공(`source both`에서 한쪽 답만 그런 경우 포함)도 실제로 전송된 것이므로 창 안에서는 다시 보내지 않고 `skipped`로 멈춥니다. 이때 캐시에는 답 없이 전송 사실만 남깁니다. 창이 지나면 다시 보낼 수 있습니다. `--save-images` 요청은 중복 판정을 하지 않으며 일반 텍스트 요청의 판정에도 쓰이지 않습니다.
 - 이전 버전이 만든 `request_id`나 `model` 없는 캐시·감사 기록은 모델과 상관없이 재사용도 재전송도 하지 않고 같은 오류(`cache_legacy`, `audit_legacy`)로 처리합니다. 창이 지나면 저절로 풀립니다.
 
+### Google 차단 화면
+
+`/sorry/` 주소나 사람이 풀어야 하는 CAPTCHA가 보이면 `google_blocked`로 끝냅니다. 그 뒤 1시간은 `review`, `image`, `review-diff`, `fetch`, `status`, `doctor`와 맡긴 작업이 브라우저를 열지 않고 같은 오류로 끝나며, 남은 시간은 `blocked_for_s`와 `retry_after_s`입니다. 프로필끼리 공유하고, `--retries`와 보조 계정 폴백도 멈춥니다. `--source api`는 영향을 받지 않습니다.
+
+`login-open`은 쓸 수 있으니 창에서 상태를 직접 확인할 수 있습니다. 풀린 것을 확인했다면 브릿지 폴더의 `google-blocked.json`을 지우면 바로 다시 쓸 수 있습니다. 실제 차단은 겪어 보지 않아 가짜 페이지로만 시험했습니다.
+
+### 작업 맡기기(MCP `task_*`)
+
+`task_start`는 작업마다 별도 프로세스를 띄우고 작업 번호(`task.id`)를 바로 돌려줍니다. 정상 환경에서는 2초 안이며, 컴퓨터가 몹시 바쁘거나 systemd가 응답하지 않으면 더 걸릴 수 있습니다. 프로세스는 MCP 서버의 자식이 아니고 Linux에서는 systemd 범위도 따로 써서, 서버나 터미널이 꺼져도 끝까지 갑니다. 컴퓨터를 끄거나 로그아웃하면 멈출 수 있습니다.
+
+| `task.status` | 뜻 |
+| --- | --- |
+| `queued` | 차례를 기다림. `tasks_ahead`는 앞에 남은 작업 수 |
+| `running` | 브라우저를 열었거나 API를 부르는 중 |
+| `done`, `failed`, `cancelled` | 끝남. 기다리는 도구와 같은 결과 필드가 함께 옴 |
+
+- 전송 여부는 `task.sent`(`no`, `yes`, `unclear`)입니다. 전송 버튼을 누르기 전에 `unclear`를 먼저 저장하므로, 프로세스가 죽어도 보냈을 수 있는지 알 수 있습니다. 죽은 작업은 `task_lost`로 끝나고 다시 보내지 않습니다.
+- 브라우저를 쓰는 작업은 맡긴 순서대로 하나씩 처리합니다. `--source api` 작업은 기다리지 않습니다. 끝나지 않은 작업은 20개까지입니다(`task_queue_full`).
+- 맡길 때 읽은 파일과 diff를 보냅니다. 차례를 기다리는 동안 고친 내용은 들어가지 않습니다.
+- 내용이 똑같은 요청은 진행 중이거나 전송된 지 한 시간 안이면 앞선 작업을 돌려줍니다(`task.existing: true`). 전송 전에 실패한 작업은 그냥 다시 맡기면 됩니다. `again: true`는 끝난 작업을 무시하고 다시 보냅니다. 이미지도 같습니다.
+- `task_cancel`의 `task.cancel`: `not_sent`(아무것도 보내지 않음), `already_sent`(전송됨. 답은 받지 않음), `send_unclear`, `already_finished`(이미 끝나 결과를 줌), `stopping`(아직 멈추는 중).
+- `task_result`의 `wait`는 최대 50초입니다. 목록에는 같은 `--root`의 작업만 나오지만, 번호를 알면 다른 프로젝트 폴더에서도 결과를 읽고 취소할 수 있습니다. 중복 확인도 폴더를 가리지 않아서, 같은 질문이면 다른 폴더에서 맡긴 작업의 번호가 돌아올 수 있습니다.
+- 프롬프트는 파이프로 넘기며 디스크에 쓰지 않습니다. 직접 준 `title`과 Gemini의 답은 브릿지 폴더의 `tasks/`(0700, 파일 0600)에 7일, 최대 200건 남고 다음 작업을 맡길 때 정리됩니다. 전송됐거나 불확실한 작업은 200건을 넘어도 한 시간은 지우지 않습니다.
+
 ## 설치
 
 ```bash
@@ -293,7 +318,7 @@ $gwb = "$env:LOCALAPPDATA\gemini-web-bridge\.venv\Scripts\gemini-web-bridge.exe"
 | --- | --- |
 | `ok`, `complete` | 성공 여부와 답변 완료 여부. `ok: true`인데 `complete: false`면 페이지의 답변 끝 표시를 확인하지 못한 것이라 잘렸을 수 있음. Deep Research는 `true`를 주며, `fetch`는 끝 표시 없이 글이 한동안 그대로면 `status: unconfirmed`. `status`, `doctor`처럼 답이 없는 성공은 `null` |
 | `retryable`, `retry_after_s` | 같은 호출을 그대로 다시 해도 되는지와 권장 대기 초 |
-| `next_action` | `none`, `login_required`(`login-open`), `wait_and_retry`, `fetch_conversation`(`conversation_url`을 `fetch`), `use_force`(이미 보냈을 수 있음. 대화를 확인하고 필요하면 `--force`), `fix_input` |
+| `next_action` | `none`, `login_required`(`login-open`), `wait_and_retry`, `fetch_conversation`(`conversation_url`을 `fetch`), `use_force`(이미 보냈을 수 있음. 대화를 확인하고 필요하면 `--force`, 작업은 `again`), `fix_input`, `check_task`(작업이 진행 중. 나중에 `task_result`) |
 | `stage` | 실패한 단계 |
 | `warnings` | 성공·실패와 별개로 알아 둘 것의 코드 목록(`record_warnings` 포함) |
 | `attempts`, `lock_waited_s` | 시도 횟수, 잠금을 기다린 초 |

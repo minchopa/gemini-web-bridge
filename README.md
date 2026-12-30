@@ -53,8 +53,13 @@ claude mcp add gemini-review -- gemini-web-bridge mcp --root "$PWD"
 | `deep_research_start` | Gemini 웹 Deep Research를 시작하고 대화 주소를 바로 돌려줌 |
 | `deep_research_result` | 그 대화 주소에서 보고서를 읽음(전송 없음) |
 | `generate_image` | 이미지를 만들어 `--root` 안 폴더에 새 파일로 저장 |
+| `task_start` | 질문·diff 리뷰·이미지 생성을 맡기고 작업 번호를 바로 받음 |
+| `task_result` | 작업 상태와 결과. 번호 없이 부르면 이 프로젝트의 최근 작업 목록 |
+| `task_cancel` | 작업 취소. 전송 전이었는지, 이미 전송됐는지 알려 줌 |
 
-에이전트는 `--root` 밖의 파일을 보내거나 밖에 저장할 수 없고 백엔드도 바꿀 수 없습니다. `deep_research_*`와 `generate_image`는 로그인된 Gemini 웹을 쓰므로 `--source api` 서버에서는 거절합니다. 답변이 몇 분 걸릴 수 있으니 클라이언트의 도구 제한 시간을 5분 이상으로 잡으세요.
+오래 걸리는 일은 `task_start`로 맡기세요. 에이전트나 MCP 서버를 꺼도 작업은 계속되고, 새 세션에서 같은 번호로 결과를 받습니다. 여러 건은 차례로 처리하며, 한 시간 안에 똑같은 요청을 또 맡기면 다시 보내지 않고 앞선 작업을 돌려줍니다(`again`으로 다시 전송).
+
+에이전트는 `--root` 밖의 파일을 보내거나 밖에 저장할 수 없고 백엔드도 바꿀 수 없습니다. `deep_research_*`와 이미지 생성은 로그인된 Gemini 웹을 쓰므로 `--source api` 서버에서는 거절합니다. `task_*`를 쓰지 않으면 답변까지 몇 분 걸릴 수 있으니 클라이언트의 도구 제한 시간을 5분 이상으로 잡으세요.
 
 ## 백엔드 고르기
 
@@ -75,7 +80,7 @@ claude mcp add gemini-review -- gemini-web-bridge mcp --root "$PWD"
 - 가린 diff나 프롬프트는 Google로 전송됩니다. 이 도구가 쓰는 별도 서버나 사용 통계 수집은 없습니다.
 - AI Studio나 API 무료 한도로 보낸 내용은 Google이 제품 개선에 쓸 수 있습니다([약관](https://ai.google.dev/gemini-api/terms), [요금 문서](https://ai.google.dev/gemini-api/docs/pricing)). 기본값인 `auto`도 AI Studio를 씁니다. 회사 코드나 비공개 코드는 유료 키와 `--source api`로 보내세요.
 - 가리기는 안전망일 뿐입니다. 알려진 키 형식과 비밀 이름이 붙은 값(`DB_PASSWORD=값` 등)을 찾으며, 그런 이름이 없는 비밀번호나 개인정보는 놓칩니다. 중요한 저장소는 `--dry-run`으로 먼저 확인하세요.
-- 로컬에는 요청 기록(프롬프트 원문 대신 해시)과 중복 방지용 최근 답변이 남습니다. 위치는 저장소를 클론해서 쓰면 그 폴더의 `profiles/`, 설치해서 쓰면 `~/.local/share/gemini-web-bridge`(Windows는 `%LOCALAPPDATA%\gemini-web-bridge`)입니다.
+- 로컬에는 요청 기록(프롬프트 원문 대신 해시)과 중복 방지용 최근 답변, 맡긴 작업의 결과(7일)가 남습니다. 위치는 저장소를 클론해서 쓰면 그 폴더의 `profiles/`와 `tasks/`, 설치해서 쓰면 `~/.local/share/gemini-web-bridge`(Windows는 `%LOCALAPPDATA%\gemini-web-bridge`)입니다.
 
 ## 개발
 
