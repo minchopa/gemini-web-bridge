@@ -2,7 +2,7 @@
 
 이 저장소는 한 PC에서 운영하던 브릿지를 옮겨 만든 것입니다. 1.0.0 이전 기록은 운영 중 바뀐 내용을 날짜 단위로 요약한 것이고, 그 사이의 세부 커밋 이력은 없습니다.
 
-## Unreleased - 작업 맡기기
+## 1.3.0-beta.2 - 작업 맡기기
 
 - MCP: 질문, diff 리뷰, 이미지 생성을 맡기고 작업 번호를 바로 받는 `task_start`, 상태와 결과를 받는 `task_result`, `task_cancel`을 더했습니다. 작업은 MCP 서버가 꺼져도 끝까지 가고, 브라우저 하나로 차례대로 처리합니다. 상태 조회와 취소를 나눈 방식은 [Gemination](https://github.com/remorser58/gemination)을 참고했고 코드는 새로 썼습니다.
 - Google 차단 화면(`/sorry/`)이나 CAPTCHA가 뜨면 `google_blocked`로 끝내고, 모든 프로필에서 1시간 동안 브라우저를 열지 않습니다. 재시도와 보조 계정 폴백도 하지 않습니다. 전에는 `page_not_ready`로 보고 다시 시도했습니다.
